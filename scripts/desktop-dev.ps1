@@ -92,13 +92,20 @@ if (-not $Triple) {
 }
 $SidecarBin = Join-Path $BinDir "agentsview-$Triple.exe"
 
+$BuildSlotPath = if ($env:BUILD_SLOT_PATH) { $env:BUILD_SLOT_PATH } else { 'D:\Andrew\Code\tools\build-slot.js' }
+$UseBuildSlot = (-not $env:CI) -and (Test-Path $BuildSlotPath) -and [bool](Get-Command node -ErrorAction SilentlyContinue)
+
 if (-not $SkipBuild) {
     # --- Build frontend ---
     Write-Host "Building frontend..." -ForegroundColor Cyan
     Push-Location $FrontendDir
     try {
         npm ci
-        npm run build
+        if ($UseBuildSlot) {
+            node $BuildSlotPath --queue compile -- npm run build
+        } else {
+            npm run build
+        }
     } finally {
         Pop-Location
     }
@@ -126,7 +133,11 @@ if (-not $SkipBuild) {
         if ($LASTEXITCODE -ne 0) {
             throw "pricing snapshot restore failed with exit code $LASTEXITCODE"
         }
-        go build -tags fts5 -ldflags $ldflags -o agentsview.exe ./cmd/agentsview
+        if ($UseBuildSlot) {
+            node $BuildSlotPath --queue compile -- go build -tags fts5 -ldflags $ldflags -o agentsview.exe ./cmd/agentsview
+        } else {
+            go build -tags fts5 -ldflags $ldflags -o agentsview.exe ./cmd/agentsview
+        }
     } finally {
         Pop-Location
     }
