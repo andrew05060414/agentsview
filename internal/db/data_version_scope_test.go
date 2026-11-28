@@ -29,6 +29,11 @@ func TestAntigravityCLIPromptEnvelopeUpgradeScopes(t *testing.T) {
 		ScopedDataVersionProviders(158, 160))
 }
 
+func TestAntigravityCLIFileSizeUpgradeScopes(t *testing.T) {
+	assert.Equal(t, []parser.AgentType{parser.AgentAntigravityCLI},
+		ScopedDataVersionProviders(192, 193))
+}
+
 func TestHermesCompactionUpgradeScopes(t *testing.T) {
 	assert.ElementsMatch(t, []parser.AgentType{parser.AgentHermes, parser.AgentAugureDesktop},
 		ScopedDataVersionProviders(186, 187))
