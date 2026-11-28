@@ -742,6 +742,116 @@ func TestParseChatGPTExport_WebSearch(t *testing.T) {
 	assert.Equal(t, "Tool", asst.ToolCalls[0].Category)
 }
 
+func TestParseChatGPT_ThinkingSeparationAndGenUISlimming(t *testing.T) {
+	dir := t.TempDir()
+	writeChatGPTFixture(t, dir, "conversations.json", `[
+  {
+    "conversation_id": "conv-slim",
+    "title": "Slim Test",
+    "create_time": 1700000000.0,
+    "update_time": 1700000050.0,
+    "current_node": "node-4",
+    "mapping": {
+      "root": {
+        "id": "root",
+        "children": ["node-1"]
+      },
+      "node-1": {
+        "id": "node-1",
+        "parent": "root",
+        "children": ["node-2"],
+        "message": {
+          "id": "msg-u1",
+          "create_time": 1700000010.0,
+          "author": {"role": "user"},
+          "content": {
+            "content_type": "text",
+            "parts": ["Explain box layouts"]
+          },
+          "status": "finished_successfully",
+          "metadata": {}
+        }
+      },
+      "node-2": {
+        "id": "node-2",
+        "parent": "node-1",
+        "children": ["node-3"],
+        "message": {
+          "id": "msg-thoughts",
+          "create_time": 1700000020.0,
+          "author": {"role": "assistant"},
+          "content": {
+            "content_type": "thoughts",
+            "thoughts": [{"summary": "Plan", "content": "reason silently"}]
+          },
+          "status": "finished_successfully",
+          "metadata": {"model_slug": "o3"}
+        }
+      },
+      "node-3": {
+        "id": "node-3",
+        "parent": "node-2",
+        "children": ["node-4"],
+        "message": {
+          "id": "msg-empty-shell",
+          "create_time": 1700000025.0,
+          "author": {"role": "assistant"},
+          "content": {
+            "content_type": "text",
+            "parts": [""]
+          },
+          "status": "finished_successfully",
+          "metadata": {"model_slug": "o3"}
+        }
+      },
+      "node-4": {
+        "id": "node-4",
+        "parent": "node-3",
+        "children": [],
+        "message": {
+          "id": "msg-final",
+          "create_time": 1700000030.0,
+          "author": {"role": "assistant"},
+          "content": {
+            "content_type": "text",
+            "parts": ["<box><row>Clean answer</row></box>\n{@body}\n\u0060\u0060\u0060html\n<box>keep inside code fence</box>\n\u0060\u0060\u0060"]
+          },
+          "status": "finished_successfully",
+          "metadata": {"model_slug": "o3"}
+        }
+      }
+    }
+  }
+]`)
+
+	var results []ParseResult
+	err := parseChatGPTExport(dir, nil, func(r ParseResult) error {
+		results = append(results, r)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+
+	msgs := results[0].Messages
+	require.Len(t, msgs, 3, "empty shell assistant node should be omitted")
+	for i, m := range msgs {
+		assert.Equal(t, i, m.Ordinal, "ordinals must remain sequential after filtering")
+	}
+
+	thought := msgs[1]
+	assert.Contains(t, thought.ThinkingText, "reason silently")
+	require.NotNil(t, thought.DialogueText)
+	assert.Empty(t, *thought.DialogueText)
+
+	final := msgs[2]
+	require.NotNil(t, final.DialogueText)
+	assert.Equal(t, *final.DialogueText, final.Content)
+	assert.Contains(t, final.Content, "Clean answer")
+	assert.NotContains(t, final.Content, "{@body}")
+	assert.NotContains(t, final.Content, "<row>")
+	assert.Contains(t, final.Content, "<box>keep inside code fence</box>")
+}
+
 // --- helpers ---
 
 // rawParts creates jsontext.Value slices from strings for

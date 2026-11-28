@@ -108,7 +108,10 @@ var openPGReadStore = func(
 		return nil, nil, err
 	}
 	if pgCfg.RawTenant != "" {
-		store, err := postgres.NewHostedStore(ctx, pgCfg.URL, pgCfg.Schema, pgCfg.RawTenant, pgCfg.AllowInsecure)
+		store, err := postgres.NewHostedStoreWithOptions(
+			ctx, pgCfg.URL, pgCfg.Schema, pgCfg.RawTenant, pgCfg.AllowInsecure,
+			postgres.OpenOptions{StatementTimeout: pgCfg.StatementTimeout},
+		)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -610,6 +613,7 @@ func newService(ctx context.Context,
 		return service.NewDirectBackend(
 			d, nil, service.WithModelGroups(service.NewModelGroups(cfg.ModelAliases)),
 			service.WithConfiguredDocbank(cfg), service.WithAccountAliases(cfg.AccountAliases),
+			service.WithDefaultExcludeProjects(cfg.DefaultExcludeProjects),
 		), cleanup, nil
 	}
 }
@@ -642,9 +646,16 @@ func appendDaemonCompatibilityHint(tr transport, err error) error {
 // pg serve, it runs the replica vector gate so `session search --pg
 // --semantic|--hybrid` and `mcp --pg` get the same semantic search
 // the SQLite direct path wires via installDirectVectorSearcher.
+const defaultPGReadStatementTimeout = 5 * time.Second
+
 func newPGReadService(
 	ctx context.Context, cfg config.Config, pgCfg config.PGConfig,
 ) (service.SessionService, func(), error) {
+	if pgCfg.StatementTimeout == 0 {
+		pgCfg.StatementTimeout = defaultPGReadStatementTimeout
+	} else if pgCfg.StatementTimeout < 0 {
+		pgCfg.StatementTimeout = 0
+	}
 	store, cleanup, err := openPGReadStore(ctx, cfg, pgCfg)
 	if err != nil {
 		if cleanup != nil {
@@ -661,5 +672,6 @@ func newPGReadService(
 	return service.NewReadOnlyBackend(
 		store, service.WithModelGroups(service.NewModelGroups(cfg.ModelAliases)),
 		service.WithConfiguredDocbank(cfg),
+		service.WithDefaultExcludeProjects(cfg.DefaultExcludeProjects),
 	), cleanup, nil
 }

@@ -479,3 +479,20 @@ func (r *emptyTrashProbeRows) Next(dest []driver.Value) error {
 	r.next++
 	return nil
 }
+
+func TestWrapPGSearchError_StatementTimeout(t *testing.T) {
+	timeoutErr := &pgconn.PgError{
+		Code:    "57014",
+		Message: "canceling statement due to statement timeout",
+	}
+	wrapped := wrapPGSearchError("pg search", timeoutErr)
+	require.ErrorIs(t, wrapped, db.ErrSearchTimeout)
+	require.ErrorContains(t, wrapped, "pg search")
+
+	userCancelErr := &pgconn.PgError{
+		Code:    "57014",
+		Message: "canceling statement due to user request",
+	}
+	nonTimeout := wrapPGSearchError("pg search", userCancelErr)
+	assert.NotErrorIs(t, nonTimeout, db.ErrSearchTimeout)
+}

@@ -74,11 +74,12 @@ func (Backend) ResolveTarget(
 // push or serve uses.
 func ReplicaTarget(pg config.PGConfig) storage.ReplicaTarget {
 	return storage.ReplicaTarget{
-		URL:           pg.URL,
-		Schema:        pg.Schema,
-		MachineName:   pg.MachineName,
-		AllowInsecure: pg.AllowInsecure,
-		PushVectors:   pg.PushVectorsEnabled(),
+		URL:              pg.URL,
+		Schema:           pg.Schema,
+		MachineName:      pg.MachineName,
+		AllowInsecure:    pg.AllowInsecure,
+		PushVectors:      pg.PushVectorsEnabled(),
+		StatementTimeout: pg.StatementTimeout,
 	}
 }
 
@@ -111,7 +112,10 @@ func (Backend) NewPusher(
 func (Backend) OpenStore(
 	ctx context.Context, target storage.ReplicaTarget,
 ) (storage.ReplicaStore, error) {
-	store, err := NewStore(ctx, target.URL, target.Schema, target.AllowInsecure)
+	store, err := NewStoreWithOptions(
+		ctx, target.URL, target.Schema, target.AllowInsecure,
+		OpenOptions{StatementTimeout: target.StatementTimeout},
+	)
 	if err != nil {
 		return nil, err
 	}

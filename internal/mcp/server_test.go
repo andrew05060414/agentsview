@@ -97,12 +97,21 @@ func TestNewServer_MemoryProfileRegistersOnlyEvidenceTools(t *testing.T) {
 
 func TestNewServer_Instructions(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		profile Profile
-	}{{"default", ""}, {"memory", ProfileMemory}} {
+		name              string
+		profile           Profile
+		semanticAvailable *bool
+	}{
+		{name: "default"},
+		{name: "semantic", semanticAvailable: new(true)},
+		{name: "memory", profile: ProfileMemory},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := dbtest.OpenTestDB(t)
-			st, ct := newInMemoryPair(t, newServer(ServeOptions{Service: service.NewDirectBackend(d, nil), Profile: tc.profile}))
+			st, ct := newInMemoryPair(t, newServer(ServeOptions{
+				Service:           service.NewDirectBackend(d, nil),
+				Profile:           tc.profile,
+				SemanticAvailable: tc.semanticAvailable,
+			}))
 			defer func() {
 				require.NoError(t, ct.Close())
 				require.NoError(t, st.Wait())
@@ -114,13 +123,21 @@ func TestNewServer_Instructions(t *testing.T) {
 			}
 			catalog, err := ct.ListTools(t.Context(), nil)
 			require.NoError(t, err)
+			topicText := "search_content with mode terms or substring"
+			sessionsGuide := "search_sessions for ranked snippets"
+			if tc.semanticAvailable != nil && *tc.semanticAvailable {
+				topicText = "search_content with mode hybrid"
+				sessionsGuide = "search_sessions for keywords"
+			} else {
+				assert.NotContains(t, instructions, "mode hybrid")
+			}
 			for _, route := range []struct {
 				text string
 				tool string
 				args []string
 			}{
-				{"search_content with mode hybrid", ToolSearchContent, nil},
-				{"search_sessions for keywords", ToolSearchSessions, nil},
+				{topicText, ToolSearchContent, nil},
+				{sessionsGuide, ToolSearchSessions, nil},
 				{"search_sessions with its name as query", ToolSearchSessions, []string{"query"}},
 				{"list_sessions with pr=owner/repo#N, include_one_shot and include_automated true", ToolListSessions, []string{"pr", "include_one_shot", "include_automated"}},
 				{"search_content with mode regex and each pattern", ToolSearchContent, []string{"mode", "pattern", "include_active", "include_one_shot", "include_automated", "current_session_id", "cursor"}},

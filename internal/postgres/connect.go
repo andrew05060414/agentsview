@@ -138,6 +138,13 @@ func quoteIdentifier(name string) (string, error) {
 	return `"` + name + `"`, nil
 }
 
+// OpenOptions configures optional pool/session settings for PostgreSQL
+// connections.
+type OpenOptions struct {
+	// StatementTimeout bounds individual SQL statements when > 0.
+	StatementTimeout time.Duration
+}
+
 // Open opens a PG connection pool, validates SSL, and sets
 // search_path to the given schema on every connection. Its initial
 // connectivity check is bounded by ctx and at most ten seconds.
@@ -148,9 +155,17 @@ func quoteIdentifier(name string) (string, error) {
 func Open(
 	ctx context.Context, dsn, schema string, allowInsecure bool,
 ) (*sql.DB, error) {
+	return OpenWithOptions(ctx, dsn, schema, allowInsecure, OpenOptions{})
+}
+
+// OpenWithOptions opens a PG connection pool with the given options, bounded
+// by at most ten seconds for the initial connectivity check.
+func OpenWithOptions(
+	ctx context.Context, dsn, schema string, allowInsecure bool, opts OpenOptions,
+) (*sql.DB, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return OpenContext(ctx, dsn, schema, allowInsecure)
+	return OpenContextWithOptions(ctx, dsn, schema, allowInsecure, opts)
 }
 
 // OpenContext opens a PostgreSQL pool and bounds its initial connectivity
@@ -158,6 +173,14 @@ func Open(
 // instead of Open's ten-second default.
 func OpenContext(
 	ctx context.Context, dsn, schema string, allowInsecure bool,
+) (*sql.DB, error) {
+	return OpenContextWithOptions(ctx, dsn, schema, allowInsecure, OpenOptions{})
+}
+
+// OpenContextWithOptions opens a PostgreSQL pool with the given options and
+// bounds its initial connectivity check with ctx.
+func OpenContextWithOptions(
+	ctx context.Context, dsn, schema string, allowInsecure bool, opts OpenOptions,
 ) (*sql.DB, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -179,10 +202,14 @@ func OpenContext(
 	// Append search_path and timezone as runtime parameters in
 	// the DSN so every connection in the pool inherits them.
 	// pgx's stdlib driver passes options through to ConnConfig.
-	connStr, err := appendConnParams(dsn, map[string]string{
+	params := map[string]string{
 		"search_path": quoted,
 		"TimeZone":    "UTC",
-	})
+	}
+	if opts.StatementTimeout > 0 {
+		params["statement_timeout"] = strconv.FormatInt(max(1, opts.StatementTimeout.Milliseconds()), 10)
+	}
+	connStr, err := appendConnParams(dsn, params)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"setting connection params: %w", err,
@@ -280,6 +307,14 @@ func appendConnParams(
 // tenant schema. Startup parameters override caller values on every connection;
 // checkout reset restores context after connection reuse or caller SET commands.
 func OpenHosted(ctx context.Context, dsn, schema, tenant string, allowInsecure bool) (*sql.DB, error) {
+	return OpenHostedWithOptions(ctx, dsn, schema, tenant, allowInsecure, OpenOptions{})
+}
+
+// OpenHostedWithOptions opens and verifies a restricted tenant pool with the
+// given session options.
+func OpenHostedWithOptions(
+	ctx context.Context, dsn, schema, tenant string, allowInsecure bool, opts OpenOptions,
+) (*sql.DB, error) {
 	if err := validateHostedBinding(schema, tenant); err != nil {
 		return nil, err
 	}
@@ -308,7 +343,16 @@ func OpenHosted(ctx context.Context, dsn, schema, tenant string, allowInsecure b
 	cfg.RuntimeParams["search_path"] = searchPath
 	cfg.RuntimeParams["agentsview.tenant_id"] = tenant
 	cfg.RuntimeParams["row_security"] = "on"
+	var stmtTimeoutParam string
+	if opts.StatementTimeout > 0 {
+		stmtTimeoutParam = strconv.FormatInt(max(1, opts.StatementTimeout.Milliseconds()), 10)
+		cfg.RuntimeParams["statement_timeout"] = stmtTimeoutParam
+	}
 	database := stdlib.OpenDB(*cfg, stdlib.OptionResetSession(func(ctx context.Context, c *pgx.Conn) error {
+		if stmtTimeoutParam != "" {
+			_, err := c.Exec(ctx, `SELECT set_config('search_path',$1,false),set_config('agentsview.tenant_id',$2,false),set_config('row_security','on',false),set_config('statement_timeout',$3,false)`, searchPath, tenant, stmtTimeoutParam)
+			return err
+		}
 		_, err := c.Exec(ctx, `SELECT set_config('search_path',$1,false),set_config('agentsview.tenant_id',$2,false),set_config('row_security','on',false)`, searchPath, tenant)
 		return err
 	}))

@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -10,8 +11,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.kenn.io/agentsview/internal/db"
 )
+
+func wrapPGSearchError(action string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "57014" &&
+		strings.Contains(strings.ToLower(pgErr.Message), "statement timeout") {
+		return fmt.Errorf("%s: %w: %w", action, db.ErrSearchTimeout, err)
+	}
+	return fmt.Errorf("%s: %w", action, err)
+}
 
 // SearchContent implements content search for the PostgreSQL read-only store.
 // The "fts" mode falls back to ILIKE over message content, with one predicate
@@ -60,10 +74,7 @@ func (s *Store) SearchContent(
 	}
 
 	if len(f.Sources) == 0 {
-		f.Sources = []string{"messages", "tool_input", "tool_result"}
-		if f.Mode == "" || f.Mode == "substring" || f.Mode == "regex" {
-			f.Sources = append(f.Sources, "thinking")
-		}
+		f.Sources = []string{"messages"}
 	}
 	for _, src := range f.Sources {
 		if src != "messages" && src != "thinking" && src != "tool_input" && src != "tool_result" {
@@ -115,16 +126,20 @@ func (s *Store) searchContentTermsPG(
 	}
 	rows, err := s.pg.QueryContext(ctx, s.latin1SearchSQL(query), args...)
 	if err != nil {
-		return db.ContentSearchPage{}, fmt.Errorf("pg terms search: %w", err)
+		return db.ContentSearchPage{}, wrapPGSearchError("pg terms search", err)
 	}
 	defer rows.Close()
 	var timestamp *time.Time
-	return db.ScanTermsMatches(rows, f, terms, &timestamp, func() string {
+	page, err := db.ScanTermsMatches(rows, f, terms, &timestamp, func() string {
 		if timestamp == nil {
 			return ""
 		}
 		return FormatISO8601(*timestamp)
 	})
+	if err != nil {
+		return db.ContentSearchPage{}, wrapPGSearchError("pg terms search", err)
+	}
+	return page, nil
 }
 
 // appendExcludeSessionIDsPG adds `NOT (col = ANY($n))` using a Postgres text
@@ -205,27 +220,36 @@ func (s *Store) searchContentSubstringPG(
 	countArgs := append([]any(nil), pb.args...)
 	limitP := pb.add(f.Limit + 1)
 	offsetP := pb.add(f.Cursor)
+	unionSQL := strings.Join(branches, " UNION ALL ")
+	orderClause := "ORDER BY sort_ts DESC NULLS LAST, session_id ASC, ordinal ASC, src ASC, row_id ASC, snippet ASC"
+	fromSub := "FROM (" + unionSQL + ") sub"
+	countExpr := "count(*)"
+	if f.UniqueSessions {
+		fromSub = "FROM (SELECT sub.*, ROW_NUMBER() OVER (PARTITION BY sub.session_id " + orderClause + ") AS session_rn FROM (" + unionSQL + ") sub) dedup WHERE dedup.session_rn = 1"
+		countExpr = "count(DISTINCT session_id)"
+	}
 	query := "WITH scoped AS (SELECT id FROM sessions WHERE " + scopeWhere + ") " +
 		"SELECT session_id, project, agent, transcript_revision, location, role, tool_name, " +
-		"ordinal, ts, snippet, " + strconv.Itoa(len(words.Terms)) + " FROM (" +
-		strings.Join(branches, " UNION ALL ") +
-		") sub ORDER BY sort_ts DESC NULLS LAST, session_id ASC, ordinal ASC, src ASC, row_id ASC, snippet ASC " +
-		"LIMIT " + limitP + " OFFSET " + offsetP
+		"ordinal, ts, snippet, " + strconv.Itoa(len(words.Terms)) + " " + fromSub + " " +
+		orderClause + " LIMIT " + limitP + " OFFSET " + offsetP
 
 	exactCount := 0
 	if ranked && f.Cursor > 0 {
-		countQuery := "WITH scoped AS (SELECT id FROM sessions WHERE " + scopeWhere + ") SELECT count(*) FROM (" + strings.Join(branches, " UNION ALL ") + ") sub"
+		countQuery := "WITH scoped AS (SELECT id FROM sessions WHERE " + scopeWhere + ") SELECT " + countExpr + " FROM (" + unionSQL + ") sub"
 		if err := s.pg.QueryRowContext(ctx, s.latin1SearchSQL(countQuery), countArgs...).Scan(&exactCount); err != nil {
-			return db.ContentSearchPage{}, fmt.Errorf("pg content count: %w", err)
+			return db.ContentSearchPage{}, wrapPGSearchError("pg content count", err)
 		}
 		if exactCount <= f.Cursor {
 			originalCursor := f.Cursor
 			f.Cursor -= exactCount
 			page, err := s.searchContentWordsPG(ctx, f, words, scopeWhere, scopeArgs)
+			if err != nil {
+				return db.ContentSearchPage{}, err
+			}
 			if page.NextCursor != 0 {
 				page.NextCursor = originalCursor + f.Limit
 			}
-			return page, err
+			return page, nil
 		}
 	}
 	page, err := s.scanPGContentMatches(ctx, query, pb.args, f.Limit, f.Cursor,
@@ -244,11 +268,14 @@ func (s *Store) searchContentSubstringPG(
 	need := f.Limit - len(page.Matches)
 	f.Limit = max(1, need)
 	wordPage, err := s.searchContentWordsPG(ctx, f, words, scopeWhere, scopeArgs)
+	if err != nil {
+		return db.ContentSearchPage{}, err
+	}
 	page.Matches = append(page.Matches, wordPage.Matches[:min(need, len(wordPage.Matches))]...)
 	if len(wordPage.Matches) > need || wordPage.NextCursor != 0 {
 		page.NextCursor = originalCursor + originalLimit
 	}
-	return page, err
+	return page, nil
 }
 
 // pgMessagesBranch builds the messages source branch SQL.
@@ -396,7 +423,7 @@ func (s *Store) scanPGContentMatches(
 ) (db.ContentSearchPage, error) {
 	rows, err := s.pg.QueryContext(ctx, s.latin1SearchSQL(query), args...)
 	if err != nil {
-		return db.ContentSearchPage{}, fmt.Errorf("pg content search: %w", err)
+		return db.ContentSearchPage{}, wrapPGSearchError("pg content search", err)
 	}
 	defer rows.Close()
 
@@ -419,7 +446,7 @@ func (s *Store) scanPGContentMatches(
 		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {
-		return db.ContentSearchPage{}, err
+		return db.ContentSearchPage{}, wrapPGSearchError("pg content search rows", err)
 	}
 	// Close the cursor before deriving units (exhausting Next already
 	// auto-closed it; this keeps the release explicit): deriveLexicalUnitsPG
@@ -459,6 +486,10 @@ func (s *Store) searchContentRegexPG(
 	out := make([]db.ContentMatch, 0)
 	seen := 0
 	var dedupe db.LegacyThinkingDedupe
+	var seenSessions map[string]struct{}
+	if f.UniqueSessions {
+		seenSessions = make(map[string]struct{})
+	}
 	for rows.Next() {
 		var m db.ContentMatch
 		var body string
@@ -482,6 +513,12 @@ func (s *Store) searchContentRegexPG(
 		if dedupe.Suppress(m, legacyThinking) {
 			continue
 		}
+		if f.UniqueSessions {
+			if _, dup := seenSessions[m.SessionID]; dup {
+				continue
+			}
+			seenSessions[m.SessionID] = struct{}{}
+		}
 		if seen < f.Cursor {
 			seen++
 			continue
@@ -493,7 +530,7 @@ func (s *Store) searchContentRegexPG(
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return db.ContentSearchPage{}, err
+		return db.ContentSearchPage{}, wrapPGSearchError("pg content search rows", err)
 	}
 	// Close the candidate cursor before deriving units: the loop breaks out
 	// with rows still open once Limit+1 matches are collected, and
@@ -553,7 +590,11 @@ func (s *Store) pgRegexCandidateRows(
 		"ordinal, ts, body, legacy_thinking FROM (" +
 		strings.Join(branches, " UNION ALL ") +
 		") sub ORDER BY sort_ts DESC NULLS LAST, session_id ASC, ordinal ASC, src ASC, row_id ASC, body ASC"
-	return s.pg.QueryContext(ctx, query, pb.args...)
+	rows, err := s.pg.QueryContext(ctx, query, pb.args...)
+	if err != nil {
+		return nil, wrapPGSearchError("pg regex search", err)
+	}
+	return rows, nil
 }
 
 // pgPrefilterClause returns an ILIKE clause for lit, or IS NOT NULL when lit
@@ -779,7 +820,7 @@ func (s *Store) searchContentWordsPG(
 	for _, all := range []bool{true, false} {
 		pb := &paramBuilder{n: len(scopeArgs), args: append([]any{}, scopeArgs...)}
 		matches := pgWordMatches(f, words, all, from, pb)
-		query := pgSelectedWordsSQL(scopeWhere, matches, pb, f.Limit+1, f.Cursor, all) + `
+		query := pgSelectedWordsSQL(scopeWhere, matches, pb, f.Limit+1, f.Cursor, all && !f.UniqueSessions, f.UniqueSessions) + `
 				SELECT m.session_id, s.project, s.agent, s.transcript_revision, 'message' AS location,
 					m.role, '' AS tool_name, m.ordinal, m.timestamp AS ts,
 					COALESCE(m.dialogue_text, m.content) AS snippet, selected.n
@@ -808,17 +849,32 @@ func (s *Store) latin1SearchSQL(query string) string {
 
 // pgSelectedWordsSQL selects as selected one page of word_matches, as
 // pgWordMatches renders them, ranked by matched words. The
-// all-word pass applies its offset inside word_matches.
-func pgSelectedWordsSQL(scopeWhere, matches string, pb *paramBuilder, limit, offset int, all bool) string {
-	if all {
+// all-word pass applies its offset inside word_matches unless uniqueSessions
+// requires deduplicating per session first.
+func pgSelectedWordsSQL(scopeWhere, matches string, pb *paramBuilder, limit, offset int, innerWindowed, uniqueSessions bool) string {
+	if innerWindowed {
 		offset = 0
+	}
+	selectedBody := `SELECT session_id, ordinal, sort_ts, n FROM word_matches
+					WHERE n >= 1 ORDER BY n DESC, sort_ts DESC NULLS LAST, session_id ASC, ordinal ASC`
+	if uniqueSessions {
+		selectedBody = `SELECT session_id, ordinal, sort_ts, n FROM (
+						SELECT session_id, ordinal, sort_ts, n,
+							ROW_NUMBER() OVER (
+								PARTITION BY session_id
+								ORDER BY n DESC, sort_ts DESC NULLS LAST, ordinal ASC
+							) AS session_rn
+						FROM word_matches
+						WHERE n >= 1
+					) dedup
+					WHERE session_rn = 1
+					ORDER BY n DESC, sort_ts DESC NULLS LAST, session_id ASC, ordinal ASC`
 	}
 	return fmt.Sprintf(`WITH scoped AS NOT MATERIALIZED (SELECT * FROM sessions WHERE %s), %s,
 				selected AS MATERIALIZED (
-					SELECT session_id, ordinal, sort_ts, n FROM word_matches
-					WHERE n >= 1 ORDER BY n DESC, sort_ts DESC NULLS LAST, session_id ASC, ordinal ASC
+					%s
 					LIMIT %s OFFSET %s
-				)`, scopeWhere, matches, pb.add(limit), pb.add(offset))
+				)`, scopeWhere, matches, selectedBody, pb.add(limit), pb.add(offset))
 }
 
 // pgWordMatches renders CTEs listing as word_matches the messages in from, a
@@ -834,6 +890,14 @@ func pgWordMatches(
 	rawWhere := db.WordCandidateSQL(b, column, words, all)
 	if f.Mode != "fts" {
 		rawWhere += " AND NOT " + b.ContainsPredicate(column, f.Pattern)
+		if f.UniqueSessions {
+			exactCond := "em.session_id = m.session_id AND em.role IN ('user','assistant')"
+			if f.ExcludeSystem {
+				exactCond += " AND em.is_system = FALSE AND " + db.PostgresSystemPrefixSQL("em.content", "em.role")
+			}
+			exactCond += " AND " + b.ContainsPredicate("COALESCE(em.dialogue_text, em.content)", f.Pattern)
+			rawWhere += " AND NOT EXISTS (SELECT 1 FROM messages em WHERE " + exactCond + ")"
+		}
 	}
 	n := strconv.Itoa(len(words.Terms))
 	if !all {
@@ -852,7 +916,7 @@ func pgWordMatches(
 		materialized = " AS"
 	}
 	var order, window string
-	if all {
+	if all && !f.UniqueSessions {
 		order = " ORDER BY sort_ts DESC NULLS LAST, session_id ASC, ordinal ASC"
 		window = order + " LIMIT " + pb.add(f.Limit+1) + " OFFSET " + pb.add(f.Cursor)
 		order += " OFFSET 0"

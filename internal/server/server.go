@@ -302,6 +302,7 @@ func New(
 	backendOptions := []service.DirectBackendOption{
 		service.WithModelGroups(modelGroups), service.WithConfiguredDocbank(cfg),
 		service.WithAccountAliases(cfg.AccountAliases),
+		service.WithDefaultExcludeProjects(cfg.DefaultExcludeProjects),
 	}
 	var sessions service.SessionService
 	if local, ok := database.(*db.DB); ok {

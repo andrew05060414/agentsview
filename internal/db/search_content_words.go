@@ -56,7 +56,7 @@ func RouteContentWords(f ContentSearchFilter) (ContentSearchFilter, ContentWords
 	if f.Mode == "fts" && (hasFTSPrefix(f.Pattern) || strings.HasPrefix(strings.TrimSpace(f.Pattern), `NOT "`)) {
 		return f, ContentWords{}, false
 	}
-	f, q, ok := routeContentWords(f)
+	f, q, ok := routeContentWordsWithCJK(f, true)
 	return f, ContentWords{Terms: mirrorWordForms(q.forms), Phrases: q.phrases}, ok
 }
 
@@ -95,6 +95,10 @@ func hasFTSPrefix(pattern string) bool {
 }
 
 func routeContentWords(f ContentSearchFilter) (ContentSearchFilter, contentWords, bool) {
+	return routeContentWordsWithCJK(f, false)
+}
+
+func routeContentWordsWithCJK(f ContentSearchFilter, allowCJK bool) (ContentSearchFilter, contentWords, bool) {
 	words := f.Mode == "fts" && !explicitFTSExpression(f.Pattern)
 	if f.Mode != "fts" && hasSource(f, "messages") {
 		var quoted bool
@@ -104,7 +108,7 @@ func routeContentWords(f ContentSearchFilter) (ContentSearchFilter, contentWords
 	if !words {
 		return f, contentWords{}, false
 	}
-	q, ok := contentWordsQuery(f.Pattern)
+	q, ok := contentWordsQueryWithCJK(f.Pattern, allowCJK)
 	return f, q, ok
 }
 
@@ -112,7 +116,11 @@ func routeContentWords(f ContentSearchFilter) (ContentSearchFilter, contentWords
 // when the pattern has no word FTS can count, or when it needs the CJK index,
 // whose segmentation the word count does not model.
 func contentWordsQuery(pattern string) (contentWords, bool) {
-	if containsCJK(pattern) {
+	return contentWordsQueryWithCJK(pattern, false)
+}
+
+func contentWordsQueryWithCJK(pattern string, allowCJK bool) (contentWords, bool) {
+	if !allowCJK && containsCJK(pattern) {
 		return contentWords{}, false
 	}
 	natural, err := literalFTSAnalyzer.PrepareNatural(pattern)
@@ -129,6 +137,23 @@ func contentWordsQuery(pattern string) (contentWords, bool) {
 		q.forms = append(q.forms, term.Forms)
 	}
 	return q, true
+}
+
+func countMatchedQueryWords(body, pattern string) int {
+	q, ok := contentWordsQueryWithCJK(pattern, true)
+	if !ok || len(q.forms) == 0 {
+		return 0
+	}
+	matched := 0
+	for _, forms := range q.forms {
+		for _, form := range forms {
+			if _, _, found := CaseInsensitiveSpan(body, form); found {
+				matched++
+				break
+			}
+		}
+	}
+	return matched
 }
 
 // snippetTerm is an FTS expression whose operands locate any query word.
@@ -306,7 +331,11 @@ func selectContentWordPage(ctx context.Context, tx *sql.Tx, f ContentSearchFilte
 		order = []string{"n DESC", "sort_key ASC", "id ASC"}
 	}
 	if !ranked || (q.match == "" && floor == all) {
-		page := `SELECT id, n, sort_key, session_id, ordinal FROM content_word_rows
+		fromRows := `FROM content_word_rows`
+		if f.UniqueSessions {
+			fromRows = `FROM (SELECT *, row_number() OVER (PARTITION BY session_id ORDER BY ` + strings.Join(order, ", ") + `) AS session_rn FROM content_word_rows) WHERE session_rn = 1`
+		}
+		page := `SELECT id, n, sort_key, session_id, ordinal ` + fromRows + `
 			ORDER BY ` + strings.Join(order, ", ") + ` LIMIT ? OFFSET ?`
 		return contentWordPageRows(ctx, tx, f, q, page, order, []any{need, offset})
 	}
@@ -324,9 +353,18 @@ func selectContentWordPage(ctx context.Context, tx *sql.Tx, f ContentSearchFilte
 	if err := tx.QueryRowContext(ctx, `SELECT min(id), max(id) FROM content_word_rows`).Scan(&low, &high); err != nil {
 		return nil, err
 	}
-	page := `SELECT * FROM (SELECT r.id, r.n, f.rank AS sort_key, r.session_id, r.ordinal
+	rankedInner := `SELECT r.id, r.n, f.rank AS sort_key, r.session_id, r.ordinal
 		FROM messages_fts f CROSS JOIN content_word_rows r ON r.id = f.rowid
-		WHERE f.content MATCH ? AND f.rowid BETWEEN ? AND ?)
+		WHERE f.content MATCH ? AND f.rowid BETWEEN ? AND ?`
+	if f.UniqueSessions {
+		rankedInner = `SELECT id, n, sort_key, session_id, ordinal FROM (
+			SELECT r.id, r.n, f.rank AS sort_key, r.session_id, r.ordinal,
+				row_number() OVER (PARTITION BY r.session_id ORDER BY ` + strings.Join(order, ", ") + `) AS session_rn
+			FROM messages_fts f CROSS JOIN content_word_rows r ON r.id = f.rowid
+			WHERE f.content MATCH ? AND f.rowid BETWEEN ? AND ?
+		) WHERE session_rn = 1`
+	}
+	page := `SELECT * FROM (` + rankedInner + `)
 		ORDER BY ` + strings.Join(order, ", ") + ` LIMIT ? OFFSET ?`
 	return contentWordPageRows(ctx, tx, f, q, page, order, []any{match, low, high, need, offset})
 }
@@ -382,6 +420,14 @@ func (db *DB) searchContentWords(
 			}
 			filter.where += ` AND COALESCE(m.dialogue_text, m.content) NOT LIKE ? ESCAPE '\'`
 			filter.args = append(filter.args, "%"+escapeLike(f.Pattern)+"%")
+			if f.UniqueSessions {
+				filter.where += ` AND NOT EXISTS (SELECT 1 FROM messages em WHERE em.session_id = m.session_id AND em.role IN ('user','assistant') AND COALESCE(em.dialogue_text, em.content) LIKE ? ESCAPE '\'`
+				if f.ExcludeSystem {
+					filter.where += ` AND em.is_system = 0 AND ` + SystemPrefixSQL("em.content", "em.role")
+				}
+				filter.where += `)`
+				filter.args = append(filter.args, "%"+escapeLike(f.Pattern)+"%")
+			}
 		}
 		if len(matches) > f.Limit {
 			return matches, nil
@@ -443,10 +489,14 @@ func substringBatchRows(
 	ctx context.Context, tx *sql.Tx, f ContentSearchFilter, union string, args []any,
 	words, skip, need int,
 ) ([]ContentMatch, int, error) {
+	fromUnion := `(` + union + `) u`
+	if f.UniqueSessions {
+		fromUnion = `(SELECT * FROM (SELECT u.*, row_number() OVER (PARTITION BY u.session_id ORDER BY ` + substringOrder + `) AS session_rn FROM (` + union + `) u) WHERE session_rn = 1) u`
+	}
 	query := `SELECT session_id, project, agent, transcript_revision, location, role, tool_name,
 			ordinal, ts, snippet, '', ?, total FROM (
 			SELECT u.*, row_number() OVER (ORDER BY ` + substringOrder + `) AS rn, count(*) OVER () AS total
-			FROM (` + union + `) u)
+			FROM ` + fromUnion + `)
 		WHERE rn > ? AND rn <= ? OR rn = total ORDER BY rn`
 	args = append([]any{words}, args...)
 	args = append(args, skip, skip+need)

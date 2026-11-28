@@ -602,7 +602,8 @@ func TestGetMessages_BodyCursorContinuesUnicodeMessage(t *testing.T) {
 	assert.Equal(t, 10, first.Messages[0].FullLength)
 	require.NotEmpty(t, first.Messages[0].BodyCursor)
 	require.NotEmpty(t, first.TranscriptRevision)
-	assert.Nil(t, first.NextFrom, "body continuation must finish before message pagination advances")
+	require.NotNil(t, first.NextFrom, "top-level next_from should coexist with per-message body_cursor")
+	assert.Equal(t, 2, *first.NextFrom)
 
 	_, second, err := ts.getMessages(t.Context(), nil, getMessagesIn{
 		SessionID: "body", BodyCursor: first.Messages[0].BodyCursor,
@@ -2586,9 +2587,10 @@ func TestSearchContent_BudgetTotal(t *testing.T) {
 		name, mode     string
 		count, want    int
 		capped, legacy bool
+		hasMore        bool
 	}{
-		{name: "legacy", count: 36, want: 18, legacy: true},
-		{name: "capped", count: 600, want: 500, capped: true},
+		{name: "legacy", count: 36, want: 10, capped: true, legacy: true, hasMore: true},
+		{name: "capped", count: 600, want: 20, capped: true, hasMore: true},
 		{name: "semantic", mode: "semantic", count: 30},
 		{name: "hybrid", mode: "hybrid", count: 30},
 	} {
@@ -2610,6 +2612,7 @@ func TestSearchContent_BudgetTotal(t *testing.T) {
 			assert.True(t, fitsResponse(out))
 			assert.Equal(t, tc.want, out.Total)
 			assert.Equal(t, tc.capped, out.TotalCapped)
+			assert.Equal(t, tc.hasMore, out.HasMore)
 			if tc.mode != "" {
 				assert.Positive(t, out.Omitted)
 				assert.Contains(t, out.Note, "Reduce limit")
@@ -2659,7 +2662,7 @@ func TestGetMessages_BudgetAroundLinearContinuation(t *testing.T) {
 	require.NotEmpty(t, out.Messages)
 	assert.Equal(t, anchor, out.Messages[0].Ordinal)
 	require.NotNil(t, out.NextFrom)
-	assert.Equal(t, 0, *out.NextFrom)
+	assert.Equal(t, anchor+1, *out.NextFrom)
 }
 
 func TestSessionToolsResolvePlainIDs(t *testing.T) {
@@ -2806,43 +2809,20 @@ func (s *deadlineContentService) SearchContent(ctx context.Context, req service.
 	return &service.ContentSearchResult{}, nil
 }
 
-func TestSearchContentCountFailure(t *testing.T) {
-	otherErr := errors.New("count failed")
-	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "timed out", http.StatusGatewayTimeout)
-	}))
-	t.Cleanup(daemon.Close)
-	_, httpErr := servicehttp.NewHTTPBackend(daemon.URL, "", false, "").SearchContent(t.Context(), service.ContentSearchRequest{Pattern: "needle"})
-	require.Error(t, httpErr)
-	for _, tc := range []struct {
-		name      string
-		err       error
-		returnErr bool
-	}{
-		{name: "deadline"},
-		{name: "daemon timeout", err: httpErr},
-		{name: "other error", err: otherErr, returnErr: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fake := &deadlineContentService{oversized: true, countErr: tc.err}
-			ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
-			_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", IncludeActive: true, Limit: 20})
-			if tc.returnErr {
-				require.ErrorIs(t, err, tc.err)
-				return
-			}
-			require.NoError(t, err)
-			require.Len(t, fake.deadlines, 2)
-			assert.NotEmpty(t, out.Matches)
-			assert.Positive(t, out.Omitted)
-			assert.True(t, fitsResponse(out))
-			require.NotNil(t, out.NextCursor)
-			assert.Equal(t, out.Matches[len(out.Matches)-1].Ordinal+1, *out.NextCursor)
-			encoded, err := json.Marshal(out)
-			require.NoError(t, err)
-			assert.NotContains(t, string(encoded), `"total":`)
-		})
-	}
+func TestSearchContent_NoCountRescanOverBudget(t *testing.T) {
+	fake := &deadlineContentService{oversized: true, countErr: errors.New("unexpected count rescan")}
+	ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
+	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", IncludeActive: true, Limit: 20})
+	require.NoError(t, err)
+	require.Len(t, fake.deadlines, 1, "over-budget search must not rerun SearchContent to count matches")
+	assert.NotEmpty(t, out.Matches)
+	assert.Positive(t, out.Omitted)
+	assert.True(t, out.HasMore)
+	assert.Equal(t, 20, out.Total)
+	assert.True(t, out.TotalCapped)
+	assert.True(t, fitsResponse(out))
+	require.NotNil(t, out.NextCursor)
+	assert.Equal(t, out.Matches[len(out.Matches)-1].Ordinal+1, *out.NextCursor)
 }
 
 func TestSearchContentSharedDeadline(t *testing.T) {
@@ -2888,4 +2868,129 @@ func TestSearchContentTimeoutAdvice(t *testing.T) {
 	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", IncludeActive: true})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.ErrorContains(t, err, "date_from, project, or session_id")
+}
+
+type slowOrTimeoutService struct {
+	service.SessionService
+	delay   time.Duration
+	err     error
+	calls   int
+	lastReq service.ContentSearchRequest
+	matches []db.ContentMatch
+}
+
+func (s *slowOrTimeoutService) LocalContentScan() bool { return false }
+
+func (s *slowOrTimeoutService) SearchContent(_ context.Context, req service.ContentSearchRequest) (*service.ContentSearchResult, error) {
+	s.calls++
+	s.lastReq = req
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
+	if s.err != nil {
+		return nil, s.err
+	}
+	return &service.ContentSearchResult{
+		Matches:             s.matches,
+		ActiveFilterApplied: true,
+	}, nil
+}
+
+func TestSearchContent_SlowSearchSkipsHints(t *testing.T) {
+	svc := &slowOrTimeoutService{delay: 15 * time.Millisecond}
+	ts := &toolset{
+		svc:                svc,
+		now:                func() time.Time { return fixedNow },
+		slowHintsThreshold: 1 * time.Millisecond,
+	}
+	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, svc.calls, "slow empty search must not invoke follow-up hint probes")
+	assert.Empty(t, out.Hints)
+}
+
+func TestSearchContent_TimeoutSurfacesExplicitError(t *testing.T) {
+	svc := &slowOrTimeoutService{err: fmt.Errorf("pg search: %w", db.ErrSearchTimeout)}
+	ts := &toolset{svc: svc, now: func() time.Time { return fixedNow }}
+	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", IncludeActive: true})
+	require.ErrorIs(t, err, db.ErrSearchTimeout)
+	assert.ErrorContains(t, err, "search timed out")
+}
+
+func TestSearchContent_DefaultsMessagesSourceAndForwardsFlags(t *testing.T) {
+	svc := &slowOrTimeoutService{
+		matches: []db.ContentMatch{{
+			SessionID:   "s1",
+			Project:     "proj",
+			DisplayName: new("Readable Session"),
+			Agent:       "codex",
+			Location:    "message",
+			Role:        "user",
+			Snippet:     "needle",
+		}},
+	}
+	ts := &toolset{svc: svc, now: func() time.Time { return fixedNow }}
+
+	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
+		Pattern:        "needle",
+		UniqueSessions: true,
+		IncludeNoise:   true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"messages"}, svc.lastReq.Sources)
+	assert.True(t, svc.lastReq.UniqueSessions)
+	assert.True(t, svc.lastReq.IncludeNoise)
+	require.Len(t, out.Matches, 1)
+	assert.Equal(t, "Readable Session", out.Matches[0].DisplayName)
+
+	_, _, err = ts.searchContent(t.Context(), nil, searchContentIn{
+		Pattern:   "needle",
+		Locations: []string{"message", "tool_result"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"messages", "tool_result"}, svc.lastReq.Sources)
+}
+
+func TestGetMessages_DialogueTextIncludeThinkingAndLegacySlimming(t *testing.T) {
+	ts, d := newTestToolset(t)
+	dbtest.SeedSession(t, d, "slim", "proj", func(s *db.Session) {
+		s.MessageCount = 4
+		s.UserMessageCount = 1
+	})
+	require.NoError(t, d.InsertMessages(t.Context(), []db.Message{
+		{
+			SessionID: "slim", Ordinal: 0, Role: "user",
+			Content: "question", DialogueText: new("question"),
+		},
+		{
+			SessionID: "slim", Ordinal: 1, Role: "assistant",
+			Content: "raw content with thoughts", ThinkingText: "secret reasoning",
+			DialogueText: new("clean reply"),
+		},
+		{
+			SessionID: "slim", Ordinal: 2, Role: "assistant",
+			Content: "", HasToolUse: true,
+		},
+		{
+			SessionID: "slim", Ordinal: 3, Role: "assistant",
+			Content: "[Thinking]\nold step\n[/Thinking]\n<box><row>legacy answer</row></box>\n{@body}",
+		},
+	}))
+
+	_, page, err := ts.getMessages(t.Context(), nil, getMessagesIn{SessionID: "slim", Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, page.Messages, 3, "empty has_tool_use shell should be filtered by default")
+	assert.Equal(t, "question", page.Messages[0].Content)
+	assert.Equal(t, "clean reply", page.Messages[1].Content)
+	assert.Equal(t, "legacy answer", page.Messages[2].Content)
+
+	_, withThinking, err := ts.getMessages(t.Context(), nil, getMessagesIn{
+		SessionID: "slim", Limit: 10, IncludeThinking: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, withThinking.Messages, 3, "empty has_tool_use shell stays excluded")
+	assert.Contains(t, withThinking.Messages[1].Content, "[Thinking]")
+	assert.Contains(t, withThinking.Messages[1].Content, "secret reasoning")
+	assert.Contains(t, withThinking.Messages[1].Content, "raw content with thoughts")
+	assert.Contains(t, withThinking.Messages[2].Content, "[Thinking]")
 }

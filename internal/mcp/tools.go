@@ -20,14 +20,25 @@ import (
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/service"
 	"go.kenn.io/agentsview/internal/servicehttp"
+	"go.kenn.io/agentsview/internal/stringutil"
 )
+
+const defaultSlowHintsThreshold = 1 * time.Second
 
 // toolset holds the dependencies shared by every tool handler. now is
 // injectable so tests can control the self-reference exclusion window.
 type toolset struct {
-	svc     service.SessionService
-	now     func() time.Time
-	version string
+	svc                service.SessionService
+	now                func() time.Time
+	version            string
+	slowHintsThreshold time.Duration
+}
+
+func (t *toolset) hintsSlowThreshold() time.Duration {
+	if t.slowHintsThreshold > 0 {
+		return t.slowHintsThreshold
+	}
+	return defaultSlowHintsThreshold
 }
 
 func (t *toolset) clock() time.Time {
@@ -517,8 +528,9 @@ type getMessagesIn struct {
 	After              *int     `json:"after,omitempty" jsonschema:"Messages of context after the around anchor, default 5. Requires around; replaces limit on that path."`
 	Roles              []string `json:"roles,omitempty" jsonschema:"Roles to include, e.g. tool. Default: user and assistant only. System messages are always excluded."`
 	MaxCharsPerMessage int      `json:"max_chars_per_message,omitempty" jsonschema:"Truncate each message to this many characters, default 2000, max 20000."`
+	IncludeThinking    bool     `json:"include_thinking,omitempty" jsonschema:"Include thinking blocks and thinking-only messages. Default false."`
 	ExpectedRevision   string   `json:"expected_revision,omitempty" jsonschema:"Revision from search, file references, or an earlier read. Search and file references require the full session ID. Returns source_changed on mismatch."`
-	BodyCursor         string   `json:"body_cursor,omitempty" jsonschema:"Opaque continuation for the remainder of one oversized message. Use before advancing next_from."`
+	BodyCursor         string   `json:"body_cursor,omitempty" jsonschema:"Continuation cursor for the remainder of one oversized message."`
 }
 
 type messageOut struct {
@@ -546,14 +558,15 @@ type getMessagesOut struct {
 }
 
 type messageBodyCursor struct {
-	Version        int      `json:"v"`
-	EvidenceSource string   `json:"s"`
-	SessionID      string   `json:"i"`
-	Revision       string   `json:"r"`
-	Ordinal        int      `json:"o"`
-	Offset         int      `json:"p"`
-	NextFrom       *int     `json:"n,omitempty"`
-	Roles          []string `json:"l,omitempty"`
+	Version         int      `json:"v"`
+	EvidenceSource  string   `json:"s"`
+	SessionID       string   `json:"i"`
+	Revision        string   `json:"r"`
+	Ordinal         int      `json:"o"`
+	Offset          int      `json:"p"`
+	NextFrom        *int     `json:"n,omitempty"`
+	Roles           []string `json:"l,omitempty"`
+	IncludeThinking bool     `json:"t,omitempty"`
 }
 
 func encodeMessageBodyCursor(cursor messageBodyCursor) string {
@@ -593,17 +606,49 @@ func unbindMessageRevision(sessionID, revision string) (string, error) {
 	return value, nil
 }
 
-// filterAndMapMessage applies the get_messages role/system contract to one
-// message -- always drop system content (IsSystem or a legacy system
-// content prefix), then require its role to be in roles (nil/empty roles
-// falls back to user+assistant via roleAllowed) -- and shapes the survivor
-// into a messageOut truncated to maxChars. ok is false when the message was
-// filtered, so the caller can count it.
-func filterAndMapMessage(m db.Message, roles []string, maxChars int) (messageOut, bool) {
+func resolveMessageText(m db.Message, includeThinking bool) string {
+	if includeThinking {
+		text := m.Content
+		if m.ThinkingText != "" && !strings.Contains(text, m.ThinkingText) {
+			thinking := "[Thinking]\n" + m.ThinkingText + "\n[/Thinking]"
+			if text == "" {
+				text = thinking
+			} else {
+				text = thinking + "\n" + text
+			}
+		}
+		return stringutil.StripChatGPTGenUI(text)
+	}
+	if m.DialogueText != nil && (m.Role == "user" || m.Role == "assistant") {
+		return stringutil.StripChatGPTGenUI(*m.DialogueText)
+	}
+	return stringutil.StripChatGPTGenUI(stringutil.StripThinkingBlocks(m.Content))
+}
+
+// filterAndMapMessage applies the get_messages role/system/thinking contract
+// to one message -- always drop system content (IsSystem or a legacy system
+// content prefix), require its role to be in roles (nil/empty roles falls back
+// to user+assistant via roleAllowed), prefer DialogueText when includeThinking
+// is false, strip ChatGPT GenUI tags, and skip empty has_tool_use / thinking-
+// only shells -- and shapes the survivor into a messageOut truncated to
+// maxChars. ok is false when the message was filtered, so the caller can count
+// it.
+func filterAndMapMessage(m db.Message, roles []string, maxChars int, includeThinking bool) (messageOut, bool) {
 	if isSystemMessage(m) || !roleAllowed(m.Role, roles) {
 		return messageOut{}, false
 	}
-	content, cut := truncate(m.Content, maxChars)
+	raw := resolveMessageText(m, includeThinking)
+	if strings.TrimSpace(raw) == "" {
+		if !includeThinking {
+			if m.HasToolUse || m.HasThinking || m.ThinkingText != "" ||
+				m.DialogueText != nil || strings.TrimSpace(m.Content) != "" {
+				return messageOut{}, false
+			}
+		} else if m.HasToolUse {
+			return messageOut{}, false
+		}
+	}
+	content, cut := truncate(raw, maxChars)
 	mo := messageOut{
 		Ordinal:    m.Ordinal,
 		Role:       m.Role,
@@ -614,7 +659,7 @@ func filterAndMapMessage(m db.Message, roles []string, maxChars int) (messageOut
 		Truncated:  cut,
 	}
 	if cut {
-		mo.FullLength = utf8.RuneCountInString(m.Content)
+		mo.FullLength = utf8.RuneCountInString(raw)
 	}
 	return mo, true
 }
@@ -678,7 +723,7 @@ func (t *toolset) getMessages(
 		TranscriptRevision: res.TranscriptRevision,
 	}
 	for _, m := range res.Messages {
-		mo, ok := filterAndMapMessage(m, in.Roles, maxChars)
+		mo, ok := filterAndMapMessage(m, in.Roles, maxChars, in.IncludeThinking)
 		if !ok {
 			out.Filtered++
 			continue
@@ -744,7 +789,7 @@ func (t *toolset) getMessagesAround(
 		TranscriptRevision: res.TranscriptRevision,
 	}
 	for _, m := range res.Messages {
-		mo, ok := filterAndMapMessage(m, roles, maxChars)
+		mo, ok := filterAndMapMessage(m, roles, maxChars, in.IncludeThinking)
 		if !ok {
 			out.Filtered++
 			continue
@@ -765,8 +810,10 @@ func (t *toolset) getMessagesAround(
 func (t *toolset) fitMessagePage(ctx context.Context, out *getMessagesOut, scanned []db.Message, source string, in getMessagesIn) error {
 	revision := out.TranscriptRevision
 	out.TranscriptRevision = bindMessageRevision(in.SessionID, revision)
+	maxChars := clampLimit(
+		in.MaxCharsPerMessage, defaultMaxCharsPerMessage, maxMaxCharsPerMessage)
 	items, baseNext, filtered := out.Messages, out.NextFrom, out.Filtered
-	attachBodyCursors(out, source, in.SessionID, revision, in.Roles)
+	attachBodyCursors(out, source, in.SessionID, revision, in.Roles, in.IncludeThinking)
 	if fitsResponse(out) {
 		return nil
 	}
@@ -792,7 +839,7 @@ func (t *toolset) fitMessagePage(ctx context.Context, out *getMessagesOut, scann
 				if m.Ordinal == last {
 					break
 				}
-				if isSystemMessage(m) || !roleAllowed(m.Role, in.Roles) {
+				if _, ok := filterAndMapMessage(m, in.Roles, maxChars, in.IncludeThinking); !ok {
 					out.Filtered++
 				}
 			}
@@ -800,13 +847,13 @@ func (t *toolset) fitMessagePage(ctx context.Context, out *getMessagesOut, scann
 	}
 	n := fitPrefix(len(items), func(k int) bool {
 		cut(k)
-		attachBodyCursors(out, source, in.SessionID, revision, in.Roles)
+		attachBodyCursors(out, source, in.SessionID, revision, in.Roles, in.IncludeThinking)
 		return fitsResponse(out)
 	})
 	if i := anchorBeyond(items, in.Around, n); i >= 0 {
-		first := items[0].Ordinal
+		next := items[i].Ordinal + 1
 		out.Omitted, out.Filtered = len(items)-1, 0
-		return fitSingle(out, items[i:i+1], &first, source, revision, in)
+		return fitSingle(out, items[i:i+1], &next, source, revision, in)
 	}
 	if n == 0 {
 		cut(1)
@@ -832,7 +879,7 @@ func anchorBeyond(items []messageOut, around *int, n int) int {
 // continues from next.
 func fitSingle(out *getMessagesOut, msgs []messageOut, next *int, source, revision string, in getMessagesIn) error {
 	out.Messages, out.NextFrom = msgs, next
-	attachBodyCursors(out, source, in.SessionID, revision, in.Roles)
+	attachBodyCursors(out, source, in.SessionID, revision, in.Roles, in.IncludeThinking)
 	if fitsResponse(out) {
 		return nil
 	}
@@ -841,9 +888,9 @@ func fitSingle(out *getMessagesOut, msgs []messageOut, next *int, source, revisi
 		roles = []string{msgs[0].Role}
 	}
 	out.Messages, out.NextFrom = msgs[:0], next
-	progress := fitOneMessage(out, &msgs[0], messageBodyCursor{EvidenceSource: source, SessionID: in.SessionID, Revision: revision, Ordinal: msgs[0].Ordinal, NextFrom: next, Roles: roles})
+	progress := fitOneMessage(out, &msgs[0], messageBodyCursor{EvidenceSource: source, SessionID: in.SessionID, Revision: revision, Ordinal: msgs[0].Ordinal, NextFrom: next, Roles: roles, IncludeThinking: in.IncludeThinking})
 	out.Messages = msgs
-	attachBodyCursors(out, source, in.SessionID, revision, in.Roles)
+	attachBodyCursors(out, source, in.SessionID, revision, in.Roles, in.IncludeThinking)
 	if !progress || !fitsResponse(out) {
 		return errors.New("message metadata exceeds response budget")
 	}
@@ -869,10 +916,9 @@ func fitOneMessage(out *getMessagesOut, item *messageOut, cursor messageBodyCurs
 }
 
 func attachBodyCursors(
-	out *getMessagesOut, evidenceSource, sessionID, revision string, roles []string,
+	out *getMessagesOut, evidenceSource, sessionID, revision string, roles []string, includeThinking bool,
 ) {
 	nextFrom := out.NextFrom
-	hasBodyCursor := false
 	for i := range out.Messages {
 		if !out.Messages[i].Truncated {
 			continue
@@ -886,7 +932,6 @@ func attachBodyCursors(
 		if evidenceSource == "" || revision == "" {
 			continue
 		}
-		hasBodyCursor = true
 		cursorRoles := roles
 		if len(roles) > 0 {
 			cursorRoles = []string{out.Messages[i].Role}
@@ -895,11 +940,8 @@ func attachBodyCursors(
 			Version: 2, EvidenceSource: evidenceSource, SessionID: sessionID,
 			Revision: revision, Ordinal: out.Messages[i].Ordinal,
 			Offset: utf8.RuneCountInString(out.Messages[i].Content), NextFrom: nextFrom,
-			Roles: cursorRoles,
+			Roles: cursorRoles, IncludeThinking: includeThinking,
 		})
-	}
-	if hasBodyCursor {
-		out.NextFrom = nil
 	}
 }
 
@@ -939,10 +981,10 @@ func (t *toolset) getMessageBodyContinuation(
 	// explicit-role listing continues under exactly the roles that made
 	// the message visible. The message is still sliced from the raw
 	// content below, so the mapped output is intentionally discarded.
-	if _, ok := filterAndMapMessage(message, cursor.Roles, maxChars); !ok {
+	if _, ok := filterAndMapMessage(message, cursor.Roles, maxChars, cursor.IncludeThinking); !ok {
 		return nil, getMessagesOut{}, fmt.Errorf("%w: cited message is not available", service.ErrSourceChanged)
 	}
-	runes := []rune(message.Content)
+	runes := []rune(resolveMessageText(message, cursor.IncludeThinking))
 	if cursor.Offset >= len(runes) {
 		return nil, getMessagesOut{}, errors.New("invalid body_cursor offset")
 	}
@@ -976,10 +1018,13 @@ func (t *toolset) getMessageBodyContinuation(
 // --- search_content ---
 
 type searchContentIn struct {
-	Pattern          string   `json:"pattern,omitempty" jsonschema:"Semantic/hybrid query, whitespace-separated literals for terms, substring, or regex over messages, thinking, and tools. Required unless concepts or session_id is set. Fully quoted substring matches exact text. Mutually exclusive with concepts."`
-	Concepts         []string `json:"concepts,omitempty" jsonschema:"Two to five concepts with evidence in the same session, possibly across messages. Always uses semantic mode, does not page, and is mutually exclusive with pattern."`
-	Mode             string   `json:"mode,omitempty" jsonschema:"substring (default), regex, terms, semantic, or hybrid. Prefer hybrid for contextual questions. Hybrid returns keyword matches with a note when search by meaning is unavailable; semantic requires a ready index."`
-	Scope            string   `json:"scope,omitempty" jsonschema:"Substring/regex/terms/semantic/hybrid result scope: top, all (default), or subordinate."`
+	Pattern          string   `json:"pattern,omitempty" jsonschema:"Literal query (whitespace-separated literals for terms, substring, or regex), or semantic query when semantic search is enabled. Required unless concepts or session_id is set. Fully quoted substring matches exact text."`
+	Concepts         []string `json:"concepts,omitempty" jsonschema:"Two to five concepts with evidence in the same session; requires semantic search and is mutually exclusive with pattern."`
+	Mode             string   `json:"mode,omitempty" jsonschema:"substring (default), regex, terms, semantic, or hybrid."`
+	Locations        []string `json:"locations,omitempty" jsonschema:"Restrict matches to one or more sources: message (default), thinking, tool_input, or tool_result."`
+	UniqueSessions   bool     `json:"unique_sessions,omitempty" jsonschema:"Return at most one match per session before paging and limit."`
+	IncludeNoise     bool     `json:"include_noise,omitempty" jsonschema:"Include projects excluded by default_exclude_projects."`
+	Scope            string   `json:"scope,omitempty" jsonschema:"Result scope: top, all (default), or subordinate."`
 	Project          string   `json:"project,omitempty" jsonschema:"Restrict to one project."`
 	Agent            string   `json:"agent,omitempty" jsonschema:"Restrict to one agent."`
 	SessionID        string   `json:"session_id,omitempty" jsonschema:"Full stored session ID or raw UUID matching one session. Without pattern or concepts, list its messages, ignoring mode and include flags and including active, one-shot, and automated sessions."`
@@ -994,6 +1039,30 @@ type searchContentIn struct {
 	IncludeOneShot   bool     `json:"include_one_shot,omitempty" jsonschema:"Include one-shot sessions in pattern and concept searches. Default false."`
 	IncludeAutomated bool     `json:"include_automated,omitempty" jsonschema:"Include automated sessions in pattern and concept searches. Default false."`
 	Context          int      `json:"context,omitempty" jsonschema:"Messages of context before/after each match (max 10)."`
+}
+
+func normalizeMCPLocations(locs []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(locs))
+	out := make([]string, 0, len(locs))
+	for _, raw := range locs {
+		loc := strings.ToLower(strings.TrimSpace(raw))
+		switch loc {
+		case "message", "messages":
+			loc = "messages"
+		case "thinking", "tool_input", "tool_result":
+		default:
+			return nil, fmt.Errorf(
+				"invalid locations entry %q (want message, thinking, tool_input, or tool_result)",
+				raw,
+			)
+		}
+		if _, ok := seen[loc]; ok {
+			continue
+		}
+		seen[loc] = struct{}{}
+		out = append(out, loc)
+	}
+	return out, nil
 }
 
 // contextMessage is a truncated view of a service-level db.Message, used
@@ -1022,6 +1091,7 @@ type contentMatch struct {
 	WebURL          string   `json:"web_url,omitempty" jsonschema:"Browser URL for this session; use this URL when linking to it."`
 	SessionID       string   `json:"session_id"`
 	Project         string   `json:"project,omitempty"`
+	DisplayName     string   `json:"display_name,omitempty"`
 	Agent           string   `json:"agent"`
 	Location        string   `json:"location" jsonschema:"Where the match occurred: one of message, thinking, tool_input, or tool_result."`
 	Role            string   `json:"role,omitempty"`
@@ -1049,6 +1119,7 @@ type searchContentOut struct {
 	Hints          []service.ContentSearchHint `json:"hints,omitempty"`
 	Matches        []contentMatch              `json:"matches"`
 	Omitted        int                         `json:"omitted,omitempty"`
+	HasMore        bool                        `json:"has_more,omitempty" jsonschema:"True when more matches exist beyond this page."`
 	Total          int                         `json:"total,omitzero"`
 	TotalCapped    bool                        `json:"total_capped,omitempty" jsonschema:"True when total is a lower bound."`
 	NextCursor     *int                        `json:"next_cursor,omitempty"`
@@ -1102,29 +1173,6 @@ func validateSearchDates(from, to string) error {
 		return errors.New("date_from must not be after date_to")
 	}
 	return nil
-}
-
-func (t *toolset) countContentMatches(ctx context.Context, req service.ContentSearchRequest, legacy bool, keep func(db.ContentMatch) bool) (int, bool, error) {
-	req.Context, req.Limit = 0, maxContentSearchLimit
-	cursor, total, scanned := 0, 0, 0
-	for {
-		req.Cursor = cursor
-		res, err := t.svc.SearchContent(ctx, req)
-		if err != nil {
-			return 0, false, contentSearchError(err)
-		}
-		for _, m := range res.Matches {
-			if !legacy || keep(m) {
-				total++
-			}
-		}
-		scanned += len(res.Matches)
-		more := res.NextCursor > 0 && len(res.Matches) > 0
-		if !more || scanned >= contentTotalCap {
-			return min(total, contentTotalCap), more || total > contentTotalCap, nil
-		}
-		cursor = res.NextCursor
-	}
 }
 
 func (t *toolset) searchContent(
@@ -1206,15 +1254,25 @@ func (t *toolset) searchContent(
 		Context:            in.Context,
 		IncludeOneShot:     in.IncludeOneShot,
 		IncludeAutomated:   in.IncludeAutomated,
+		UniqueSessions:     in.UniqueSessions,
+		IncludeNoise:       in.IncludeNoise,
 		ExcludeSessionIDs:  excludeSessions,
 		ExcludeActiveSince: cutoff,
 	}
-	if listing {
+	if len(in.Locations) > 0 {
+		sources, err := normalizeMCPLocations(in.Locations)
+		if err != nil {
+			return nil, searchContentOut{}, err
+		}
+		req.Sources = sources
+	} else {
 		req.Sources = []string{"messages"}
 	}
 	ctx, cancel := service.ContentSearchContext(ctx, t.svc, req)
 	defer cancel()
+	searchStart := time.Now()
 	res, err := t.svc.SearchContent(ctx, req)
+	searchElapsed := time.Since(searchStart)
 	if err != nil {
 		return nil, searchContentOut{}, contentSearchError(err)
 	}
@@ -1263,7 +1321,8 @@ func (t *toolset) searchContent(
 		}
 		rawIndexes = append(rawIndexes, i)
 		out.Matches = append(out.Matches, contentMatch{
-			WebURL: m.WebURL, SessionID: m.SessionID, Project: m.Project, Agent: m.Agent,
+			WebURL: m.WebURL, SessionID: m.SessionID, Project: m.Project,
+			DisplayName: strval(m.DisplayName), Agent: m.Agent,
 			Location: m.Location, Role: m.Role, Ordinal: m.Ordinal,
 			Timestamp: m.Timestamp, Snippet: m.Snippet, Score: m.Score,
 			MatchedWords: m.MatchedWords,
@@ -1279,8 +1338,11 @@ func (t *toolset) searchContent(
 	if res.NextCursor > 0 && len(res.Matches) > 0 {
 		nc := res.NextCursor
 		out.NextCursor = &nc
+		out.HasMore = true
 	}
-	out.Hints = service.SearchContentHints(ctx, t.svc, req, res, false, keepMatch)
+	if ctx.Err() == nil && searchElapsed < t.hintsSlowThreshold() {
+		out.Hints = service.SearchContentHints(ctx, t.svc, req, res, false, keepMatch)
+	}
 	// Hints come only with an empty page.
 	if len(in.Concepts) == 0 && !fitsResponse(out) {
 		items := out.Matches
@@ -1288,16 +1350,18 @@ func (t *toolset) searchContent(
 		if ranked {
 			out.NextCursor, out.Note = nil, strings.TrimSpace(out.Note+" Reduce limit to fit ranked results in one response.")
 		} else if len(items) > 0 {
-			out.Total, out.TotalCapped, err = t.countContentMatches(ctx, req, legacy, keepMatch)
-			if err != nil && !isContentSearchTimeout(err) {
-				return nil, searchContentOut{}, err
-			}
+			// Report a cheap lower bound from the single fetched page instead
+			// of re-running up to 10 full-archive scans.
+			out.Total = in.Cursor + len(items)
+			out.TotalCapped = true
+			out.HasMore = true
 		}
 		n := fitPrefix(len(items), func(k int) bool {
 			out.Matches, out.Omitted = items[:k], len(items)-k
 			if !ranked && k > 0 {
 				next := in.Cursor + rawIndexes[k-1] + 1
 				out.NextCursor = &next
+				out.HasMore = true
 			}
 			return fitsResponse(out)
 		})
@@ -1339,7 +1403,7 @@ func contentSearchError(err error) error {
 
 func isContentSearchTimeout(err error) bool {
 	status, _, ok := servicehttp.HTTPErrorDetails(err)
-	return errors.Is(err, context.DeadlineExceeded) || (ok && status == http.StatusGatewayTimeout)
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, db.ErrSearchTimeout) || (ok && status == http.StatusGatewayTimeout)
 }
 
 // --- get_usage_summary ---

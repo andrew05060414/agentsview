@@ -1,6 +1,7 @@
 package stringutil
 
 import (
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -92,4 +93,130 @@ func isStrippableControl(r rune) bool {
 		return false
 	}
 	return unicode.IsControl(r)
+}
+
+var (
+	reChatGPTGenUITag  = regexp.MustCompile(`(?i)</?(?:box|row)(?:\s+[^>]*)?>`)
+	reChatGPTGenUIBody = regexp.MustCompile(`\{/?@body\}`)
+	reMultiNewlines    = regexp.MustCompile(`\n{3,}`)
+)
+
+// StripChatGPTGenUI removes ChatGPT GenUI/Canvas layout markup (<box>, <row>,
+// {@body}) outside fenced code blocks and normalizes excess blank lines.
+func StripChatGPTGenUI(s string) string {
+	if !strings.Contains(s, "<box") && !strings.Contains(s, "</box") &&
+		!strings.Contains(s, "<row") && !strings.Contains(s, "</row") &&
+		!strings.Contains(s, "{@body}") && !strings.Contains(s, "{/@body}") &&
+		!strings.Contains(s, "<BOX") && !strings.Contains(s, "<ROW") {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	var fence string
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if fence == "" {
+			if f := fencePrefix(trimmed); f != "" {
+				fence = f
+				continue
+			}
+			cleaned := reChatGPTGenUITag.ReplaceAllString(line, "")
+			cleaned = reChatGPTGenUIBody.ReplaceAllString(cleaned, "")
+			if strings.TrimSpace(cleaned) == "" && strings.TrimSpace(line) != "" {
+				lines[i] = ""
+			} else {
+				lines[i] = cleaned
+			}
+		} else if isFenceClose(trimmed, fence) {
+			fence = ""
+		}
+	}
+	out := strings.Join(lines, "\n")
+	out = reMultiNewlines.ReplaceAllString(out, "\n\n")
+	return strings.TrimSpace(out)
+}
+
+// StripThinkingBlocks removes inline [Thinking]...[/Thinking] blocks outside
+// fenced code blocks and normalizes excess blank lines.
+func StripThinkingBlocks(s string) string {
+	if !strings.Contains(s, "[Thinking]") {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	kept := make([]string, 0, len(lines))
+	var fence string
+	inThinking := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if inThinking {
+			if strings.Contains(trimmed, "[/Thinking]") {
+				_, after, _ := strings.Cut(line, "[/Thinking]")
+				inThinking = false
+				if strings.TrimSpace(after) != "" {
+					kept = append(kept, after)
+				}
+			}
+			continue
+		}
+		if fence == "" {
+			if f := fencePrefix(trimmed); f != "" {
+				fence = f
+				kept = append(kept, line)
+				continue
+			}
+			if strings.HasPrefix(trimmed, "[Thinking]") {
+				before, rest, _ := strings.Cut(line, "[Thinking]")
+				if strings.TrimSpace(before) != "" {
+					kept = append(kept, strings.TrimRight(before, " \t"))
+				}
+				if after, closed := cutAfterClosingThinking(rest); closed {
+					if strings.TrimSpace(after) != "" {
+						kept = append(kept, after)
+					}
+				} else {
+					inThinking = true
+				}
+				continue
+			}
+		} else if isFenceClose(trimmed, fence) {
+			fence = ""
+		}
+		kept = append(kept, line)
+	}
+	out := strings.Join(kept, "\n")
+	out = reMultiNewlines.ReplaceAllString(out, "\n\n")
+	return strings.TrimSpace(out)
+}
+
+func cutAfterClosingThinking(s string) (string, bool) {
+	if !strings.Contains(s, "[/Thinking]") {
+		return "", false
+	}
+	_, after, _ := strings.Cut(s, "[/Thinking]")
+	return after, true
+}
+
+func fencePrefix(trimmed string) string {
+	for _, ch := range []byte{'`', '~'} {
+		if len(trimmed) >= 3 && trimmed[0] == ch && trimmed[1] == ch && trimmed[2] == ch {
+			n := 3
+			for n < len(trimmed) && trimmed[n] == ch {
+				n++
+			}
+			return trimmed[:n]
+		}
+	}
+	return ""
+}
+
+func isFenceClose(trimmed, fence string) bool {
+	if len(trimmed) < len(fence) {
+		return false
+	}
+	ch := fence[0]
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] != ch {
+			return i >= len(fence) && strings.TrimSpace(trimmed[i:]) == ""
+		}
+	}
+	return true
 }

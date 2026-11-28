@@ -37,16 +37,17 @@ import (
 // interface (GetSessionFilePath, Reader). Structural nil checks
 // on local+engine replace runtime type assertions.
 type directBackend struct {
-	docbank        *docbank.Client
-	modelGroups    ModelGroups
-	accountAliases map[string]string
-	db             db.Store
-	local          *db.DB
-	engine         *sync.Engine
-	evidenceSource string
-	memoryStatusMu stdsync.Mutex
-	memoryStatus   MemoryStatus
-	memoryStatusAt time.Time
+	docbank                *docbank.Client
+	modelGroups            ModelGroups
+	accountAliases         map[string]string
+	defaultExcludeProjects []string
+	db                     db.Store
+	local                  *db.DB
+	engine                 *sync.Engine
+	evidenceSource         string
+	memoryStatusMu         stdsync.Mutex
+	memoryStatus           MemoryStatus
+	memoryStatusAt         time.Time
 }
 
 // NewDirectBackend returns a full read/write SessionService
@@ -84,6 +85,15 @@ func WithModelGroups(groups ModelGroups) DirectBackendOption {
 // WithAccountAliases provides the configured display names for web accounts.
 func WithAccountAliases(aliases map[string]string) DirectBackendOption {
 	return func(b *directBackend) { b.accountAliases = aliases }
+}
+
+// WithDefaultExcludeProjects configures default project exclusions (exact
+// names or * / ? glob patterns) applied before SQL LIMIT unless overridden per
+// query.
+func WithDefaultExcludeProjects(projects []string) DirectBackendOption {
+	return func(b *directBackend) {
+		b.defaultExcludeProjects = slices.Clone(projects)
+	}
 }
 
 // newEvidenceSource returns a random ID for this backend instance, so a
@@ -1324,30 +1334,36 @@ func (b *directBackend) SearchContent(
 	if err != nil {
 		return nil, err
 	}
+	var excludeProjectPatterns []string
+	if !req.IncludeNoise && req.Project == "" && req.SessionID == "" && len(b.defaultExcludeProjects) > 0 {
+		excludeProjectPatterns = b.defaultExcludeProjects
+	}
 	filter := db.ContentSearchFilter{
-		Pattern:            req.Pattern,
-		Mode:               req.Mode,
-		Sources:            req.Sources,
-		ExcludeSystem:      req.ExcludeSystem,
-		Project:            req.Project,
-		ExcludeProject:     req.ExcludeProject,
-		Machine:            req.Machine,
-		Account:            req.Account,
-		GitBranch:          req.GitBranch,
-		SessionID:          req.SessionID,
-		GitBranchExact:     req.GitBranchExact,
-		Agent:              req.Agent,
-		Date:               req.Date,
-		DateFrom:           req.DateFrom,
-		DateTo:             req.DateTo,
-		Timezone:           req.Timezone,
-		ActiveSince:        req.ActiveSince,
-		ExcludeActiveSince: excludeActiveSince,
-		IncludeChildren:    req.IncludeChildren,
-		IncludeAutomated:   req.IncludeAutomated,
-		IncludeOneShot:     req.IncludeOneShot,
-		ExcludeSessionIDs:  req.ExcludeSessionIDs,
-		Scope:              req.Scope,
+		Pattern:                req.Pattern,
+		Mode:                   req.Mode,
+		Sources:                req.Sources,
+		ExcludeSystem:          req.ExcludeSystem,
+		Project:                req.Project,
+		ExcludeProject:         req.ExcludeProject,
+		ExcludeProjectPatterns: excludeProjectPatterns,
+		Machine:                req.Machine,
+		Account:                req.Account,
+		GitBranch:              req.GitBranch,
+		SessionID:              req.SessionID,
+		GitBranchExact:         req.GitBranchExact,
+		Agent:                  req.Agent,
+		Date:                   req.Date,
+		DateFrom:               req.DateFrom,
+		DateTo:                 req.DateTo,
+		Timezone:               req.Timezone,
+		ActiveSince:            req.ActiveSince,
+		ExcludeActiveSince:     excludeActiveSince,
+		IncludeChildren:        req.IncludeChildren,
+		IncludeAutomated:       req.IncludeAutomated,
+		IncludeOneShot:         req.IncludeOneShot,
+		UniqueSessions:         req.UniqueSessions,
+		ExcludeSessionIDs:      req.ExcludeSessionIDs,
+		Scope:                  req.Scope,
 		// The store builds snippets from the full source field and redacts
 		// secrets (including ones straddling the snippet window) unless reveal
 		// is set. Redacting the pre-truncated snippet here would miss those.
@@ -1426,8 +1442,8 @@ func (b *directBackend) SearchContent(
 }
 
 // contentContextConcurrency bounds the context-window reads one content
-// search page starts at once on a networked store.
-const contentContextConcurrency = 8
+// search page starts at once on a networked store (kept <= default PG pool of 5).
+const contentContextConcurrency = 2
 
 // readsOverlap reports whether independent reads on store should run at
 // the same time. Each read on a networked store such as PostgreSQL waits on

@@ -80,7 +80,8 @@ func TestSearchContentTermsAnchorMatchesScan(t *testing.T) {
 				want, err := d.termsSearchPage(ctx, f, terms, nil)
 				require.NoError(t, err)
 				assert.Equal(t, want, got, "%s scope=%s cursor=%d", pattern, scope, cursor)
-				if len(want.Matches) > 0 {
+				if len(got.Matches) > 0 {
+					assert.Equal(t, len(terms), got.Matches[0].MatchedWords, "terms mode must populate MatchedWords")
 					nonEmpty++
 				}
 			}
@@ -91,38 +92,45 @@ func TestSearchContentTermsAnchorMatchesScan(t *testing.T) {
 
 func TestBuildPostgresTermsSearchSQL(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		pattern  string
-		wantCTEs []string
-		wantSub  string
+		name           string
+		pattern        string
+		uniqueSessions bool
+		wantCTEs       []string
+		wantSub        string
 	}{
 		{
 			name:     "mixed trigram and short cjk",
 			pattern:  "agentsview 记忆 修复",
-			wantCTEs: []string{"raw_scoped AS (", "tri_0 AS MATERIALIZED", "scoped AS MATERIALIZED", "BOOL_OR("},
+			wantCTEs: []string{"raw_scoped AS (", "tri_0 AS MATERIALIZED", "anchor_hits AS MATERIALIZED", "started AS (", "candidates AS (", "EXISTS (SELECT 1 FROM messages x", "page AS (", "COALESCE(m.dialogue_text, m.content)"},
 			wantSub:  "%agentsview%",
 		},
 		{
 			name:     "short cjk only",
 			pattern:  "记忆 修复",
-			wantCTEs: []string{"raw_scoped AS MATERIALIZED", "scoped AS MATERIALIZED", "BOOL_OR("},
+			wantCTEs: []string{"raw_scoped AS (", "anchor_hits AS MATERIALIZED", "started AS (", "candidates AS (", "EXISTS (SELECT 1 FROM messages x", "page AS ("},
 			wantSub:  "%记忆%",
 		},
 		{
-			name:     "trigram only",
-			pattern:  "alpha-term beta-term",
-			wantCTEs: []string{"raw_scoped AS (", "tri_0 AS MATERIALIZED", "scoped AS MATERIALIZED"},
-			wantSub:  "%alpha-term%",
+			name:           "trigram only unique sessions",
+			pattern:        "alpha-term beta-term",
+			uniqueSessions: true,
+			wantCTEs:       []string{"raw_scoped AS (", "tri_0 AS MATERIALIZED", "tri_1 AS MATERIALIZED", "anchor_hits AS MATERIALIZED", "matched AS (", "ROW_NUMBER() OVER (", "WHERE session_rn = 1"},
+			wantSub:        "%alpha-term%",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := ContentSearchFilter{Pattern: tc.pattern, Mode: "terms", DateFrom: "2026-11-21", Limit: 10}
+			f := ContentSearchFilter{
+				Pattern: tc.pattern, Mode: "terms", DateFrom: "2026-11-21",
+				Limit: 10, UniqueSessions: tc.uniqueSessions,
+			}
 			terms := ParseContentSearchTerms(tc.pattern)
 			query, args, err := BuildPostgresTermsSearchSQL(f, terms, PostgresQueryDialect())
 			require.NoError(t, err)
 			for _, want := range tc.wantCTEs {
 				assert.Contains(t, query, want)
 			}
+			assert.NotContains(t, query, "BOOL_OR(")
+			assert.NotContains(t, query, "scoped AS MATERIALIZED")
 			assert.NotContains(t, query, "m.session_id IN (\n\t\t\t\tSELECT session_id FROM messages")
 			assert.Contains(t, fmt.Sprint(args), tc.wantSub)
 			assert.Contains(t, query, fmt.Sprintf("$%d", len(args)))

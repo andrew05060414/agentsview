@@ -82,6 +82,28 @@ func buildTermsAnchorSQL(
 	}
 	order := "subordinate ASC, julianday(sort_ts) DESC, session_id ASC, start_ordinal ASC"
 
+	pageCTE := `page AS (
+			SELECT * FROM candidates c
+			WHERE ` + strings.Join(predicates, " AND ") + `
+			ORDER BY ` + order + `
+			LIMIT ` + b.Add(f.Limit+1) + ` OFFSET ` + b.Add(f.Cursor) + `
+		)`
+	if f.UniqueSessions {
+		pageCTE = `matched AS (
+			SELECT c.*, ROW_NUMBER() OVER (
+				PARTITION BY c.session_id
+				ORDER BY c.subordinate ASC, julianday(c.sort_ts) DESC, c.start_ordinal ASC
+			) AS session_rn
+			FROM candidates c
+			WHERE ` + strings.Join(predicates, " AND ") + `
+		), page AS (
+			SELECT * FROM matched
+			WHERE session_rn = 1
+			ORDER BY ` + order + `
+			LIMIT ` + b.Add(f.Limit+1) + ` OFFSET ` + b.Add(f.Cursor) + `
+		)`
+	}
+
 	query := `
 		WITH scoped AS (
 			SELECT id FROM sessions WHERE ` + where + `
@@ -113,12 +135,7 @@ func buildTermsAnchorSQL(
 			FROM started st
 			JOIN sessions s ON s.id = st.session_id
 			WHERE st.start_ordinal IS NOT NULL
-		), page AS (
-			SELECT * FROM candidates c
-			WHERE ` + strings.Join(predicates, " AND ") + `
-			ORDER BY ` + order + `
-			LIMIT ` + b.Add(f.Limit+1) + ` OFFSET ` + b.Add(f.Cursor) + `
-		)
+		), ` + pageCTE + `
 		SELECT p.session_id, p.project, p.agent, p.transcript_revision, 'message', 'user',
 			p.start_ordinal, MIN(` + frag.timestamp + `),
 			GROUP_CONCAT(` + text("m") + `, char(10) ORDER BY m.ordinal), MAX(m.ordinal),

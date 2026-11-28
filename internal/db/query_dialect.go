@@ -466,6 +466,23 @@ func (b *QueryBuilder) ContainsPredicate(col, pattern string) string {
 		b.dialect.caseInsensitiveLikeEsc
 }
 
+func globToLikePattern(pat string) string {
+	escaped := EscapeLikePattern(pat)
+	var out strings.Builder
+	out.Grow(len(escaped))
+	for i := 0; i < len(escaped); i++ {
+		switch escaped[i] {
+		case '*':
+			out.WriteByte('%')
+		case '?':
+			out.WriteByte('_')
+		default:
+			out.WriteByte(escaped[i])
+		}
+	}
+	return out.String()
+}
+
 // RegexPrefixFilter adds a substring prefilter for a required regex prefix.
 // An empty prefix leaves the query and bind parameters unchanged.
 func (b *QueryBuilder) RegexPrefixFilter(col, prefix string) string {
@@ -879,6 +896,23 @@ func sessionFilterPredicates(
 	if f.ExcludeProject != "" {
 		preds = append(preds,
 			q("project")+" != "+b.Add(f.ExcludeProject))
+	}
+	for _, pat := range f.ExcludeProjectPatterns {
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			continue
+		}
+		if strings.ContainsAny(pat, "*?") {
+			esc := b.dialect.caseInsensitiveLikeEsc
+			if esc != "" {
+				esc = " " + esc
+			}
+			preds = append(preds,
+				"COALESCE("+q("project")+", '') NOT LIKE "+b.Add(globToLikePattern(pat))+esc)
+		} else {
+			preds = append(preds,
+				"COALESCE("+q("project")+", '') != "+b.Add(pat))
+		}
 	}
 	if accounts := CSVFilterValues(f.Account); len(accounts) > 0 {
 		preds = append(preds, inPredicate(q("account"), accounts, b))
