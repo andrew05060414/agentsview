@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -478,4 +480,144 @@ func (r *emptyTrashProbeRows) Next(dest []driver.Value) error {
 	copy(dest, r.values[r.next])
 	r.next++
 	return nil
+}
+
+func TestWrapPGSearchError_StatementTimeout(t *testing.T) {
+	timeoutErr := &pgconn.PgError{
+		Code:    "57014",
+		Message: "canceling statement due to statement timeout",
+	}
+	wrapped := wrapPGSearchError("pg search", timeoutErr)
+	require.ErrorIs(t, wrapped, db.ErrSearchTimeout)
+	require.ErrorContains(t, wrapped, "pg search")
+
+	userCancelErr := &pgconn.PgError{
+		Code:    "57014",
+		Message: "canceling statement due to user request",
+	}
+	nonTimeout := wrapPGSearchError("pg search", userCancelErr)
+	assert.NotErrorIs(t, nonTimeout, db.ErrSearchTimeout)
+}
+
+func TestPGSearchSQL_PartialIndexAndBigmLike(t *testing.T) {
+	f := db.ContentSearchFilter{
+		Pattern:       "飞牛",
+		Mode:          "substring",
+		Sources:       []string{"messages"},
+		ExcludeSystem: true,
+		DialogueOnly:  true,
+	}
+	pb := &paramBuilder{}
+	branch, err := pgMessagesBranch(f, escapeLike(f.Pattern), pb)
+	require.NoError(t, err)
+	assert.Contains(t, branch, "m.role IN ('user', 'assistant') AND NOT m.is_system")
+	assert.Contains(t, branch, `COALESCE(m.dialogue_text, m.content) LIKE $1 ESCAPE E'\\'`)
+	assert.NotContains(t, branch, "ILIKE")
+	assert.Equal(t, []any{"%飞牛%"}, pb.args)
+
+	cand := pgMessagesCandidateBranch(f, "飞牛", &paramBuilder{})
+	assert.Contains(t, cand, "m.role IN ('user', 'assistant') AND NOT m.is_system")
+	assert.Contains(t, cand, `COALESCE(m.dialogue_text, m.content) LIKE $1 ESCAPE E'\\'`)
+
+	fWords, words, ranked := db.RouteContentWords(db.ContentSearchFilter{
+		Pattern:       "Workspace Gmail 账号",
+		Mode:          "substring",
+		Sources:       []string{"messages"},
+		ExcludeSystem: true,
+		DialogueOnly:  true,
+	})
+	require.True(t, ranked)
+	wpb := &paramBuilder{}
+	from := "FROM messages m JOIN scoped s ON s.id = m.session_id WHERE " +
+		pgMessageVisibilityPred(fWords, true)
+	cte := pgWordMatches(fWords, words, false, from, wpb)
+	assert.Contains(t, cte, "m.role IN ('user', 'assistant') AND NOT m.is_system")
+	assert.Contains(t, cte, `COALESCE(m.dialogue_text, m.content) ILIKE $`)
+	assert.Contains(t, cte, `COALESCE(m.dialogue_text, m.content) LIKE $`)
+}
+
+type explainCostConnector struct {
+	mu    sync.Mutex
+	costs map[string]float64
+	err   error
+	modes []pgx.QueryExecMode
+}
+
+func (c *explainCostConnector) Connect(context.Context) (driver.Conn, error) {
+	return &explainCostConn{c: c}, nil
+}
+
+func (c *explainCostConnector) Driver() driver.Driver { return nil }
+
+type explainCostConn struct{ c *explainCostConnector }
+
+func (e *explainCostConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (e *explainCostConn) Close() error                        { return nil }
+func (e *explainCostConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
+func (e *explainCostConn) CheckNamedValue(nv *driver.NamedValue) error {
+	return nil
+}
+
+func (e *explainCostConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if e.c.err != nil {
+		return nil, e.c.err
+	}
+	if !strings.HasPrefix(query, "EXPLAIN (format json)") {
+		return nil, fmt.Errorf("unexpected query: %s", query)
+	}
+	if len(args) > 0 {
+		if mode, ok := args[0].Value.(pgx.QueryExecMode); ok {
+			e.c.mu.Lock()
+			e.c.modes = append(e.c.modes, mode)
+			e.c.mu.Unlock()
+		}
+	}
+	for _, a := range args {
+		s, ok := a.Value.(string)
+		if !ok {
+			continue
+		}
+		for k, cost := range e.c.costs {
+			if strings.Contains(s, k) {
+				payload := fmt.Sprintf(`[{"Plan":{"Total Cost":%v}}]`, cost)
+				return &emptyTrashProbeRows{
+					columns: []string{"QUERY PLAN"},
+					values:  [][]driver.Value{{payload}},
+				}, nil
+			}
+		}
+	}
+	return nil, errors.New("cost missing")
+}
+
+func TestOrderPGTermsByCost(t *testing.T) {
+	conn := &explainCostConnector{
+		costs: map[string]float64{
+			"Workspace": 69574.12,
+			"Gmail":     27617.17,
+			"账号":        1841.80,
+		},
+	}
+	dbConn := sql.OpenDB(conn)
+	t.Cleanup(func() { _ = dbConn.Close() })
+
+	s := &Store{pg: dbConn}
+	got := s.orderPGTermsByCost(t.Context(), []string{"Workspace", "Gmail", "账号"})
+	assert.Equal(t, []string{"账号", "Gmail", "Workspace"}, got)
+	require.Len(t, conn.modes, 3)
+	for _, m := range conn.modes {
+		assert.Equal(t, pgx.QueryExecModeDescribeExec, m)
+	}
+
+	// Second call within TTL hits runtime cache and issues 0 extra EXPLAIN queries.
+	gotCached := s.orderPGTermsByCost(t.Context(), []string{"Workspace", "Gmail", "账号"})
+	assert.Equal(t, []string{"账号", "Gmail", "Workspace"}, gotCached)
+	assert.Len(t, conn.modes, 3)
+
+	errConn := &explainCostConnector{err: errors.New("explain unsupported")}
+	errDB := sql.OpenDB(errConn)
+	t.Cleanup(func() { _ = errDB.Close() })
+	sErr := &Store{pg: errDB}
+	fallback := sErr.orderPGTermsByCost(t.Context(), []string{"Workspace", "Gmail", "账号"})
+	assert.Equal(t, []string{"Workspace", "Gmail", "账号"}, fallback)
 }

@@ -108,7 +108,10 @@ var openPGReadStore = func(
 		return nil, nil, err
 	}
 	if pgCfg.RawTenant != "" {
-		store, err := postgres.NewHostedStore(ctx, pgCfg.URL, pgCfg.Schema, pgCfg.RawTenant, pgCfg.AllowInsecure)
+		store, err := postgres.NewHostedStoreWithOptions(
+			ctx, pgCfg.URL, pgCfg.Schema, pgCfg.RawTenant, pgCfg.AllowInsecure,
+			postgres.OpenOptions{StatementTimeout: pgCfg.StatementTimeout},
+		)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -171,7 +174,7 @@ func detectTransportContext(
 	if err := ctx.Err(); err != nil {
 		return transport{}, err
 	}
-	if isExternalDaemonStarting(dataDir) {
+	if isExternalDaemonStarting(ctx, dataDir) {
 		fmt.Fprintln(daemonProgressWriter(ctx),
 			"server is starting up, waiting...")
 		if waitTimeout <= 0 {
@@ -187,10 +190,10 @@ func detectTransportContext(
 			return transport{}, err
 		}
 	}
-	if sf := FindDaemonRuntime(dataDir, authToken); sf != nil {
+	if sf := FindDaemonRuntime(ctx, dataDir, authToken); sf != nil {
 		return transportFromRuntime(sf), nil
 	}
-	if IsDaemonStarting(dataDir) {
+	if IsDaemonStarting(ctx, dataDir) {
 		fmt.Fprintln(daemonProgressWriter(ctx),
 			"server is starting up, waiting...")
 		if waitTimeout <= 0 {
@@ -202,16 +205,16 @@ func detectTransportContext(
 		if err := ctx.Err(); err != nil {
 			return transport{}, err
 		}
-		if sf := FindDaemonRuntime(dataDir, authToken); sf != nil {
+		if sf := FindDaemonRuntime(ctx, dataDir, authToken); sf != nil {
 			return transportFromRuntime(sf), nil
 		}
 	}
-	if IsLocalDaemonActive(dataDir, authToken) {
+	if IsLocalDaemonActive(ctx, dataDir, authToken) {
 		directErr := errLocalDaemonUnreachable
 		reason := directErr.Error()
 		incompatible := false
 		ahead := false
-		if rt, err := FindIncompatibleDaemonRuntime(dataDir, authToken); err != nil {
+		if rt, err := FindIncompatibleDaemonRuntime(ctx, dataDir, authToken); err != nil {
 			reason = err.Error()
 			directErr = err
 			incompatible = true
@@ -284,6 +287,9 @@ func ensureTransportContext(
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return transport{}, err
+	}
 	if tr.Mode == transportHTTP {
 		if allowReplacement && (intent == transportIntentRead ||
 			intent == transportIntentArchiveWrite) &&
@@ -316,7 +322,7 @@ func ensureTransportContext(
 	}
 	if allowReplacement && (intent == transportIntentRead || intent == transportIntentArchiveWrite) &&
 		!autostartDisabled {
-		if rt, err := FindIncompatibleDaemonRuntime(
+		if rt, err := FindIncompatibleDaemonRuntime(ctx,
 			cfg.DataDir, cfg.AuthToken,
 		); err != nil && rt != nil &&
 			shouldReplaceIncompatibleDaemonRuntime(rt, version) {
@@ -432,7 +438,7 @@ func waitForBackgroundLaunchBeforeArchiveWrite(
 		if err := ctx.Err(); err != nil {
 			return true, err
 		}
-		if IsDaemonStarting(dataDir) {
+		if IsDaemonStarting(ctx, dataDir) {
 			state := readStartupState(dataDir)
 			if state != nil && state.UpdatedAt.After(lastUpdate) {
 				lastUpdate = state.UpdatedAt
@@ -610,6 +616,7 @@ func newService(ctx context.Context,
 		return service.NewDirectBackend(
 			d, nil, service.WithModelGroups(service.NewModelGroups(cfg.ModelAliases)),
 			service.WithConfiguredDocbank(cfg), service.WithAccountAliases(cfg.AccountAliases),
+			service.WithDefaultExcludeProjects(cfg.DefaultExcludeProjects),
 		), cleanup, nil
 	}
 }
@@ -642,9 +649,16 @@ func appendDaemonCompatibilityHint(tr transport, err error) error {
 // pg serve, it runs the replica vector gate so `session search --pg
 // --semantic|--hybrid` and `mcp --pg` get the same semantic search
 // the SQLite direct path wires via installDirectVectorSearcher.
+const defaultPGReadStatementTimeout = 5 * time.Second
+
 func newPGReadService(
 	ctx context.Context, cfg config.Config, pgCfg config.PGConfig,
 ) (service.SessionService, func(), error) {
+	if pgCfg.StatementTimeout == 0 {
+		pgCfg.StatementTimeout = defaultPGReadStatementTimeout
+	} else if pgCfg.StatementTimeout < 0 {
+		pgCfg.StatementTimeout = 0
+	}
 	store, cleanup, err := openPGReadStore(ctx, cfg, pgCfg)
 	if err != nil {
 		if cleanup != nil {
@@ -661,5 +675,6 @@ func newPGReadService(
 	return service.NewReadOnlyBackend(
 		store, service.WithModelGroups(service.NewModelGroups(cfg.ModelAliases)),
 		service.WithConfiguredDocbank(cfg),
+		service.WithDefaultExcludeProjects(cfg.DefaultExcludeProjects),
 	), cleanup, nil
 }

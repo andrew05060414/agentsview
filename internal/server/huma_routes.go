@@ -480,7 +480,7 @@ func handleHumaContextError(err error) error {
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, db.ErrSearchTimeout) {
 		return apiError(http.StatusGatewayTimeout, "gateway timeout")
 	}
 	return nil

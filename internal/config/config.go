@@ -76,12 +76,13 @@ type PGConfig struct {
 	RawAttemptSeconds int    `toml:"raw_attempt_seconds" json:"raw_attempt_seconds,omitempty"`
 	RawMaxAttempts    int    `toml:"raw_max_attempts" json:"raw_max_attempts,omitempty"`
 
-	URL             string   `toml:"url" json:"url"`
-	Schema          string   `toml:"schema" json:"schema"`
-	MachineName     string   `toml:"machine_name" json:"machine_name"`
-	AllowInsecure   bool     `toml:"allow_insecure" json:"allow_insecure"`
-	Projects        []string `toml:"projects" json:"projects,omitempty"`
-	ExcludeProjects []string `toml:"exclude_projects" json:"exclude_projects,omitempty"`
+	URL              string        `toml:"url" json:"url"`
+	Schema           string        `toml:"schema" json:"schema"`
+	MachineName      string        `toml:"machine_name" json:"machine_name"`
+	AllowInsecure    bool          `toml:"allow_insecure" json:"allow_insecure"`
+	Projects         []string      `toml:"projects" json:"projects,omitempty"`
+	ExcludeProjects  []string      `toml:"exclude_projects" json:"exclude_projects,omitempty"`
+	StatementTimeout time.Duration `toml:"statement_timeout" json:"statement_timeout,omitempty"`
 	// PushVectors gates the vector phase of pg push. A pointer so an
 	// absent key defaults to enabled without a load-time default pass.
 	PushVectors *bool `toml:"push_vectors" json:"push_vectors,omitempty"`
@@ -110,13 +111,14 @@ type ResolvedPGTarget struct {
 var pgConfigKeys = map[string]struct{}{
 	"raw_tenant": {}, "raw_derivation": {}, "raw_poll_seconds": {}, "raw_attempt_seconds": {}, "raw_max_attempts": {},
 
-	"url":              {},
-	"schema":           {},
-	"machine_name":     {},
-	"allow_insecure":   {},
-	"projects":         {},
-	"exclude_projects": {},
-	"push_vectors":     {},
+	"url":               {},
+	"schema":            {},
+	"machine_name":      {},
+	"allow_insecure":    {},
+	"projects":          {},
+	"exclude_projects":  {},
+	"push_vectors":      {},
+	"statement_timeout": {},
 }
 
 // ClickHouseConfig holds ClickHouse connection settings for push and serve.
@@ -1161,48 +1163,49 @@ type Config struct {
 	CodexCloud CodexCloudConfig `json:"-" toml:"-"`
 	// ClaudeAI is the organizations setting of [agents.claude-ai], read
 	// from config.toml only.
-	ClaudeAI             ClaudeAIConfig              `json:"-" toml:"-"`
-	Host                 string                      `json:"host" toml:"host"`
-	Port                 int                         `json:"port" toml:"port"`
-	ChartPalette         ChartPalette                `json:"chart_palette" toml:"chart_palette"`
-	ZoomLevel            *ZoomLevel                  `json:"zoom_level,omitempty" toml:"zoom_level,omitempty"`
-	DataDir              string                      `json:"data_dir" toml:"data_dir"`
-	DBPath               string                      `json:"-" toml:"-"`
-	PublicURL            string                      `json:"public_url,omitempty" toml:"public_url"`
-	PublicOrigins        []string                    `json:"public_origins,omitempty" toml:"public_origins"`
-	Proxy                ProxyConfig                 `json:"proxy,omitempty" toml:"proxy"`
-	WatchExcludePatterns []string                    `json:"watch_exclude_patterns,omitempty" toml:"watch_exclude_patterns"`
-	DisabledAgents       []parser.AgentType          `json:"disabled_agents,omitempty" toml:"disabled_agents"`
-	CursorSecret         string                      `json:"cursor_secret" toml:"cursor_secret"`
-	CursorAdminAPIKey    string                      `json:"cursor_admin_api_key,omitempty" toml:"cursor_admin_api_key"`
-	CursorAdminEmail     string                      `json:"cursor_admin_email,omitempty" toml:"cursor_admin_email"`
-	CursorAdminUserID    string                      `json:"cursor_admin_user_id,omitempty" toml:"cursor_admin_user_id"`
-	GithubToken          string                      `json:"github_token,omitempty" toml:"github_token"`
-	Terminal             TerminalConfig              `json:"terminal,omitempty" toml:"terminal"`
-	AuthToken            string                      `json:"auth_token,omitempty" toml:"auth_token"`
-	RequireAuth          bool                        `json:"require_auth" toml:"require_auth"`
-	NoBrowser            bool                        `json:"no_browser" toml:"no_browser"`
-	DisableUpdateCheck   bool                        `json:"disable_update_check" toml:"disable_update_check"`
-	PersistentDaemon     bool                        `json:"-" toml:"-"`
-	NoSync               bool                        `json:"-" toml:"-"`
-	SkipInitialSync      bool                        `json:"-" toml:"-"`
-	ArchiveContent       ArchiveContent              `json:"archive_content" toml:"archive_content"`
-	PG                   PGConfig                    `json:"pg,omitempty" toml:"pg"`
-	DefaultPG            string                      `json:"default_pg,omitempty" toml:"default_pg"`
-	PGTargets            map[string]PGConfig         `json:"-" toml:"-"`
-	ClickHouse           ClickHouseConfig            `json:"clickhouse,omitempty" toml:"clickhouse"`
-	DefaultClickHouse    string                      `json:"default_clickhouse,omitempty" toml:"default_clickhouse"`
-	ClickHouseTargets    map[string]ClickHouseConfig `json:"-" toml:"-"`
-	Vector               VectorConfig                `json:"vector,omitempty" toml:"vector"`
-	Recall               RecallConfig                `json:"recall,omitempty" toml:"recall"`
-	ImageText            ImageTextConfig             `json:"image_text,omitempty" toml:"image_text"`
-	Integrations         IntegrationsConfig          `json:"integrations,omitempty" toml:"integrations"`
-	Insights             InsightsConfig              `json:"insights,omitempty" toml:"insights"`
-	Kata                 KataConfig                  `json:"-" toml:"kata"`
-	Friction             FrictionConfig              `json:"friction,omitempty" toml:"friction"`
-	Automated            AutomatedConfig             `json:"automated,omitempty" toml:"automated"`
-	Agent                map[string]AgentConfig      `json:"agent,omitempty" toml:"agent"`
-	WriteTimeout         time.Duration               `json:"-" toml:"-"`
+	ClaudeAI               ClaudeAIConfig              `json:"-" toml:"-"`
+	Host                   string                      `json:"host" toml:"host"`
+	Port                   int                         `json:"port" toml:"port"`
+	ChartPalette           ChartPalette                `json:"chart_palette" toml:"chart_palette"`
+	ZoomLevel              *ZoomLevel                  `json:"zoom_level,omitempty" toml:"zoom_level,omitempty"`
+	DataDir                string                      `json:"data_dir" toml:"data_dir"`
+	DBPath                 string                      `json:"-" toml:"-"`
+	PublicURL              string                      `json:"public_url,omitempty" toml:"public_url"`
+	PublicOrigins          []string                    `json:"public_origins,omitempty" toml:"public_origins"`
+	Proxy                  ProxyConfig                 `json:"proxy,omitempty" toml:"proxy"`
+	WatchExcludePatterns   []string                    `json:"watch_exclude_patterns,omitempty" toml:"watch_exclude_patterns"`
+	DefaultExcludeProjects []string                    `json:"default_exclude_projects,omitempty" toml:"default_exclude_projects"`
+	DisabledAgents         []parser.AgentType          `json:"disabled_agents,omitempty" toml:"disabled_agents"`
+	CursorSecret           string                      `json:"cursor_secret" toml:"cursor_secret"`
+	CursorAdminAPIKey      string                      `json:"cursor_admin_api_key,omitempty" toml:"cursor_admin_api_key"`
+	CursorAdminEmail       string                      `json:"cursor_admin_email,omitempty" toml:"cursor_admin_email"`
+	CursorAdminUserID      string                      `json:"cursor_admin_user_id,omitempty" toml:"cursor_admin_user_id"`
+	GithubToken            string                      `json:"github_token,omitempty" toml:"github_token"`
+	Terminal               TerminalConfig              `json:"terminal,omitempty" toml:"terminal"`
+	AuthToken              string                      `json:"auth_token,omitempty" toml:"auth_token"`
+	RequireAuth            bool                        `json:"require_auth" toml:"require_auth"`
+	NoBrowser              bool                        `json:"no_browser" toml:"no_browser"`
+	DisableUpdateCheck     bool                        `json:"disable_update_check" toml:"disable_update_check"`
+	PersistentDaemon       bool                        `json:"-" toml:"-"`
+	NoSync                 bool                        `json:"-" toml:"-"`
+	SkipInitialSync        bool                        `json:"-" toml:"-"`
+	ArchiveContent         ArchiveContent              `json:"archive_content" toml:"archive_content"`
+	PG                     PGConfig                    `json:"pg,omitempty" toml:"pg"`
+	DefaultPG              string                      `json:"default_pg,omitempty" toml:"default_pg"`
+	PGTargets              map[string]PGConfig         `json:"-" toml:"-"`
+	ClickHouse             ClickHouseConfig            `json:"clickhouse,omitempty" toml:"clickhouse"`
+	DefaultClickHouse      string                      `json:"default_clickhouse,omitempty" toml:"default_clickhouse"`
+	ClickHouseTargets      map[string]ClickHouseConfig `json:"-" toml:"-"`
+	Vector                 VectorConfig                `json:"vector,omitempty" toml:"vector"`
+	Recall                 RecallConfig                `json:"recall,omitempty" toml:"recall"`
+	ImageText              ImageTextConfig             `json:"image_text,omitempty" toml:"image_text"`
+	Integrations           IntegrationsConfig          `json:"integrations,omitempty" toml:"integrations"`
+	Insights               InsightsConfig              `json:"insights,omitempty" toml:"insights"`
+	Kata                   KataConfig                  `json:"-" toml:"kata"`
+	Friction               FrictionConfig              `json:"friction,omitempty" toml:"friction"`
+	Automated              AutomatedConfig             `json:"automated,omitempty" toml:"automated"`
+	Agent                  map[string]AgentConfig      `json:"agent,omitempty" toml:"agent"`
+	WriteTimeout           time.Duration               `json:"-" toml:"-"`
 	// InstallationID identifies this data directory independently of its label.
 	InstallationID string `json:"-" toml:"-"`
 	// InstallationCreatedAt is when InstallationID was created, or zero for
@@ -2058,6 +2061,7 @@ func (c *Config) applyConfigTOML(data string) error {
 		PublicOrigins                  []string               `toml:"public_origins"`
 		Proxy                          ProxyConfig            `toml:"proxy"`
 		WatchExcludePatterns           []string               `toml:"watch_exclude_patterns"`
+		DefaultExcludeProjects         []string               `toml:"default_exclude_projects"`
 		DisabledAgents                 []string               `toml:"disabled_agents"`
 		SyncIncludeCwdPrefixes         []string               `toml:"sync_include_cwd_prefixes"`
 		ScanProtectedPaths             bool                   `toml:"scan_protected_paths"`
@@ -2196,6 +2200,15 @@ func (c *Config) applyConfigTOML(data string) error {
 	if file.WatchExcludePatterns != nil {
 		c.WatchExcludePatterns = file.WatchExcludePatterns
 	}
+	if file.DefaultExcludeProjects != nil {
+		out := make([]string, 0, len(file.DefaultExcludeProjects))
+		for _, p := range file.DefaultExcludeProjects {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
+			}
+		}
+		c.DefaultExcludeProjects = out
+	}
 	if meta.IsDefined("disabled_agents") {
 		disabled, err := NormalizeDisabledAgents(file.DisabledAgents)
 		if err != nil {
@@ -2272,6 +2285,9 @@ func (c *Config) applyConfigTOML(data string) error {
 		}
 		if legacyPG.PushVectors != nil {
 			c.PG.PushVectors = legacyPG.PushVectors
+		}
+		if legacyPG.StatementTimeout != 0 {
+			c.PG.StatementTimeout = legacyPG.StatementTimeout
 		}
 	}
 	legacyCH, namedCH, err := parseClickHouseConfigSection(raw["clickhouse"])

@@ -20,7 +20,7 @@ func pgFTSExpression(pattern, column string, pb *paramBuilder) (string, error) {
 
 func pgFTSSQL(expr *db.FTSExpr, column string, pb *paramBuilder) string {
 	if expr.Op == "term" {
-		return column + " ILIKE '%'||" + pb.add(escapeLike(expr.Term)) + "||'%' ESCAPE E'\\\\'"
+		return db.PostgresContainsPredicate(column, expr.Term, pb.add)
 	}
 	left := pgFTSSQL(expr.Left, column, pb)
 	right := pgFTSSQL(expr.Right, column, pb)

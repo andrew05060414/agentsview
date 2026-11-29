@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -461,9 +462,167 @@ func (b *QueryBuilder) Args() []any {
 
 // ContainsPredicate renders a parameterized case-insensitive substring match.
 func (b *QueryBuilder) ContainsPredicate(col, pattern string) string {
+	if b.dialect.name == "postgres" {
+		return PostgresContainsPredicate(col, pattern, b.Add)
+	}
 	ph := b.Add("%" + EscapeLikePattern(pattern) + "%")
 	return col + " " + b.dialect.caseInsensitiveLike + " " + ph + " " +
 		b.dialect.caseInsensitiveLikeEsc
+}
+
+func hasCasedRune(s string) bool {
+	for _, r := range s {
+		if unicode.IsUpper(r) || unicode.IsLower(r) || unicode.IsTitle(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func countCasedRunes(s string) int {
+	n := 0
+	for _, r := range s {
+		if unicode.IsUpper(r) || unicode.IsLower(r) || unicode.IsTitle(r) {
+			n++
+		}
+	}
+	return n
+}
+
+func longestUncasedRun(s string) string {
+	var best string
+	var bestRunes int
+	var cur strings.Builder
+	curRunes := 0
+	flush := func() {
+		if curRunes > bestRunes {
+			best = cur.String()
+			bestRunes = curRunes
+		}
+		cur.Reset()
+		curRunes = 0
+	}
+	for _, r := range s {
+		if unicode.IsUpper(r) || unicode.IsLower(r) || unicode.IsTitle(r) {
+			flush()
+			continue
+		}
+		cur.WriteRune(r)
+		curRunes++
+	}
+	flush()
+	if bestRunes < 2 {
+		return ""
+	}
+	return best
+}
+
+func likeCaseVariants(s string) []string {
+	variants := []string{""}
+	for _, r := range s {
+		lo := unicode.ToLower(r)
+		up := unicode.ToUpper(r)
+		if lo == up {
+			for i := range variants {
+				variants[i] += string(r)
+			}
+			continue
+		}
+		next := make([]string, 0, len(variants)*2)
+		for _, v := range variants {
+			next = append(next, v+string(lo), v+string(up))
+		}
+		variants = next
+	}
+	seen := make(map[string]struct{}, len(variants))
+	out := make([]string, 0, len(variants))
+	for _, v := range variants {
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func isLowerASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func hasPunctuationJoinedLowercase(s string) bool {
+	if len(s) < 3 || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	joined := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 || (c >= 'A' && c <= 'Z') {
+			return false
+		}
+		if (c == '-' || c == '/' || c == '.') && i > 0 && i+1 < len(s) &&
+			isLowerASCIIAlnum(s[i-1]) && isLowerASCIIAlnum(s[i+1]) {
+			joined = true
+		}
+	}
+	return joined
+}
+
+// PostgresContainsPredicate renders a PostgreSQL substring match predicate on
+// col using LIKE (~~) for case-invariant, CJK, punctuation-joined lowercase
+// identifiers, or short (<3 rune) terms so pg_bigm GIN indexes accelerate them
+// (or pg_trgm skips case-folding TOAST rechecks), while keeping ILIKE (~~*)
+// for >=3-rune ASCII/cased terms so pg_trgm stays case-insensitive.
+func PostgresContainsPredicate(col, pattern string, add func(any) string) string {
+	likeClause := func(pat string) string {
+		ph := add("%" + EscapeLikePattern(pat) + "%")
+		return col + " LIKE " + ph + ` ESCAPE E'\\'`
+	}
+	ilikeClause := func(pat string) string {
+		ph := add("%" + EscapeLikePattern(pat) + "%")
+		return col + " ILIKE " + ph + ` ESCAPE E'\\'`
+	}
+	if !hasCasedRune(pattern) || hasPunctuationJoinedLowercase(pattern) {
+		return likeClause(pattern)
+	}
+	cjk := containsCJK(pattern)
+	runes := utf8.RuneCountInString(pattern)
+	if runes < 3 || cjk {
+		if cjk {
+			if sub := longestUncasedRun(pattern); sub != "" {
+				return "(" + likeClause(sub) + " AND " + ilikeClause(pattern) + ")"
+			}
+		}
+		if countCasedRunes(pattern) <= 2 {
+			variants := likeCaseVariants(pattern)
+			if len(variants) == 1 {
+				return likeClause(variants[0])
+			}
+			clauses := make([]string, len(variants))
+			for i, v := range variants {
+				clauses[i] = likeClause(v)
+			}
+			return "(" + strings.Join(clauses, " OR ") + ")"
+		}
+	}
+	return ilikeClause(pattern)
+}
+
+func globToLikePattern(pat string) string {
+	escaped := EscapeLikePattern(pat)
+	var out strings.Builder
+	out.Grow(len(escaped))
+	for i := 0; i < len(escaped); i++ {
+		switch escaped[i] {
+		case '*':
+			out.WriteByte('%')
+		case '?':
+			out.WriteByte('_')
+		default:
+			out.WriteByte(escaped[i])
+		}
+	}
+	return out.String()
 }
 
 // RegexPrefixFilter adds a substring prefilter for a required regex prefix.
@@ -879,6 +1038,23 @@ func sessionFilterPredicates(
 	if f.ExcludeProject != "" {
 		preds = append(preds,
 			q("project")+" != "+b.Add(f.ExcludeProject))
+	}
+	for _, pat := range f.ExcludeProjectPatterns {
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			continue
+		}
+		if strings.ContainsAny(pat, "*?") {
+			esc := b.dialect.caseInsensitiveLikeEsc
+			if esc != "" {
+				esc = " " + esc
+			}
+			preds = append(preds,
+				"COALESCE("+q("project")+", '') NOT LIKE "+b.Add(globToLikePattern(pat))+esc)
+		} else {
+			preds = append(preds,
+				"COALESCE("+q("project")+", '') != "+b.Add(pat))
+		}
 	}
 	if accounts := CSVFilterValues(f.Account); len(accounts) > 0 {
 		preds = append(preds, inPredicate(q("account"), accounts, b))

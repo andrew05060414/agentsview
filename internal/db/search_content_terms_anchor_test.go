@@ -80,7 +80,8 @@ func TestSearchContentTermsAnchorMatchesScan(t *testing.T) {
 				want, err := d.termsSearchPage(ctx, f, terms, nil)
 				require.NoError(t, err)
 				assert.Equal(t, want, got, "%s scope=%s cursor=%d", pattern, scope, cursor)
-				if len(want.Matches) > 0 {
+				if len(got.Matches) > 0 {
+					assert.Equal(t, len(terms), got.Matches[0].MatchedWords, "terms mode must populate MatchedWords")
 					nonEmpty++
 				}
 			}
@@ -91,38 +92,68 @@ func TestSearchContentTermsAnchorMatchesScan(t *testing.T) {
 
 func TestBuildPostgresTermsSearchSQL(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		pattern  string
-		wantCTEs []string
-		wantSub  string
+		name           string
+		pattern        string
+		scope          string
+		uniqueSessions bool
+		wantCTEs       []string
+		wantAbsent     []string
+		wantSub        string
 	}{
 		{
 			name:     "mixed trigram and short cjk",
 			pattern:  "agentsview 记忆 修复",
-			wantCTEs: []string{"raw_scoped AS (", "tri_0 AS MATERIALIZED", "scoped AS MATERIALIZED", "BOOL_OR("},
+			wantCTEs: []string{"raw_scoped AS (", "anchor_sessions AS MATERIALIZED (", "top_turns AS MATERIALIZED", "sub_turns AS MATERIALIZED", "CROSS JOIN LATERAL", "EXISTS (", "page AS (", "COALESCE(m.dialogue_text, m.content)", "NOT m.is_system", "ILIKE $", "LIKE $"},
 			wantSub:  "%agentsview%",
 		},
 		{
 			name:     "short cjk only",
 			pattern:  "记忆 修复",
-			wantCTEs: []string{"raw_scoped AS MATERIALIZED", "scoped AS MATERIALIZED", "BOOL_OR("},
+			wantCTEs: []string{"raw_scoped AS (", "anchor_sessions AS MATERIALIZED (", "top_turns AS MATERIALIZED", "sub_turns AS MATERIALIZED", "EXISTS (", "page AS (", "m.role IN ('user','assistant') AND NOT m.is_system", "LIKE $"},
 			wantSub:  "%记忆%",
 		},
 		{
-			name:     "trigram only",
-			pattern:  "alpha-term beta-term",
-			wantCTEs: []string{"raw_scoped AS (", "tri_0 AS MATERIALIZED", "scoped AS MATERIALIZED"},
-			wantSub:  "%alpha-term%",
+			name:           "punctuation lowercase unique sessions",
+			pattern:        "alpha-term beta-term",
+			uniqueSessions: true,
+			wantCTEs:       []string{"raw_scoped AS (", "anchor_sessions AS MATERIALIZED (", "top_turns AS MATERIALIZED", "sub_turns AS MATERIALIZED", "NOT EXISTS (SELECT 1 FROM top_turns tt WHERE tt.session_id = sc.id)", "LIMIT 1"},
+			wantAbsent:     []string{"ROW_NUMBER()"},
+			wantSub:        "%alpha-term%",
+		},
+		{
+			name:       "top scope omits sub_turns",
+			pattern:    "记忆",
+			scope:      "top",
+			wantCTEs:   []string{"top_turns AS MATERIALIZED", "page AS ("},
+			wantAbsent: []string{"sub_turns"},
+			wantSub:    "%记忆%",
+		},
+		{
+			name:       "subordinate scope omits top_turns",
+			pattern:    "记忆",
+			scope:      "subordinate",
+			wantCTEs:   []string{"sub_turns AS MATERIALIZED", "page AS ("},
+			wantAbsent: []string{"top_turns"},
+			wantSub:    "%记忆%",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := ContentSearchFilter{Pattern: tc.pattern, Mode: "terms", DateFrom: "2026-11-21", Limit: 10}
+			f := ContentSearchFilter{
+				Pattern: tc.pattern, Mode: "terms", Scope: tc.scope, DateFrom: "2026-11-21",
+				Limit: 10, UniqueSessions: tc.uniqueSessions,
+			}
 			terms := ParseContentSearchTerms(tc.pattern)
 			query, args, err := BuildPostgresTermsSearchSQL(f, terms, PostgresQueryDialect())
 			require.NoError(t, err)
 			for _, want := range tc.wantCTEs {
 				assert.Contains(t, query, want)
 			}
+			for _, absent := range tc.wantAbsent {
+				assert.NotContains(t, query, absent)
+			}
+			assert.NotContains(t, query, "BOOL_OR(")
+			assert.NotContains(t, query, "scoped AS MATERIALIZED")
+			assert.NotContains(t, query, "tri_0")
 			assert.NotContains(t, query, "m.session_id IN (\n\t\t\t\tSELECT session_id FROM messages")
 			assert.Contains(t, fmt.Sprint(args), tc.wantSub)
 			assert.Contains(t, query, fmt.Sprintf("$%d", len(args)))

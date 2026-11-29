@@ -24,7 +24,15 @@ var _ db.Store = (*Store)(nil)
 func NewStore(
 	ctx context.Context, pgURL, schema string, allowInsecure bool,
 ) (*Store, error) {
-	pg, err := Open(ctx, pgURL, schema, allowInsecure)
+	return NewStoreWithOptions(ctx, pgURL, schema, allowInsecure, OpenOptions{})
+}
+
+// NewStoreWithOptions opens a PostgreSQL connection with the given options and
+// returns a Store.
+func NewStoreWithOptions(
+	ctx context.Context, pgURL, schema string, allowInsecure bool, opts OpenOptions,
+) (*Store, error) {
+	pg, err := OpenWithOptions(ctx, pgURL, schema, allowInsecure, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +112,15 @@ func pgEngine(ctx context.Context, pg hostedQuerier) (bool, string, error) {
 // NewHostedStore opens the read adapter with the same fixed tenant boundary as
 // custody. It fails before serving queries if the runtime role or schema is unsafe.
 func NewHostedStore(ctx context.Context, pgURL, schema, tenant string, allowInsecure bool) (*HostedStore, error) {
-	pg, err := OpenHosted(ctx, pgURL, schema, tenant, allowInsecure)
+	return NewHostedStoreWithOptions(ctx, pgURL, schema, tenant, allowInsecure, OpenOptions{})
+}
+
+// NewHostedStoreWithOptions opens the hosted read adapter with the given
+// session options.
+func NewHostedStoreWithOptions(
+	ctx context.Context, pgURL, schema, tenant string, allowInsecure bool, opts OpenOptions,
+) (*HostedStore, error) {
+	pg, err := OpenHostedWithOptions(ctx, pgURL, schema, tenant, allowInsecure, opts)
 	if err != nil {
 		return nil, err
 	}

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -549,4 +551,83 @@ func TestDirectSearchContentContextSkipsNegativeOrdinal(t *testing.T) {
 	require.Len(t, res.Matches, 1)
 	assert.Nil(t, res.Matches[0].ContextBefore)
 	assert.Nil(t, res.Matches[0].ContextAfter)
+}
+
+type concurrencyStore struct {
+	*fakeContentStore
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+}
+
+func (s *concurrencyStore) GetMessagesWindow(
+	ctx context.Context, sessionID string, w db.MessageWindow,
+) ([]db.Message, error) {
+	cur := s.inFlight.Add(1)
+	for {
+		prev := s.maxInFlight.Load()
+		if cur <= prev || s.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	time.Sleep(10 * time.Millisecond)
+	s.inFlight.Add(-1)
+	return s.fakeContentStore.GetMessagesWindow(ctx, sessionID, w)
+}
+
+func TestContentContextConcurrencyBoundedTo2(t *testing.T) {
+	matches := make([]db.ContentMatch, 8)
+	for i := range matches {
+		matches[i] = db.ContentMatch{SessionID: "s1", Ordinal: i + 2, Snippet: "match"}
+	}
+	store := &concurrencyStore{
+		fakeContentStore: &fakeContentStore{
+			page: db.ContentSearchPage{Matches: matches},
+		},
+	}
+	be := service.NewReadOnlyBackend(store)
+	res, err := be.SearchContent(t.Context(), service.ContentSearchRequest{
+		Pattern: "match", Context: 1,
+	})
+	require.NoError(t, err)
+	require.Len(t, res.Matches, 8)
+	assert.LessOrEqual(t, store.maxInFlight.Load(), int32(2))
+	assert.Equal(t, int32(2), store.maxInFlight.Load())
+}
+
+func TestDefaultExcludeProjects_SQLBeforeLimitAndOverride(t *testing.T) {
+	t.Parallel()
+	d := dbtest.OpenTestDB(t)
+	seedServiceSearchSession(t, d, "noise-1", "agent_worker_1", "needle shared token")
+	seedServiceSearchSession(t, d, "noise-2", "workdir", "needle shared token")
+	seedServiceSearchSession(t, d, "real-1", "agentsview", "needle shared token")
+
+	be := service.NewDirectBackend(d, nil,
+		service.WithDefaultExcludeProjects([]string{"agent_*", "workdir"}),
+	)
+
+	res, err := be.SearchContent(t.Context(), service.ContentSearchRequest{
+		Pattern: "needle",
+		Limit:   1,
+	})
+	require.NoError(t, err)
+	require.Len(t, res.Matches, 1)
+	assert.Equal(t, "real-1", res.Matches[0].SessionID,
+		"default_exclude_projects must filter before SQL LIMIT so limit=1 returns non-noise")
+
+	withNoise, err := be.SearchContent(t.Context(), service.ContentSearchRequest{
+		Pattern:      "needle",
+		IncludeNoise: true,
+		Limit:        10,
+	})
+	require.NoError(t, err)
+	assert.Len(t, withNoise.Matches, 3)
+
+	explicitProj, err := be.SearchContent(t.Context(), service.ContentSearchRequest{
+		Pattern: "needle",
+		Project: "agent_worker_1",
+		Limit:   10,
+	})
+	require.NoError(t, err)
+	require.Len(t, explicitProj.Matches, 1)
+	assert.Equal(t, "noise-1", explicitProj.Matches[0].SessionID)
 }
