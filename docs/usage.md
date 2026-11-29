@@ -659,8 +659,9 @@ choose one under **Layout** in the session header's **View** menu, or set one in
 | Stream  | Chat without speaker labels                |
 | Skim    | One line per message and tool call         |
 
-All four layouts share one reading column. Choose **Default**, **Wider**, or
-**Full** under **Settings > Appearance > Reading width** to control its width.
+All four layouts share one reading column. To control its width, choose
+**Default**, **Wider**, or **Full** under **Reading width** in the session
+header's **View** menu, or under **Settings > Appearance > Reading width**.
 
 ### Focused transcript mode
 
@@ -1199,6 +1200,9 @@ in-flight work.
 
 These actions let you resume where you left off without manually navigating to
 the project directory.
+
+Choose **Copy link to message** in a message's controls to copy a link that
+opens that message.
 
 ### The agentsview:// URL scheme
 

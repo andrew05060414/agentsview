@@ -713,7 +713,16 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // (191: import Antigravity CLI session titles from conversation_summaries.db;
 // native title reconciliation backfills stored sessions without reparsing.)
 // (192: use recorded labels for retained Codex runs.)
-const dataVersion = 192
+// (193: classify Muse Personal runs from the source of their first user item.
+// Scheduled and upkeep runs are stored as session_kind muse-background;
+// delegated browser and subagent runs as non-interactive workers, with
+// subagent runs linked to the session named by their requester field.
+// Re-parse Muse Personal sources in place; source and session identities are
+// unchanged.)
+// (194: link Claude Code forks to the session their derived-from record
+// names and trim the replayed prefix. Re-parse Claude sources in place;
+// source and session identities are unchanged.)
+const dataVersion = 194
 
 const archiveOnlyVersionBase = 1 << 20
 
@@ -1009,9 +1018,10 @@ type DB struct {
 	// archiveContent indexes archiveContentRanks; see SetArchiveContent.
 	archiveContent atomic.Int32
 	// Rebuilds reserve attached IDs before their session rows are restored.
-	archiveRebuildProvenance atomic.Pointer[map[string]ArchiveSessionProvenance]
-	messageFTSRepairPending  atomic.Bool
-	searchIndexRepairPending atomic.Bool
+	archiveRebuildProvenance   atomic.Pointer[map[string]ArchiveSessionProvenance]
+	messageFTSRepairPending    atomic.Bool
+	searchIndexRepairPending   atomic.Bool
+	toolSubstringRepairPending atomic.Bool
 	// writerClosed is set while the writer pool is intentionally closed for a
 	// worker maintenance pass (CloseWriter). It lets write attempts report
 	// ErrWriterClosed instead of the generic read-only error.
@@ -3652,6 +3662,27 @@ func (db *DB) migrateColumns(ctx context.Context, progress OpenProgressFunc, def
 	if deferred {
 		db.searchIndexRepairPending.Store(true)
 	}
+	toolPending, err := prepareToolSubstringIndex(ctx, w)
+	if err != nil {
+		return err
+	}
+	if toolPending {
+		if deferMessageFTSRepair {
+			db.toolSubstringRepairPending.Store(true)
+		} else {
+			progress.report("Building tool search index")
+			log.Print("building SQLite tool search index; scanning tool text")
+			for {
+				done, err := buildToolSubstringBatch(ctx, w)
+				if err != nil {
+					return err
+				}
+				if done {
+					break
+				}
+			}
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -5633,6 +5664,7 @@ func (db *DB) DropFTS(ctx context.Context) error {
 	}
 	stmts = append(stmts, messageFTSDrops...)
 	stmts = append(stmts, dropSubstringIndexSQL...)
+	stmts = append(stmts, dropToolSubstringSQL()...)
 	// One transaction, so an interrupted drop cannot leave the index without
 	// its triggers while the corpus marker still says it is current.
 	tx, err := db.getWriter().BeginTx(ctx, nil)
@@ -5646,30 +5678,48 @@ func (db *DB) DropFTS(ctx context.Context) error {
 		}
 	}
 	if _, err := tx.ExecContext(ctx,
-		"DELETE FROM stats WHERE key IN (?, ?)", cjkFTSFingerprintStatsKey, searchCorpusVersionStatsKey,
+		"DELETE FROM stats WHERE key IN (?, ?, ?)", cjkFTSFingerprintStatsKey, searchCorpusVersionStatsKey, toolSubstringStateKey,
 	); err != nil {
 		return fmt.Errorf("clearing FTS versions: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.toolSubstringRepairPending.Store(false)
+	return nil
 }
 
 // RebuildFTS recreates the FTS tables, triggers, and
 // repopulates the indexes from the messages table.
 func (db *DB) RebuildFTS(ctx context.Context) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	w := db.getWriter()
-	if err := rebuildMessageFTS(ctx, w, nil, false); err != nil {
+	pending, err := func() (bool, error) {
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		w := db.getWriter()
+		if err := rebuildMessageFTS(ctx, w, nil, false); err != nil {
+			return false, err
+		}
+		db.messageFTSRepairPending.Store(false)
+		if err := rebuildSubstringIndex(ctx, w); err != nil {
+			return false, err
+		}
+		pending, err := prepareToolSubstringIndex(ctx, w)
+		if err != nil {
+			return false, err
+		}
+		db.toolSubstringRepairPending.Store(pending)
+		if _, err := ensureCJKFTS(ctx, w, true, false); err != nil {
+			return false, fmt.Errorf("rebuild CJK fts index: %w", err)
+		}
+		db.searchIndexRepairPending.Store(false)
+		return pending, nil
+	}()
+	if err != nil {
 		return err
 	}
-	db.messageFTSRepairPending.Store(false)
-	if err := rebuildSubstringIndex(ctx, w); err != nil {
-		return err
+	if pending {
+		return db.RepairMessageFTS(ctx)
 	}
-	if _, err := ensureCJKFTS(ctx, w, true, false); err != nil {
-		return fmt.Errorf("rebuild CJK fts index: %w", err)
-	}
-	db.searchIndexRepairPending.Store(false)
 	return nil
 }
 
