@@ -91,6 +91,14 @@ type storeRuntime struct {
 	vectorMu                  sync.RWMutex
 	vectorSearcher            db.VectorSearcher
 	semanticUnavailableReason string
+
+	termCostMu sync.Mutex
+	termCosts  map[string]pgTermCostEntry
+}
+
+type pgTermCostEntry struct {
+	cost      float64
+	expiresAt time.Time
 }
 
 type frustrationSaveQueue struct {

@@ -537,6 +537,7 @@ func TestPGSearchSQL_PartialIndexAndBigmLike(t *testing.T) {
 }
 
 type explainCostConnector struct {
+	mu    sync.Mutex
 	costs map[string]float64
 	err   error
 	modes []pgx.QueryExecMode
@@ -566,7 +567,9 @@ func (e *explainCostConn) QueryContext(_ context.Context, query string, args []d
 	}
 	if len(args) > 0 {
 		if mode, ok := args[0].Value.(pgx.QueryExecMode); ok {
+			e.c.mu.Lock()
 			e.c.modes = append(e.c.modes, mode)
+			e.c.mu.Unlock()
 		}
 	}
 	for _, a := range args {
@@ -605,6 +608,11 @@ func TestOrderPGTermsByCost(t *testing.T) {
 	for _, m := range conn.modes {
 		assert.Equal(t, pgx.QueryExecModeDescribeExec, m)
 	}
+
+	// Second call within TTL hits runtime cache and issues 0 extra EXPLAIN queries.
+	gotCached := s.orderPGTermsByCost(t.Context(), []string{"Workspace", "Gmail", "账号"})
+	assert.Equal(t, []string{"账号", "Gmail", "Workspace"}, gotCached)
+	assert.Len(t, conn.modes, 3)
 
 	errConn := &explainCostConnector{err: errors.New("explain unsupported")}
 	errDB := sql.OpenDB(errConn)

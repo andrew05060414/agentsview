@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -119,21 +120,99 @@ func parsePGExplainTotalCost(rawJSON string) (float64, bool) {
 	return entries[0].Plan.TotalCost, true
 }
 
+const (
+	pgTermCostTTL        = 5 * time.Minute
+	pgTermCostMaxEntries = 1024
+)
+
+func termCostCacheKey(explainSQL string, args []any) string {
+	var b strings.Builder
+	b.WriteString(explainSQL)
+	for _, a := range args {
+		b.WriteByte(0)
+		fmt.Fprint(&b, a)
+	}
+	return b.String()
+}
+
+func (s *Store) lookupTermCost(key string, now time.Time) (float64, bool) {
+	rt := s.runtimeState()
+	rt.termCostMu.Lock()
+	defer rt.termCostMu.Unlock()
+	if rt.termCosts == nil {
+		return 0, false
+	}
+	entry, ok := rt.termCosts[key]
+	if !ok {
+		return 0, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(rt.termCosts, key)
+		return 0, false
+	}
+	return entry.cost, true
+}
+
+func (s *Store) storeTermCosts(entries map[string]float64, now time.Time) {
+	if len(entries) == 0 {
+		return
+	}
+	rt := s.runtimeState()
+	rt.termCostMu.Lock()
+	defer rt.termCostMu.Unlock()
+	if rt.termCosts == nil {
+		rt.termCosts = make(map[string]pgTermCostEntry, len(entries))
+	}
+	if len(rt.termCosts)+len(entries) > pgTermCostMaxEntries {
+		for k, v := range rt.termCosts {
+			if !now.Before(v.expiresAt) {
+				delete(rt.termCosts, k)
+			}
+		}
+		if len(rt.termCosts)+len(entries) > pgTermCostMaxEntries {
+			clear(rt.termCosts)
+		}
+	}
+	exp := now.Add(pgTermCostTTL)
+	for k, cost := range entries {
+		rt.termCosts[k] = pgTermCostEntry{cost: cost, expiresAt: exp}
+	}
+}
+
+func (s *Store) explainTermCost(
+	ctx context.Context, explainSQL string, args []any,
+) (float64, bool) {
+	callArgs := append([]any{pgx.QueryExecModeDescribeExec}, args...)
+	var rawJSON string
+	if err := s.pg.QueryRowContext(ctx, explainSQL, callArgs...).Scan(&rawJSON); err != nil {
+		return 0, false
+	}
+	return parsePGExplainTotalCost(rawJSON)
+}
+
 // orderPGTermsByCost asks PostgreSQL's planner (via EXPLAIN, no table scan) for
 // each term's estimated filter cost and puts the cheapest term first so
-// anchor_sessions indexes the rarest term first. Uses QueryExecModeDescribeExec
-// so PostgreSQL does not switch to a parameterized generic plan after 5 calls.
+// anchor_sessions indexes the rarest term first. Caches per-predicate cost in a
+// bounded 5m TTL map and fetches cache misses concurrently over the pool in a
+// single round-trip using QueryExecModeDescribeExec.
 func (s *Store) orderPGTermsByCost(ctx context.Context, terms []string) []string {
 	if s.pg == nil || len(terms) <= 1 {
 		return terms
 	}
-	type rankedTerm struct {
-		term string
-		cost float64
-		idx  int
+	type termSpec struct {
+		idx        int
+		term       string
+		key        string
+		explainSQL string
+		args       []any
+		cost       float64
+		hasCost    bool
 	}
-	ranked := make([]rankedTerm, len(terms))
+	now := time.Now()
+	specs := make([]termSpec, len(terms))
+	uncachedIdx := make([]int, 0, len(terms))
 	anyCost := false
+
 	for i, term := range terms {
 		pb := &paramBuilder{}
 		pred := db.PostgresContainsPredicate(
@@ -141,21 +220,60 @@ func (s *Store) orderPGTermsByCost(ctx context.Context, terms []string) []string
 		explainSQL := s.latin1SearchSQL(
 			"EXPLAIN (format json) SELECT 1 FROM messages m " +
 				"WHERE m.role IN ('user','assistant') AND NOT m.is_system AND " + pred)
-		callArgs := append([]any{pgx.QueryExecModeDescribeExec}, pb.args...)
-		var rawJSON string
-		cost := math.MaxFloat64
-		if err := s.pg.QueryRowContext(ctx, explainSQL, callArgs...).Scan(&rawJSON); err == nil {
-			if parsed, ok := parsePGExplainTotalCost(rawJSON); ok {
-				cost = parsed
-				anyCost = true
+		key := termCostCacheKey(explainSQL, pb.args)
+		specs[i] = termSpec{
+			idx:        i,
+			term:       term,
+			key:        key,
+			explainSQL: explainSQL,
+			args:       pb.args,
+			cost:       math.MaxFloat64,
+		}
+		if cached, ok := s.lookupTermCost(key, now); ok {
+			specs[i].cost = cached
+			specs[i].hasCost = true
+			anyCost = true
+		} else {
+			uncachedIdx = append(uncachedIdx, i)
+		}
+	}
+
+	if len(uncachedIdx) > 1 && s.readTx == nil {
+		var wg sync.WaitGroup
+		wg.Add(len(uncachedIdx))
+		for _, pos := range uncachedIdx {
+			go func(sp *termSpec) {
+				defer wg.Done()
+				if cost, ok := s.explainTermCost(ctx, sp.explainSQL, sp.args); ok {
+					sp.cost = cost
+					sp.hasCost = true
+				}
+			}(&specs[pos])
+		}
+		wg.Wait()
+	} else {
+		for _, pos := range uncachedIdx {
+			sp := &specs[pos]
+			if cost, ok := s.explainTermCost(ctx, sp.explainSQL, sp.args); ok {
+				sp.cost = cost
+				sp.hasCost = true
 			}
 		}
-		ranked[i] = rankedTerm{term: term, cost: cost, idx: i}
 	}
+
+	toStore := make(map[string]float64, len(uncachedIdx))
+	for _, pos := range uncachedIdx {
+		if specs[pos].hasCost {
+			anyCost = true
+			toStore[specs[pos].key] = specs[pos].cost
+		}
+	}
+	s.storeTermCosts(toStore, time.Now())
+
 	if !anyCost {
 		return terms
 	}
-	slices.SortStableFunc(ranked, func(a, b rankedTerm) int {
+	slices.SortStableFunc(specs, func(a, b termSpec) int {
 		if a.cost < b.cost {
 			return -1
 		}
@@ -164,9 +282,9 @@ func (s *Store) orderPGTermsByCost(ctx context.Context, terms []string) []string
 		}
 		return cmp.Compare(a.idx, b.idx)
 	})
-	ordered := make([]string, len(ranked))
-	for i, r := range ranked {
-		ordered[i] = r.term
+	ordered := make([]string, len(specs))
+	for i, sp := range specs {
+		ordered[i] = sp.term
 	}
 	return ordered
 }
