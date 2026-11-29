@@ -69,6 +69,8 @@ type contentSearchInput struct {
 	IncludeChildren    bool               `query:"include_children" doc:"Include child sessions"`
 	IncludeAutomated   bool               `query:"include_automated" doc:"Include automated sessions"`
 	IncludeOneShot     bool               `query:"include_one_shot" doc:"Include one-shot sessions"`
+	UniqueSessions     bool               `query:"unique_sessions" doc:"Deduplicate matches to at most one per session"`
+	IncludeNoise       bool               `query:"include_noise" doc:"Include projects excluded by default_exclude_projects"`
 	ExcludeSession     []string           `query:"exclude_session,explode" doc:"Session IDs to exclude; repeatable"`
 	Limit              int                `query:"limit" minimum:"0" doc:"Maximum number of results"`
 	Cursor             int                `query:"cursor" minimum:"0" doc:"Pagination cursor"`
@@ -175,6 +177,8 @@ func (s *Server) humaSearchContent(
 		IncludeChildren:    in.IncludeChildren,
 		IncludeAutomated:   in.IncludeAutomated,
 		IncludeOneShot:     in.IncludeOneShot,
+		UniqueSessions:     in.UniqueSessions,
+		IncludeNoise:       in.IncludeNoise,
 		ExcludeSessionIDs:  in.ExcludeSession,
 		Scope:              string(in.Scope),
 		Limit:              in.Limit,

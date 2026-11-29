@@ -57,7 +57,7 @@ func (s *Store) GetMessages(
 }
 
 const pgMessageCols = `session_id, ordinal, role, content, thinking_text,
-	timestamp, has_thinking, has_tool_use,
+	dialogue_text, timestamp, has_thinking, has_tool_use,
 	content_length, is_system, model, reasoning_effort, token_usage,
 	context_tokens, output_tokens, provider_id,
 	has_context_tokens, has_output_tokens,
@@ -810,9 +810,10 @@ func scanPGMessages(rows db.MessageRows) ([]db.Message, error) {
 		var m db.Message
 		var ts *time.Time
 		var tokenUsage string
+		var dialogueText sql.NullString
 		if err := rows.Scan(
 			&m.SessionID, &m.Ordinal, &m.Role,
-			&m.Content, &m.ThinkingText, &ts, &m.HasThinking,
+			&m.Content, &m.ThinkingText, &dialogueText, &ts, &m.HasThinking,
 			&m.HasToolUse, &m.ContentLength, &m.IsSystem,
 			&m.Model, &m.ReasoningEffort, &tokenUsage,
 			&m.ContextTokens, &m.OutputTokens,
@@ -826,6 +827,10 @@ func scanPGMessages(rows db.MessageRows) ([]db.Message, error) {
 			return nil, fmt.Errorf(
 				"scanning message: %w", err,
 			)
+		}
+		if dialogueText.Valid {
+			s := dialogueText.String
+			m.DialogueText = &s
 		}
 		m.ID = int64(m.Ordinal)
 		if ts != nil {

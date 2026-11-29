@@ -31,10 +31,14 @@ func WordRegexSQL(b *QueryBuilder, raw string, q ContentWords, all bool) string 
 	}
 	if all {
 		for _, term := range q.Terms {
-			add(wordTermPattern(b, term))
+			parts = append(parts, wordTermMatchSQL(b, raw, term))
 		}
 	}
 	for _, phrase := range q.Phrases {
+		if containsCJK(phrase) {
+			parts = append(parts, b.ContainsPredicate(raw, phrase))
+			continue
+		}
 		words := strings.FieldsFunc(phrase, isSeparator)
 		for i := range words {
 			words[i] = regexp.QuoteMeta(words[i])
@@ -46,14 +50,46 @@ func WordRegexSQL(b *QueryBuilder, raw string, q ContentWords, all bool) string 
 	return "(" + strings.Join(parts, " AND ") + ")"
 }
 
-// WordCountSQL counts query words held as whole words.
+// WordCountSQL counts query words held as whole words (or literal substrings
+// for CJK terms that lack word-boundary spaces).
 func WordCountSQL(b *QueryBuilder, raw string, q ContentWords) string {
 	parts := make([]string, len(q.Terms))
 	for i, term := range q.Terms {
 		parts[i] = "CASE WHEN " + b.ContainsPredicate(raw, wordCandidatePrefix(term[0])) +
-			" AND " + wordPredicate(b, raw, wordTermPattern(b, term)) + " THEN 1 ELSE 0 END"
+			" AND " + wordTermMatchSQL(b, raw, term) + " THEN 1 ELSE 0 END"
 	}
 	return "(" + strings.Join(parts, " + ") + ")"
+}
+
+func wordTermMatchSQL(b *QueryBuilder, raw string, term [][]string) string {
+	if termHasCJK(term) {
+		var alts []string
+		for _, form := range term[0] {
+			if len(term) == 1 {
+				alts = append(alts, b.ContainsPredicate(raw, form))
+			}
+		}
+		if len(alts) > 0 {
+			return "(" + strings.Join(alts, " OR ") + ")"
+		}
+		var joined []string
+		for _, part := range term {
+			joined = append(joined, part[0])
+		}
+		return b.ContainsPredicate(raw, strings.Join(joined, ""))
+	}
+	return wordPredicate(b, raw, wordTermPattern(b, term))
+}
+
+func termHasCJK(term [][]string) bool {
+	for _, part := range term {
+		for _, form := range part {
+			if containsCJK(form) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func wordTermPattern(b *QueryBuilder, term [][]string) string {

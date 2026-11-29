@@ -53,16 +53,22 @@ const ToolGetSessionFileReferences = "get_session_file_references"
 
 const ToolGetCompactionSummaries = "get_compaction_summaries"
 
-var routeInstructions = "\nFind sessions by topic: use " + ToolSearchContent + " with mode hybrid, or " + ToolSearchSessions + " for keywords.\n" +
-	"Find a named session: use " + ToolSearchSessions + " with its name as query.\n" +
-	"Find who owns a PR or task:\n" +
-	"Use " + ToolListSessions + " with pr=owner/repo#N, include_one_shot and include_automated true; page with next_cursor as cursor.\n" +
-	"For every PR, including a URL, use " + ToolSearchContent + " with mode regex and each pattern: PR N\\b, pr N\\b, #N\\b, and /pull/N\\b; for a task ID, use mode substring. Set include_active, include_one_shot, and include_automated true, and current_session_id if known; page with next_cursor as cursor.\n" +
-	"Discard the lookup session, identifying it by this question or search calls if its ID is unknown. Confirm repository and work evidence; use " + ToolGetSessionOverview + " to compare activity, follow children to their parent, and choose the newest valid top-level session.\n" +
-	"See what a session did: use " + ToolGetSessionOverview + ", then " + ToolGetToolCalls + ", " + ToolGetMessages + ", or " + ToolGetChildSessions + ".\n" +
-	"Find recently active sessions: use " + ToolListSessions + " with active_since as an RFC3339 timestamp.\n" +
-	"Session tools accept a stored ID such as codex:<uuid>. A plain UUID works locally or against a --server with API version " + strconv.Itoa(service.RawSessionLookupAPIVersion) + " or later; for an older --server, use the full stored ID from search or list results.\n" +
-	"Results can hide sessions unless a flag is set: include_active in " + ToolSearchSessions + " and " + ToolSearchContent + "; include_one_shot and include_automated in " + ToolListSessions + " and " + ToolSearchContent + "."
+func buildRouteInstructions(semantic bool) string {
+	topicGuide := "\nFind sessions by topic: use " + ToolSearchContent + " with mode terms or substring, or " + ToolSearchSessions + " for ranked snippets.\n"
+	if semantic {
+		topicGuide = "\nFind sessions by topic: use " + ToolSearchContent + " with mode hybrid, or " + ToolSearchSessions + " for keywords.\n"
+	}
+	return topicGuide +
+		"Find a named session: use " + ToolSearchSessions + " with its name as query.\n" +
+		"Find who owns a PR or task:\n" +
+		"Use " + ToolListSessions + " with pr=owner/repo#N, include_one_shot and include_automated true; page with next_cursor as cursor.\n" +
+		"For every PR, including a URL, use " + ToolSearchContent + " with mode regex and each pattern: PR N\\b, pr N\\b, #N\\b, and /pull/N\\b; for a task ID, use mode substring. Set include_active, include_one_shot, and include_automated true, and current_session_id if known; page with next_cursor as cursor.\n" +
+		"Discard the lookup session, identifying it by this question or search calls if its ID is unknown. Confirm repository and work evidence; use " + ToolGetSessionOverview + " to compare activity, follow children to their parent, and choose the newest valid top-level session.\n" +
+		"See what a session did: use " + ToolGetSessionOverview + ", then " + ToolGetToolCalls + ", " + ToolGetMessages + ", or " + ToolGetChildSessions + ".\n" +
+		"Find recently active sessions: use " + ToolListSessions + " with active_since as an RFC3339 timestamp.\n" +
+		"Session tools accept a stored ID such as codex:<uuid>. A plain UUID works locally or against a --server with API version " + strconv.Itoa(service.RawSessionLookupAPIVersion) + " or later; for an older --server, use the full stored ID from search or list results.\n" +
+		"Results can hide sessions unless a flag is set: include_active in " + ToolSearchSessions + " and " + ToolSearchContent + "; include_one_shot and include_automated in " + ToolListSessions + " and " + ToolSearchContent + "."
+}
 
 // Profile selects the tools advertised by an MCP server while keeping their
 // implementations and schemas shared.
@@ -109,18 +115,27 @@ type ServeOptions struct {
 	// The command layer sets it for non-loopback HTTP binds so the
 	// network-reachable surface is never unauthenticated.
 	Token string
+	// SemanticAvailable, when set, advertises hybrid/semantic guidance in
+	// MCP instructions and tool descriptions. Nil/false keeps guidance
+	// focused on lexical modes (terms/substring).
+	SemanticAvailable *bool
+}
+
+func hasSemanticSearch(opts ServeOptions) bool {
+	return opts.SemanticAvailable != nil && *opts.SemanticAvailable
 }
 
 // newServer builds an MCP server with the tools supported by its backing
 // service. Shared by the stdio and StreamableHTTP transports.
 func newServer(opts ServeOptions) *mcp.Server {
+	semantic := hasSemanticSearch(opts)
 	version := opts.Version
 	if version == "" {
 		version = "dev"
 	}
 	instructions := "Use returned web_url values when linking to recorded sessions."
 	if opts.Profile != ProfileMemory {
-		instructions += routeInstructions
+		instructions += buildRouteInstructions(semantic)
 	}
 	s := mcp.NewServer(&mcp.Implementation{
 		Name:       "agentsview",
@@ -167,7 +182,12 @@ func newServer(opts ServeOptions) *mcp.Server {
 		}
 	})
 
-	t := &toolset{svc: opts.Service, now: opts.Now, version: version}
+	t := &toolset{
+		svc:           opts.Service,
+		now:           opts.Now,
+		version:       version,
+		memoryProfile: opts.Profile == ProfileMemory,
+	}
 	closedWorld, nonDestructive, openWorld := false, false, true
 	readOnly := &mcp.ToolAnnotations{
 		ReadOnlyHint: true, DestructiveHint: &nonDestructive,
@@ -183,15 +203,35 @@ func newServer(opts ServeOptions) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{Name: ToolGetCompactionSummaries, Description: "Read full compaction summaries for one session_id or sessions active since active_since. Use next_cursor to continue.", Annotations: readOnly}, t.compactionSummaries)
 
+	searchSessionsHint := "Use this tool for ranked keyword search across session transcripts, with optional date_from/date_to bounds. "
+	listSessionsHint := "Use search_sessions for ranked keyword search or search_content for exchange-level terms/substring matches. "
+	searchContentDesc := "Search conversation text (defaulting to messages; pass locations for thinking, tool_input, or tool_result). " +
+		"Use terms when every literal word must occur within one user/assistant exchange, or substring/regex for exact phrases, error messages, and identifiers. " +
+		"Set unique_sessions to return at most one match per session (defaults to true in memory profile, false otherwise), and include_noise to include projects excluded by default_exclude_projects. " +
+		"Use session_id without pattern to list messages. " +
+		"Multi-word substring searches rank exact matches first, then messages holding every word, then partial word hits, reporting matched_words. " +
+		"Scope defaults to all (top excludes child sessions/sidechains; subordinate returns only them); child sessions bypass the one-shot exclusion. " +
+		"Set context to include surrounding messages. Active sessions (last 10 minutes) are excluded unless include_active or current_session_id is set. " +
+		"One-shot and automated sessions are excluded by default; set include_one_shot or include_automated to include them."
+	if semantic {
+		searchSessionsHint = "For prior-work questions, prefer search_content with mode hybrid or semantic when a vector search index is configured. Use this tool for keyword search, with optional date_from/date_to bounds. "
+		listSessionsHint = "For prior-work questions, prefer search_content with mode hybrid or semantic when a vector search index is configured; use search_sessions for keyword search. "
+		searchContentDesc = "Search session text (defaulting to messages; pass locations for thinking, tool_input, or tool_result). " +
+			"Prefer mode hybrid (semantic similarity plus keywords) for contextual questions when a vector index is ready. " +
+			"Use terms when every literal word must occur within one user/assistant exchange, or substring/regex for exact fragments. " +
+			"Use concepts (2-5 ideas) when semantic search is available, or session_id without pattern/concepts to list messages. " +
+			"Set unique_sessions to return at most one match per session, and include_noise to include excluded projects. " +
+			"Scope defaults to all; set context for surrounding messages. Active sessions (last 10 minutes) are excluded unless include_active or current_session_id is set. " +
+			"One-shot and automated sessions are excluded by default; set include_one_shot or include_automated to include them."
+	}
+
 	if !memoryOnly {
 		addFileReferencesTool(s, t, externalRead)
 		mcp.AddTool(s, &mcp.Tool{
 			Name: ToolSearchSessions,
 			Description: "Full-text search across all recorded AI agent sessions (Claude Code, Codex, Gemini, " +
 				"Antigravity, and others) from every project and machine. Returns ranked snippets with a " +
-				"match_ordinal usable with get_messages to read the surrounding conversation. For prior-work " +
-				"questions, prefer search_content with mode hybrid or semantic when a vector search index " +
-				"is configured. Use this tool for keyword search, with optional date_from/date_to bounds. " +
+				"match_ordinal usable with get_messages to read the surrounding conversation. " + searchSessionsHint +
 				"Every term must appear (AND); wrap the query in double quotes for an exact phrase. " +
 				"Sessions active in the last 10 minutes (including the current conversation) are excluded " +
 				"unless include_active is set. Empty pages with excluded active sessions return a hints entry " +
@@ -219,9 +259,8 @@ func newServer(opts ServeOptions) *mcp.Server {
 		mcp.AddTool(s, &mcp.Tool{
 			Name: ToolListSessions,
 			Description: "List recorded agent sessions with filters (project, agent, machine, date range, labels, pull request). " +
-				"Returns compact metadata rows, newest first. For prior-work questions, prefer search_content " +
-				"with mode hybrid or semantic when a vector search index is configured; use search_sessions " +
-				"for keyword search. One-shot and automated sessions are excluded by default; " +
+				"Returns compact metadata rows, newest first. " + listSessionsHint +
+				"One-shot and automated sessions are excluded by default; " +
 				"set include_one_shot or include_automated to include them.",
 			Annotations: readOnly,
 		}, t.listSessions)
@@ -255,24 +294,8 @@ func newServer(opts ServeOptions) *mcp.Server {
 	}, t.getMemoryStatus)
 
 	mcp.AddTool(s, &mcp.Tool{
-		Name: ToolSearchContent,
-		Description: "Search raw session text, including thinking, tool inputs, and results. " +
-			"Prefer mode hybrid (semantic similarity plus keywords) for finding " +
-			"prior work and answering contextual questions, especially when the exact wording is unknown. " +
-			"Hybrid returns keyword matches with effective_mode hybrid_keyword and a note when search by meaning is unavailable. " +
-			"Use terms when every literal term must occur within one " +
-			"user/assistant exchange, or fully quoted substring text or regex for exact error messages, identifiers, and code fragments. " +
-			"Use concepts with two to five semantic ideas to keep only sessions with evidence for every idea; concepts always use semantic mode. " +
-			"Use session_id without pattern or concepts to list messages. " +
-			"The default mode remains substring. On SQLite, PostgreSQL, and ClickHouse, a substring search of several words lists exact text first, " +
-			"then messages holding every word, then those holding more of the words, and reports matched_words. Scope defaults to all, including child sessions and sidechain messages; " +
-			"top excludes them and subordinate returns only them. Child sessions bypass the one-shot exclusion. " +
-			"The response reports effective_scope and exclusions.children. Set context to include N messages of " +
-			"surrounding conversation with each match. Matches from the last 10 minutes (including the " +
-			"current conversation) are excluded unless include_active is set; current_session_id replaces " +
-			"that heuristic with one exact exclusion. One-shot and automated " +
-			"sessions are excluded by default; set include_one_shot or include_automated to include them. " +
-			"Empty first pages return measured hints with code, message, and retry_with arguments; preserve other arguments when retrying.",
+		Name:        ToolSearchContent,
+		Description: searchContentDesc,
 		Annotations: externalRead,
 	}, t.searchContent)
 

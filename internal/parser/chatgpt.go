@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"go.kenn.io/agentsview/internal/stringutil"
 )
 
 // AssetResolver resolves and copies image assets from exports.
@@ -274,7 +276,6 @@ func buildChatGPTMessages(
 		msgs       []ParsedMessage
 		lastModel  string
 		lastAsstID = -1
-		ordinal    int
 	)
 
 	for _, node := range nodes {
@@ -283,7 +284,6 @@ func buildChatGPTMessages(
 		}
 		msg := node.Message
 		role := msg.Author.Role
-		content := assembleContent(msg.Content, assets)
 
 		if msg.Metadata.ModelSlug != "" {
 			lastModel = msg.Metadata.ModelSlug
@@ -291,10 +291,11 @@ func buildChatGPTMessages(
 
 		switch role {
 		case "user":
+			content := assembleContent(msg.Content, assets)
 			pm := ParsedMessage{
-				Ordinal:       ordinal,
 				Role:          RoleUser,
 				Content:       content,
+				DialogueText:  new(content),
 				Timestamp:     unixFloatToTime(msg.CreateTime),
 				ContentLength: len(content),
 				SourceUUID:    msg.ID,
@@ -304,14 +305,27 @@ func buildChatGPTMessages(
 			}
 			msgs = append(msgs, pm)
 			lastAsstID = -1
-			ordinal++
 
 		case "assistant":
+			var content, thinkingText string
+			var dialogueText *string
 			hasThinking := msg.Content.ContentType == "thoughts"
+			if hasThinking {
+				thinkingText = assembleThinking(msg.Content)
+				hasThinking = thinkingText != ""
+				if hasThinking {
+					content = "[Thinking]\n" + thinkingText + "\n[/Thinking]"
+				}
+				dialogueText = new("")
+			} else {
+				content = assembleContent(msg.Content, assets)
+				dialogueText = new(content)
+			}
 			pm := ParsedMessage{
-				Ordinal:       ordinal,
 				Role:          RoleAssistant,
 				Content:       content,
+				DialogueText:  dialogueText,
+				ThinkingText:  thinkingText,
 				Timestamp:     unixFloatToTime(msg.CreateTime),
 				HasThinking:   hasThinking,
 				ContentLength: len(content),
@@ -319,11 +333,10 @@ func buildChatGPTMessages(
 			}
 			msgs = append(msgs, pm)
 			lastAsstID = len(msgs) - 1
-			ordinal++
 
 		case "system":
+			content := assembleContent(msg.Content, assets)
 			pm := ParsedMessage{
-				Ordinal:       ordinal,
 				Role:          RoleAssistant,
 				Content:       content,
 				Timestamp:     unixFloatToTime(msg.CreateTime),
@@ -332,16 +345,26 @@ func buildChatGPTMessages(
 			}
 			msgs = append(msgs, pm)
 			lastAsstID = -1
-			ordinal++
 
 		case "tool":
+			content := assembleContent(msg.Content, assets)
 			attachToolToAssistant(
 				&msgs, lastAsstID, msg, content,
 			)
 		}
 	}
 
-	return msgs, lastModel
+	filtered := msgs[:0]
+	for _, m := range msgs {
+		if m.Role == RoleAssistant && !m.IsSystem &&
+			strings.TrimSpace(m.Content) == "" &&
+			strings.TrimSpace(m.ThinkingText) == "" {
+			continue
+		}
+		m.Ordinal = len(filtered)
+		filtered = append(filtered, m)
+	}
+	return filtered, lastModel
 }
 
 // attachToolToAssistant attaches a tool node's content to the
@@ -393,13 +416,29 @@ func attachToolToAssistant(
 			}
 			asst.Content += content
 			asst.ContentLength = len(asst.Content)
+			if asst.DialogueText != nil {
+				if *asst.DialogueText != "" {
+					*asst.DialogueText += "\n\n"
+				}
+				*asst.DialogueText += content
+			}
 		}
 	}
 }
 
+func assembleThinking(c chatGPTContent) string {
+	var parts []string
+	for _, t := range c.Thoughts {
+		if t.Content != "" {
+			parts = append(parts, normalizeProse(t.Content))
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
 // assembleContent converts a chatGPTContent into a plain-text
-// string suitable for display. Unicode normalization is applied
-// only to prose content (text, thoughts, quotes, errors), not
+// string suitable for display. Unicode normalization and GenUI tag stripping
+// are applied only to prose content (text, thoughts, quotes, errors), not
 // to code blocks, execution output, or URLs.
 func assembleContent(
 	c chatGPTContent,
@@ -407,7 +446,7 @@ func assembleContent(
 ) string {
 	switch c.ContentType {
 	case "text", "multimodal_text":
-		return assembleTextParts(c.Parts, assets)
+		return stringutil.StripChatGPTGenUI(assembleTextParts(c.Parts, assets))
 
 	case "code":
 		return "```" + c.Language + "\n" + c.Text + "\n```"
@@ -416,24 +455,17 @@ func assembleContent(
 		return "```\n" + c.Text + "\n```"
 
 	case "thoughts":
-		var parts []string
-		for _, t := range c.Thoughts {
-			if t.Content != "" {
-				parts = append(parts, normalizeUnicode(t.Content))
-			}
-		}
-		if len(parts) == 0 {
+		thinking := assembleThinking(c)
+		if thinking == "" {
 			return ""
 		}
-		return "[Thinking]\n" +
-			strings.Join(parts, "\n") +
-			"\n[/Thinking]"
+		return "[Thinking]\n" + thinking + "\n[/Thinking]"
 
 	case "tether_quote":
-		line := "> " + normalizeUnicode(c.Text)
+		line := "> " + normalizeProse(c.Text)
 		if c.Title != "" || c.URL != "" {
 			line += "\n> -- [" +
-				normalizeUnicode(c.Title) + "](" + c.URL + ")"
+				normalizeProse(c.Title) + "](" + c.URL + ")"
 		}
 		return line
 
@@ -441,10 +473,10 @@ func assembleContent(
 		return ""
 
 	case "system_error":
-		return normalizeUnicode(c.Text)
+		return normalizeProse(c.Text)
 
 	default:
-		return assembleFallbackParts(c.Parts)
+		return stringutil.StripChatGPTGenUI(assembleFallbackParts(c.Parts))
 	}
 }
 
@@ -539,6 +571,10 @@ var unicodeReplacer = strings.NewReplacer(
 
 func normalizeUnicode(s string) string {
 	return unicodeReplacer.Replace(s)
+}
+
+func normalizeProse(s string) string {
+	return stringutil.StripChatGPTGenUI(normalizeUnicode(s))
 }
 
 func unixFloatToTime(f *float64) time.Time {

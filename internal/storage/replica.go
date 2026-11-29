@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
@@ -27,6 +28,9 @@ type ReplicaTarget struct {
 	// the backend default. Only ClickHouse reads it; PostgreSQL rejects a
 	// nonzero value.
 	PushBatchSize int
+	// StatementTimeout bounds individual read queries on the replica store
+	// when > 0. Zero leaves the backend default (unset for push/serve).
+	StatementTimeout time.Duration
 }
 
 // ReplicaTargetRef names one configured replica target before its settings

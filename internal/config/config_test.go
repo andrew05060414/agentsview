@@ -3287,3 +3287,20 @@ func TestMusePersonalRootResolution(t *testing.T) {
 		})
 	}
 }
+
+func TestPGStatementTimeoutAndDefaultExcludeProjects(t *testing.T) {
+	dir := setupTestEnv(t)
+	configPath := filepath.Join(dir, configFileName)
+	raw := `
+default_exclude_projects = ["agent_*", "  worker-pool ", "", "workdir"]
+
+[pg]
+statement_timeout = "5s"
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(raw), 0o600))
+
+	cfg, err := LoadReadOnly()
+	require.NoError(t, err)
+	assert.Equal(t, 5*time.Second, cfg.PG.StatementTimeout)
+	assert.Equal(t, []string{"agent_*", "worker-pool", "workdir"}, cfg.DefaultExcludeProjects)
+}

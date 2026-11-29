@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 )
 
 // termsSnippetSeparator joins the per-term windows of a terms snippet when
@@ -68,7 +66,7 @@ var termsSQLByDialect = map[string]termsSQLFragments{
 	"postgres": {
 		systemPrefix:  PostgresSystemPrefixSQL,
 		messageText:   "COALESCE(m.dialogue_text, m.content)",
-		prefilterText: "content",
+		prefilterText: "COALESCE(dialogue_text, content)",
 		bodyAgg:       `STRING_AGG(content, E'\n' ORDER BY ordinal)`,
 		timestamp:     "m.timestamp",
 		sessionSort:   "COALESCE(s.ended_at, s.started_at, s.created_at)",
@@ -103,80 +101,197 @@ func BuildTermsSearchSQL(
 	return buildTermsSearchSQL(f, terms, dialect, nil, false)
 }
 
-// BuildPostgresTermsSearchSQL renders the terms-mode query for PostgreSQL
-// using a trigram-first materialized prefilter when any term can use pg_trgm
-// and single-pass BOOL_OR grouping for short terms, avoiding repeated full-table
-// scans on short CJK terms.
+// BuildPostgresTermsSearchSQL renders the terms-mode query for PostgreSQL.
+// The caller orders terms from most selective to least selective (lowest cost
+// first) so anchor_sessions resolves the rarest term via GIN indexes, and
+// top_turns / sub_turns lazily expand turns via LATERAL joins up to the
+// requested cursor window before STRING_AGG.
 func BuildPostgresTermsSearchSQL(
 	f ContentSearchFilter, terms []string, dialect QueryDialect,
 ) (string, []any, error) {
-	return buildTermsSearchSQL(f, terms, dialect, nil, true)
+	frag, ok := termsSQLByDialect[dialect.name]
+	if !ok {
+		return "", nil, searchInputErrorf(
+			"search: terms mode is not supported on the %s backend", dialect.name)
+	}
+	return buildPostgresTermsAnchorSQL(f, terms, frag, dialect)
 }
 
-func hasPGTrigramRun(term string) bool {
-	run := 0
-	for _, r := range term {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			run++
-			if run >= 3 {
-				return true
-			}
-		} else {
-			run = 0
-		}
-	}
-	return false
-}
+func buildPostgresTermsAnchorSQL(
+	f ContentSearchFilter, terms []string, frag termsSQLFragments, dialect QueryDialect,
+) (string, []any, error) {
+	where, scopeArgs := termsScopeSQL(f, dialect)
+	b := NewQueryBuilder(dialect, len(scopeArgs))
 
-func buildPostgresTermsScopedCTEs(
-	where string, terms []string, frag termsSQLFragments, b *QueryBuilder, dialect QueryDialect,
-) string {
-	var triTerms, shortTerms []string
-	for _, term := range terms {
-		if hasPGTrigramRun(term) {
-			triTerms = append(triTerms, term)
-		} else {
-			shortTerms = append(shortTerms, term)
-		}
+	anchor := terms[0]
+	checkTerms := terms[1:]
+	need := max(0, f.Cursor) + max(0, f.Limit) + 1
+
+	text := func(alias string) string {
+		return "COALESCE(" + alias + ".dialogue_text, " + alias + ".content)"
 	}
-	// Evaluate the longest trigram term first so the GIN-indexed pass narrows
-	// candidate sessions maximally before joining shorter terms.
-	slices.SortStableFunc(triTerms, func(a, b string) int {
-		return cmp.Compare(utf8.RuneCountInString(b), utf8.RuneCountInString(a))
-	})
+	// Concatenating an empty string on per-session filters stops PostgreSQL from
+	// picking global GIN BitmapAnd plans over cheap idx_messages_session_ordinal.
+	textUnindexed := func(alias string) string {
+		return "(" + text(alias) + " || '')"
+	}
+	notSys := func(alias string) string {
+		if dialect.name == "postgres" {
+			return "NOT " + alias + ".is_system"
+		}
+		return alias + ".is_system = " + dialect.falseLiteral
+	}
+	member := func(alias string) string {
+		return alias + ".role IN ('user','assistant') AND " + notSys(alias) + " AND " +
+			frag.systemPrefix(alias+".content", alias+".role")
+	}
+	turn := func(alias string) string {
+		return alias + ".role = 'user' AND " + notSys(alias) + " AND " +
+			frag.systemPrefix(alias+".content", alias+".role")
+	}
+	within := func(alias, exchange string) string {
+		return alias + ".session_id = " + exchange + ".session_id" +
+			" AND " + alias + ".ordinal >= " + exchange + ".start_ordinal" +
+			" AND (" + exchange + ".next_start IS NULL OR " + alias + ".ordinal < " + exchange + ".next_start)" +
+			" AND " + alias + ".is_sidechain = " + exchange + ".is_sidechain"
+	}
 
 	var ctes strings.Builder
-	if len(triTerms) == 0 {
-		fmt.Fprintf(&ctes, "raw_scoped AS MATERIALIZED (\n\t\t\tSELECT id FROM sessions WHERE %s\n\t\t)", where)
-		conds := make([]string, len(shortTerms))
-		for i, term := range shortTerms {
-			conds[i] = fmt.Sprintf("BOOL_OR(%s)", b.ContainsPredicate("m."+frag.prefilterText, term))
+	fmt.Fprintf(&ctes, `raw_scoped AS (
+			SELECT s.id, s.project, s.agent, s.machine,
+				COALESCE(s.display_name, s.session_name) AS display_name,
+				s.transcript_revision AS transcript_revision,
+				s.relationship_type AS relationship_type,
+				COALESCE(s.parent_session_id,'') AS parent_session_id,
+				%s AS sort_ts,
+				(%s) AS sess_sub
+			FROM (SELECT * FROM sessions WHERE %s) s
+		), anchor_sessions AS MATERIALIZED (
+			SELECT DISTINCT m.session_id AS id
+			FROM messages m
+			WHERE m.role IN ('user','assistant') AND %s
+			  AND %s
+		)`,
+		frag.sessionSort, SubordinateSessionSQL("s"), where,
+		notSys("m"), b.ContainsPredicate(text("m"), anchor))
+
+	buildBranchCTE := func(name, scWhere, sidechainCond, subordinateLit string) {
+		var lateralTurnExists strings.Builder
+		for _, term := range checkTerms {
+			fmt.Fprintf(&lateralTurnExists, `
+				  AND EXISTS (
+					SELECT 1 FROM messages x
+					WHERE x.session_id = sc.id
+					  AND x.ordinal >= st.start_ordinal
+					  AND (nx.next_start IS NULL OR x.ordinal < nx.next_start)
+					  AND x.is_sidechain = st.is_sidechain
+					  AND %s
+					  AND %s
+				  )`, member("x"), b.ContainsPredicate(textUnindexed("x"), term))
 		}
-		fmt.Fprintf(&ctes, ", scoped AS MATERIALIZED (\n\t\t\tSELECT m.session_id AS id\n\t\t\tFROM messages m\n\t\t\tJOIN raw_scoped sc ON sc.id = m.session_id\n\t\t\tWHERE m.role IN ('user','assistant') AND m.is_system = %s\n\t\t\tGROUP BY m.session_id\n\t\t\tHAVING %s\n\t\t)",
-			dialect.falseLiteral, strings.Join(conds, " AND "))
-		return ctes.String()
+		anchorPred := b.ContainsPredicate(textUnindexed("h"), anchor)
+
+		lateralLimit := ""
+		if f.UniqueSessions {
+			lateralLimit = "\n\t\t\t\tLIMIT 1"
+		}
+
+		fmt.Fprintf(&ctes, `, %s AS MATERIALIZED (
+			SELECT sc.id AS session_id, sc.project, sc.agent, sc.machine,
+				sc.display_name, sc.transcript_revision, sc.relationship_type,
+				sc.parent_session_id, sc.sort_ts, %s AS subordinate,
+				t.start_ordinal, t.next_start, t.is_sidechain
+			FROM (
+				SELECT sc.*
+				FROM anchor_sessions a
+				JOIN raw_scoped sc ON sc.id = a.id
+				WHERE %s
+				ORDER BY %s, sc.id ASC
+				OFFSET 0
+			) sc
+			CROSS JOIN LATERAL (
+				SELECT st.start_ordinal, nx.next_start, st.is_sidechain
+				FROM (
+					SELECT DISTINCT h.is_sidechain, (
+						SELECT u.ordinal FROM messages u
+						WHERE u.session_id = sc.id AND u.ordinal <= h.ordinal
+						  AND u.is_sidechain = h.is_sidechain AND %s
+						ORDER BY u.ordinal DESC LIMIT 1
+					) AS start_ordinal
+					FROM messages h
+					WHERE h.session_id = sc.id AND %s AND %s
+					  AND %s
+					ORDER BY start_ordinal ASC, h.is_sidechain ASC
+					OFFSET 0
+				) st
+				CROSS JOIN LATERAL (
+					SELECT (
+						SELECT u.ordinal FROM messages u
+						WHERE u.session_id = sc.id AND u.ordinal > st.start_ordinal
+						  AND u.is_sidechain = st.is_sidechain AND %s
+						ORDER BY u.ordinal ASC LIMIT 1
+					) AS next_start
+					OFFSET 0
+				) nx
+				WHERE st.start_ordinal IS NOT NULL%s
+				ORDER BY st.start_ordinal ASC, st.is_sidechain ASC%s
+			) t
+			LIMIT %s
+		)`,
+			name, subordinateLit,
+			scWhere, strings.ReplaceAll(frag.orderBySort, "sort_ts", "sc.sort_ts"),
+			turn("u"), sidechainCond, member("h"), anchorPred,
+			turn("u"), lateralTurnExists.String(), lateralLimit,
+			b.Add(need))
 	}
 
-	fmt.Fprintf(&ctes, "raw_scoped AS (\n\t\t\tSELECT id FROM sessions WHERE %s\n\t\t)", where)
-	prevCTE := "raw_scoped"
-	for i, term := range triTerms {
-		cteName := fmt.Sprintf("tri_%d", i)
-		if i == len(triTerms)-1 && len(shortTerms) == 0 {
-			cteName = "scoped"
-		}
-		fmt.Fprintf(&ctes, ", %s AS MATERIALIZED (\n\t\t\tSELECT DISTINCT m.session_id AS id\n\t\t\tFROM messages m\n\t\t\tJOIN %s sc ON sc.id = m.session_id\n\t\t\tWHERE m.role IN ('user','assistant') AND m.is_system = %s\n\t\t\t  AND %s\n\t\t)",
-			cteName, prevCTE, dialect.falseLiteral, b.ContainsPredicate("m."+frag.prefilterText, term))
-		prevCTE = cteName
+	includeTop := f.Scope != "subordinate"
+	includeSub := f.Scope != "top"
+	if includeTop {
+		buildBranchCTE("top_turns", "NOT sc.sess_sub", "NOT h.is_sidechain", dialect.falseLiteral)
 	}
-	if len(shortTerms) > 0 {
-		conds := make([]string, len(shortTerms))
-		for i, term := range shortTerms {
-			conds[i] = fmt.Sprintf("BOOL_OR(%s)", b.ContainsPredicate("m."+frag.prefilterText, term))
+	if includeSub {
+		subWhere := dialect.trueLiteral
+		if includeTop {
+			subWhere = "(SELECT count(*) FROM top_turns) < " + b.Add(need)
+			if f.UniqueSessions {
+				subWhere += " AND NOT EXISTS (SELECT 1 FROM top_turns tt WHERE tt.session_id = sc.id)"
+			}
 		}
-		fmt.Fprintf(&ctes, ", scoped AS MATERIALIZED (\n\t\t\tSELECT m.session_id AS id\n\t\t\tFROM messages m\n\t\t\tJOIN %s sc ON sc.id = m.session_id\n\t\t\tWHERE m.role IN ('user','assistant') AND m.is_system = %s\n\t\t\tGROUP BY m.session_id\n\t\t\tHAVING %s\n\t\t)",
-			prevCTE, dialect.falseLiteral, strings.Join(conds, " AND "))
+		buildBranchCTE("sub_turns", subWhere, "(sc.sess_sub OR h.is_sidechain)", dialect.trueLiteral)
 	}
-	return ctes.String()
+
+	var pageSource string
+	switch {
+	case includeTop && includeSub:
+		pageSource = "(SELECT * FROM top_turns UNION ALL SELECT * FROM sub_turns) all_turns"
+	case includeTop:
+		pageSource = "top_turns"
+	default:
+		pageSource = "sub_turns"
+	}
+
+	order := "subordinate ASC, " + frag.orderBySort + ", session_id ASC, start_ordinal ASC"
+	pageCTE := `page AS (
+			SELECT * FROM ` + pageSource + `
+			ORDER BY ` + order + `
+			LIMIT ` + b.Add(f.Limit+1) + ` OFFSET ` + b.Add(f.Cursor) + `
+		)`
+
+	query := `
+		WITH ` + ctes.String() + `, ` + pageCTE + `
+		SELECT p.session_id, p.project, p.agent, p.transcript_revision, 'message', 'user',
+			p.start_ordinal, MIN(` + frag.timestamp + `),
+			STRING_AGG(` + text("m") + `, E'\n' ORDER BY m.ordinal), MAX(m.ordinal),
+			p.relationship_type, p.parent_session_id, p.is_sidechain, p.subordinate,
+			p.machine, p.display_name
+		FROM page p
+		JOIN messages m ON ` + within("m", "p") + ` AND ` + member("m") + `
+		GROUP BY p.session_id, p.project, p.agent, p.transcript_revision,
+			p.start_ordinal, p.relationship_type, p.parent_session_id,
+			p.is_sidechain, p.subordinate, p.machine, p.display_name, p.sort_ts
+		ORDER BY p.subordinate ASC, ` + frag.orderBySort + `, p.session_id ASC, p.start_ordinal ASC`
+	return query, append(scopeArgs, b.Args()...), nil
 }
 
 // termsScopeSQL renders the sessions WHERE clause that scopes a terms search,
@@ -212,9 +327,7 @@ func buildTermsSearchSQL(
 	b := NewQueryBuilder(dialect, len(scopeArgs))
 
 	scopedCTEs := fmt.Sprintf("scoped AS (\n\t\t\tSELECT id FROM sessions WHERE %s\n\t\t)", where)
-	if pgMaterialized {
-		scopedCTEs = buildPostgresTermsScopedCTEs(where, terms, frag, b, dialect)
-	}
+	_ = pgMaterialized
 
 	// SQLite binds ? placeholders by position, so the hit flags in the
 	// eligible select list take their arguments before the prefilter.
@@ -251,6 +364,20 @@ func buildTermsSearchSQL(
 		predicates = append(predicates, "subordinate = "+dialect.falseLiteral)
 	case "subordinate":
 		predicates = append(predicates, "subordinate = "+dialect.trueLiteral)
+	}
+
+	fromExchanges := "FROM exchanges"
+	if f.UniqueSessions {
+		fromExchanges = `FROM (
+			SELECT *, ROW_NUMBER() OVER (
+				PARTITION BY session_id
+				ORDER BY subordinate ASC, ` + frag.orderBySort + `, start_ordinal ASC
+			) AS session_rn
+			FROM exchanges
+			WHERE ` + strings.Join(predicates, " AND ") + `
+		) dedup WHERE session_rn = 1`
+	} else {
+		fromExchanges += "\n\t\tWHERE " + strings.Join(predicates, " AND ")
 	}
 
 	query := fmt.Sprintf(`
@@ -303,8 +430,7 @@ func buildTermsSearchSQL(
 		SELECT session_id, project, agent, transcript_revision, 'message', role, start_ordinal,
 			ts, body, end_ordinal, relationship_type, parent_session_id,
 			is_sidechain, subordinate, machine, display_name
-		FROM exchanges
-		WHERE %s
+		%s
 		ORDER BY subordinate ASC, %s, session_id ASC, start_ordinal ASC
 		LIMIT %s OFFSET %s`,
 		scopedCTEs, strings.Join(hitFlags, ""),
@@ -314,7 +440,7 @@ func buildTermsSearchSQL(
 		dialect.trueLiteral, SubordinateSessionSQL("s"),
 		dialect.trueLiteral, dialect.falseLiteral,
 		strings.Join(hitTests, " AND "), frag.bodyAgg,
-		strings.Join(predicates, " AND "), frag.orderBySort,
+		fromExchanges, frag.orderBySort,
 		b.Add(f.Limit+1), b.Add(f.Cursor))
 	return query, append(scopeArgs, b.Args()...), nil
 }
@@ -343,6 +469,7 @@ func ScanTermsMatches(
 		}
 		match.Timestamp = timestamp()
 		match.OrdinalRange = [2]int{match.Ordinal, endOrdinal}
+		match.MatchedWords = countMatchedTerms(body, terms)
 		match.Snippet = f.TermsSnippet(body, terms)
 		matches = append(matches, match)
 	}
@@ -350,6 +477,16 @@ func ScanTermsMatches(
 		return ContentSearchPage{}, fmt.Errorf("iterate terms matches: %w", err)
 	}
 	return f.Page(matches), nil
+}
+
+func countMatchedTerms(body string, terms []string) int {
+	matched := 0
+	for _, term := range terms {
+		if _, _, ok := CaseInsensitiveSpan(body, term); ok {
+			matched++
+		}
+	}
+	return matched
 }
 
 // TermsSnippet returns redacted context around the first occurrence of every

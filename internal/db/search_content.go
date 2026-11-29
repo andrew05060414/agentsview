@@ -83,6 +83,10 @@ func WithContentScanDeadline(ctx context.Context) (context.Context, context.Canc
 	return context.WithDeadline(ctx, deadline)
 }
 
+// ErrSearchTimeout is returned when a backend query cancels due to a
+// configured statement timeout.
+var ErrSearchTimeout = errors.New("search query timed out")
+
 // ContentSearchFilter parameterises SearchContent. Session-scoping fields
 // mirror SessionFilter; they are mapped through buildSessionFilter so the
 // include-children / one-shot / orphan logic is shared, not reimplemented.
@@ -92,11 +96,14 @@ type ContentSearchFilter struct {
 	KeywordOnly   bool     // internal hybrid keyword leg; skips the semantic index
 	Sources       []string // subset of {"messages","thinking","tool_input","tool_result"}
 	ExcludeSystem bool
+	DialogueOnly  bool // restrict messages source to role IN ('user','assistant') AND NOT is_system
 
 	Project, ExcludeProject, Machine, Account, Agent  string
+	ExcludeProjectPatterns                            []string
 	SessionID, GitBranchExact                         string
 	Date, DateFrom, DateTo, Timezone, ActiveSince     string
 	IncludeChildren, IncludeAutomated, IncludeOneShot bool
+	UniqueSessions                                    bool
 	// ExcludeActiveSince drops sessions whose last activity is after this
 	// instant before LIMIT. The zero time disables the filter.
 	ExcludeActiveSince time.Time
@@ -237,7 +244,8 @@ func searchInputErrorf(format string, a ...any) error {
 func ContentSessionFilter(f ContentSearchFilter) SessionFilter {
 	return SessionFilter{
 		Project: f.Project, ExcludeProject: f.ExcludeProject,
-		Machine: f.Machine, Account: f.Account, GitBranch: f.GitBranch, Agent: f.Agent,
+		ExcludeProjectPatterns: f.ExcludeProjectPatterns,
+		Machine:                f.Machine, Account: f.Account, GitBranch: f.GitBranch, Agent: f.Agent,
 		SessionID: f.SessionID, GitBranchExact: f.GitBranchExact,
 		Date: f.Date, DateFrom: f.DateFrom, DateTo: f.DateTo,
 		Timezone:           f.Timezone,
@@ -472,7 +480,13 @@ func (db *DB) substringSearchPage(
 			return nil, err
 		}
 		defer func() { _ = snapshot.Close() }()
-		matches, _, err := exactContentRows(ctx, snapshot.tx, f, candidates, 0)
+		wordsCount := 0
+		if hasSource(f, "messages") && containsCJK(f.Pattern) {
+			if unquoted, quoted := unquoteContentSearch(f.Pattern); !quoted && len(strings.Fields(unquoted)) > 1 {
+				wordsCount = len(strings.Fields(unquoted))
+			}
+		}
+		matches, _, err := exactContentRows(ctx, snapshot.tx, f, candidates, wordsCount)
 		return matches, err
 	}()
 	if err != nil {
@@ -483,6 +497,23 @@ func (db *DB) substringSearchPage(
 
 // substringOrder sorts substring matches by session recency, then position.
 const substringOrder = "julianday(sort_ts) DESC, session_id ASC, ordinal ASC, src ASC, row_id ASC, snippet ASC"
+
+func sqliteMessageVisibilityPred(f ContentSearchFilter, dialogueRole bool) string {
+	var parts []string
+	if dialogueRole && f.DialogueOnly {
+		parts = append(parts, "m.role IN ('user', 'assistant') AND m.is_system = 0")
+	}
+	if f.ExcludeSystem {
+		if !(dialogueRole && f.DialogueOnly) {
+			parts = append(parts, "m.is_system = 0")
+		}
+		parts = append(parts, SystemPrefixSQL("m.content", "m.role"))
+	}
+	if len(parts) == 0 {
+		return "1=1"
+	}
+	return strings.Join(parts, " AND ")
+}
 
 // substringUnion selects matches from every chosen source in the sessions
 // scope selects, or returns an empty query when no source is chosen. scope is
@@ -503,11 +534,8 @@ func substringUnion(
 	// the Limit+1 returned rows ship a full body.
 	snippetExpr := func(col string) string { return col }
 
-	sysPred := "1=1"
-	if f.ExcludeSystem {
-		sysPred = "m.is_system = 0 AND " +
-			SystemPrefixSQL("m.content", "m.role")
-	}
+	sysPred := sqliteMessageVisibilityPred(f, false)
+	msgSysPred := sqliteMessageVisibilityPred(f, true)
 	if hasSource(f, "messages") {
 		branches = append(branches, fmt.Sprintf(`
 			SELECT m.session_id, s.project, s.agent,
@@ -521,7 +549,7 @@ func substringUnion(
 			JOIN sessions s ON s.id = m.session_id
 			WHERE m.%s AND %s LIKE ? ESCAPE '\'%s AND %s`,
 			snippetExpr("COALESCE(m.dialogue_text, m.content)"), scope+" AND "+LexicalAnchorScopeSQL(f, "s", "m", SQLiteQueryDialect()),
-			"COALESCE(m.dialogue_text, m.content)", candidates.message.sql, sysPred))
+			"COALESCE(m.dialogue_text, m.content)", candidates.message.sql, msgSysPred))
 		args = append(args, scopeArgs...)
 		args = append(args, like)
 		args = append(args, candidates.message.args...)
@@ -840,10 +868,11 @@ func (db *DB) regexSearchRows(
 // regexPage collects the RE2 matches for the page at f.Cursor, plus one more
 // for cursor detection, across reads of candidate rows in order.
 type regexPage struct {
-	f      ContentSearchFilter
-	re     *regexp.Regexp
-	out    []ContentMatch
-	dedupe LegacyThinkingDedupe
+	f            ContentSearchFilter
+	re           *regexp.Regexp
+	out          []ContentMatch
+	dedupe       LegacyThinkingDedupe
+	seenSessions map[string]struct{}
 	// Regex paging has no SQL OFFSET: each page re-fetches and re-matches
 	// candidates from the start, discarding the first f.Cursor confirmed
 	// matches. Ordering is deterministic so paging stays correct; deep pages
@@ -875,6 +904,15 @@ func (p *regexPage) read(rows *sql.Rows) error {
 		// matches before cursor filtering so later pages dedupe them too.
 		if p.dedupe.Suppress(m, legacyThinking) {
 			continue
+		}
+		if f.UniqueSessions {
+			if p.seenSessions == nil {
+				p.seenSessions = make(map[string]struct{})
+			}
+			if _, dup := p.seenSessions[m.SessionID]; dup {
+				continue
+			}
+			p.seenSessions[m.SessionID] = struct{}{}
 		}
 		if p.seen < f.Cursor {
 			p.seen++
@@ -938,11 +976,8 @@ func regexCandidateRows(
 		return strings.Join(conditions, " AND ")
 	}
 
-	sysPred := "1=1"
-	if f.ExcludeSystem {
-		sysPred = "m.is_system = 0 AND " +
-			SystemPrefixSQL("m.content", "m.role")
-	}
+	sysPred := sqliteMessageVisibilityPred(f, false)
+	msgSysPred := sqliteMessageVisibilityPred(f, true)
 	if hasSource(f, "messages") {
 		args = append(args, scopeArgs...)
 		w := prefilterClause("COALESCE(m.dialogue_text, m.content)") + candidates.message.sql
@@ -960,7 +995,7 @@ func regexCandidateRows(
 			FROM messages m
 			JOIN sessions s ON s.id = m.session_id
 			WHERE m.%s AND %s AND %s`,
-			"COALESCE(m.dialogue_text, m.content)", scope+" AND "+LexicalAnchorScopeSQL(f, "s", "m", SQLiteQueryDialect()), w, sysPred))
+			"COALESCE(m.dialogue_text, m.content)", scope+" AND "+LexicalAnchorScopeSQL(f, "s", "m", SQLiteQueryDialect()), w, msgSysPred))
 	}
 	if hasSource(f, "thinking") {
 		args = append(args, scopeArgs...)
@@ -1296,10 +1331,7 @@ func (db *DB) searchContentFTS(
 		return ContentSearchPage{}, err
 	}
 	scope, scopeArgs := sessionScopeSubquery(f)
-	sysPred := "1=1"
-	if f.ExcludeSystem {
-		sysPred = "m.is_system = 0 AND " + SystemPrefixSQL("m.content", "m.role")
-	}
+	sysPred := sqliteMessageVisibilityPred(f, true)
 	// A row can match OR and NOT queries without every operand, so ask SQLite
 	// which operands this row matched. Snippets then follow a branch the row
 	// actually satisfied. Unquoted input never carries these operators. Syntax
@@ -1313,17 +1345,45 @@ func (db *DB) searchContentFTS(
 	}
 	// Select the full content (not FTS snippet()) so the snippet is built in Go
 	// and secret redaction sees whole secrets rather than a pre-truncated window.
-	query := fmt.Sprintf(`
+	matchedWords := "0"
+	if containsCJK(f.Pattern) && !explicitFTSExpression(f.Pattern) {
+		if q, ok := contentWordsQueryWithCJK(f.Pattern, true); ok && len(q.terms) > 0 {
+			matchedWords = strconv.Itoa(len(q.terms))
+		}
+	}
+	var query string
+	if f.UniqueSessions {
+		query = fmt.Sprintf(`
+		SELECT session_id, project, agent, transcript_revision, location, role, tool_name,
+			ordinal, ts, snippet, term_hits, matched_words
+		FROM (
+			SELECT m.session_id, s.project, s.agent,
+				s.transcript_revision, 'message' AS location, m.role, '' AS tool_name,
+				m.ordinal, COALESCE(m.timestamp,'') AS ts, COALESCE(m.dialogue_text, m.content) AS snippet,
+				%s AS term_hits, %s AS matched_words,
+				rank, m.id AS msg_id,
+				row_number() OVER (PARTITION BY m.session_id ORDER BY rank ASC, m.ordinal ASC, m.id ASC) AS session_rn
+			FROM messages_fts
+			JOIN messages m ON m.id = messages_fts.rowid
+			JOIN sessions s ON s.id = m.session_id
+			WHERE messages_fts.content MATCH ? AND %s AND m.%s
+		)
+		WHERE session_rn = 1
+		ORDER BY rank ASC, ordinal ASC, msg_id ASC
+		LIMIT ? OFFSET ?`, termHits, matchedWords, sysPred, scope)
+	} else {
+		query = fmt.Sprintf(`
 		SELECT m.session_id, s.project, s.agent,
 			s.transcript_revision, 'message', m.role, '',
 			m.ordinal, COALESCE(m.timestamp,'') AS ts, COALESCE(m.dialogue_text, m.content) AS snippet,
-			%s AS term_hits, 0
+			%s AS term_hits, %s
 		FROM messages_fts
 		JOIN messages m ON m.id = messages_fts.rowid
 		JOIN sessions s ON s.id = m.session_id
 		WHERE messages_fts.content MATCH ? AND %s AND m.%s
 		ORDER BY rank ASC, m.ordinal ASC, m.id ASC
-		LIMIT ? OFFSET ?`, termHits, sysPred, scope)
+		LIMIT ? OFFSET ?`, termHits, matchedWords, sysPred, scope)
+	}
 	query = strings.ReplaceAll(query, "messages_fts", ftsQuery.table)
 	args = append(args, ftsQuery.match)
 	args = append(args, scopeArgs...)

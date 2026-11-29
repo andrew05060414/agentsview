@@ -288,3 +288,74 @@ func TestSearchContentWordPagesSkipFilteredMessages(t *testing.T) {
 		assert.Equal(t, []wordHit{{"two", "message", 2}, {"one", "message", 1}}, wordHits(page), mode)
 	}
 }
+
+func TestRouteContentWords_CJKAllowedForNonSQLite(t *testing.T) {
+	_, words, routed := RouteContentWords(ContentSearchFilter{
+		Pattern: "记忆 修复",
+		Sources: []string{"messages"},
+	})
+	assert.True(t, routed)
+	require.Len(t, words.Terms, 2)
+	sql := WordCountSQL(NewQueryBuilder(PostgresQueryDialect(), 0), "m.content", words)
+	assert.Contains(t, sql, "LIKE")
+	assert.NotContains(t, sql, "ILIKE")
+}
+
+func TestSearchContent_UniqueSessionsAndExcludePatterns(t *testing.T) {
+	d := testDB(t)
+	ctx := t.Context()
+
+	insertSession(t, d, "s1", "app-core", func(s *Session) {
+		s.UserMessageCount = 2
+		s.EndedAt = new("2026-05-20T12:00:05Z")
+	})
+	insertSession(t, d, "s2", "app-core", func(s *Session) {
+		s.UserMessageCount = 2
+		s.EndedAt = new("2026-05-20T12:00:04Z")
+	})
+	insertSession(t, d, "noise", "agent_worker", func(s *Session) {
+		s.UserMessageCount = 2
+		s.EndedAt = new("2026-05-20T12:00:06Z")
+	})
+
+	require.NoError(t, d.InsertMessages(ctx, []Message{
+		{SessionID: "s1", Ordinal: 0, Role: "user", Content: "记忆 修复 alpha beta"},
+		{SessionID: "s1", Ordinal: 1, Role: "assistant", Content: "记忆 修复 alpha beta"},
+		{SessionID: "s1", Ordinal: 2, Role: "user", Content: "记忆 修复 alpha beta"},
+		{SessionID: "s2", Ordinal: 0, Role: "user", Content: "alpha"},
+		{SessionID: "noise", Ordinal: 0, Role: "user", Content: "记忆 修复 alpha beta"},
+	}))
+
+	cjkPage, err := d.SearchContent(ctx, ContentSearchFilter{
+		Pattern:                "记忆 修复",
+		Sources:                []string{"messages"},
+		ExcludeProjectPatterns: []string{"agent_*"},
+		UniqueSessions:         true,
+		Limit:                  5,
+	})
+	require.NoError(t, err)
+	require.Len(t, cjkPage.Matches, 1)
+	assert.Equal(t, "s1", cjkPage.Matches[0].SessionID)
+	assert.Equal(t, 2, cjkPage.Matches[0].MatchedWords)
+
+	page, err := d.SearchContent(ctx, ContentSearchFilter{
+		Pattern:                "alpha beta",
+		Sources:                []string{"messages"},
+		ExcludeProjectPatterns: []string{"agent_*"},
+		UniqueSessions:         true,
+		Limit:                  2,
+	})
+	require.NoError(t, err)
+	require.Len(t, page.Matches, 2)
+	assert.Equal(t, "s1", page.Matches[0].SessionID)
+	assert.Equal(t, 2, page.Matches[0].MatchedWords)
+	assert.Equal(t, "s2", page.Matches[1].SessionID)
+	assert.Equal(t, 1, page.Matches[1].MatchedWords)
+
+	listPage, err := d.ListSessions(ctx, SessionFilter{
+		ExcludeProjectPatterns: []string{"agent_*"},
+		Limit:                  10,
+	})
+	require.NoError(t, err)
+	require.Len(t, listPage.Sessions, 2)
+}
