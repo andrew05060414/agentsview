@@ -14,7 +14,8 @@ import (
 )
 
 const (
-	responseBudgetBytes = 12_000
+	responseBudgetBytes        = 12_000
+	messageResponseBudgetBytes = 36_000
 
 	// activeExclusionWindow is how recently a session must have been
 	// active for search tools to exclude it by default. This keeps an
@@ -97,9 +98,19 @@ func responseSize(out any) int {
 	return len(data)
 }
 
-// fitsResponse reports whether the encoded response fits the byte budget.
+// fitsResponse reports whether the encoded response fits the search byte budget.
 func fitsResponse(out any) bool {
-	return responseSize(out) <= responseBudgetBytes
+	return fitsBudget(out, responseBudgetBytes)
+}
+
+// fitsMessageResponse reports whether the encoded get_messages response fits
+// the message byte budget.
+func fitsMessageResponse(out any) bool {
+	return fitsBudget(out, messageResponseBudgetBytes)
+}
+
+func fitsBudget(out any, budget int) bool {
+	return responseSize(out) <= budget
 }
 
 // fitPrefix selects the largest fitting prefix and leaves it built.

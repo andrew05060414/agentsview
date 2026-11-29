@@ -278,6 +278,27 @@ func (s *Store) searchContentSubstringPG(
 	return page, nil
 }
 
+// pgMessageVisibilityPred returns the messages visibility WHERE clause. When
+// dialogueRole is true and f.DialogueOnly is set, it emits the partial-index
+// predicate (m.role IN ('user', 'assistant') AND NOT m.is_system) so PostgreSQL
+// can match idx_messages_dialogue_bigm_partial.
+func pgMessageVisibilityPred(f db.ContentSearchFilter, dialogueRole bool) string {
+	var parts []string
+	if dialogueRole && f.DialogueOnly {
+		parts = append(parts, "m.role IN ('user', 'assistant') AND NOT m.is_system")
+	}
+	if f.ExcludeSystem {
+		if !(dialogueRole && f.DialogueOnly) {
+			parts = append(parts, "NOT m.is_system")
+		}
+		parts = append(parts, db.PostgresSystemPrefixSQL("m.content", "m.role"))
+	}
+	if len(parts) == 0 {
+		return "TRUE"
+	}
+	return strings.Join(parts, " AND ")
+}
+
 // pgMessagesBranch builds the messages source branch SQL.
 // Placeholders continue from pb's current position.
 func pgMessagesBranch(
@@ -290,12 +311,7 @@ func pgMessagesBranch(
 		return "", err
 	}
 
-	sysPred := "TRUE"
-	if f.ExcludeSystem {
-		sysPred = "m.is_system = FALSE AND " +
-			db.PostgresSystemPrefixSQL("m.content", "m.role")
-	}
-
+	sysPred := pgMessageVisibilityPred(f, true)
 	sysPred += " AND " + db.LexicalAnchorScopeSQL(f, "s", "m", db.PostgresQueryDialect())
 
 	// Select the full content; the snippet is windowed and redacted in Go.
@@ -316,16 +332,11 @@ func pgMessagesBranch(
 }
 
 func pgContentSearchPredicate(
-	column string, f db.ContentSearchFilter, escapedPat string,
+	column string, f db.ContentSearchFilter, _ string,
 	pb *paramBuilder,
 ) (string, error) {
 	if f.Mode != "fts" {
-		ilikePat := "%" + escapedPat + "%"
-		ilikeParam := pb.add(ilikePat)
-		return fmt.Sprintf(
-			"%s ILIKE '%%'||%s||'%%' ESCAPE E'\\\\'",
-			column, ilikeParam,
-		), nil
+		return db.PostgresContainsPredicate(column, f.Pattern, pb.add), nil
 	}
 	return pgFTSExpression(f.Pattern, column, pb)
 }
@@ -597,15 +608,13 @@ func (s *Store) pgRegexCandidateRows(
 	return rows, nil
 }
 
-// pgPrefilterClause returns an ILIKE clause for lit, or IS NOT NULL when lit
-// is empty (full scan needed for zero-literal regexes).
+// pgPrefilterClause returns a LIKE/ILIKE clause for lit, or IS NOT NULL when
+// lit is empty (full scan needed for zero-literal regexes).
 func pgPrefilterClause(col, lit string, pb *paramBuilder) string {
 	if lit == "" {
 		return col + " IS NOT NULL"
 	}
-	escaped := escapeLike(lit)
-	p := pb.add("%" + escaped + "%")
-	return fmt.Sprintf("%s ILIKE '%%'||%s||'%%' ESCAPE E'\\\\'", col, p)
+	return db.PostgresContainsPredicate(col, lit, pb.add)
 }
 
 // pgMessagesCandidateBranch: candidate rows for regex from messages.
@@ -614,12 +623,7 @@ func pgMessagesCandidateBranch(
 ) string {
 	prefilter := pgPrefilterClause("COALESCE(m.dialogue_text, m.content)", lit, pb)
 
-	sysPred := "TRUE"
-	if f.ExcludeSystem {
-		sysPred = "m.is_system = FALSE AND " +
-			db.PostgresSystemPrefixSQL("m.content", "m.role")
-	}
-
+	sysPred := pgMessageVisibilityPred(f, true)
 	sysPred += " AND " + db.LexicalAnchorScopeSQL(f, "s", "m", db.PostgresQueryDialect())
 	return fmt.Sprintf(`
 		SELECT m.session_id, s.project, s.agent,
@@ -809,10 +813,7 @@ func (s *Store) searchContentWordsPG(
 	ctx context.Context, f db.ContentSearchFilter, words db.ContentWords,
 	scopeWhere string, scopeArgs []any,
 ) (db.ContentSearchPage, error) {
-	sysPred := "TRUE"
-	if f.ExcludeSystem {
-		sysPred = "m.is_system = FALSE AND " + db.PostgresSystemPrefixSQL("m.content", "m.role")
-	}
+	sysPred := pgMessageVisibilityPred(f, true)
 	from := "FROM messages m JOIN scoped s ON s.id = m.session_id WHERE " +
 		sysPred + " AND " + db.LexicalAnchorScopeSQL(f, "s", "m", db.PostgresQueryDialect())
 	var page db.ContentSearchPage
@@ -892,8 +893,14 @@ func pgWordMatches(
 		rawWhere += " AND NOT " + b.ContainsPredicate(column, f.Pattern)
 		if f.UniqueSessions {
 			exactCond := "em.session_id = m.session_id AND em.role IN ('user','assistant')"
+			if f.DialogueOnly {
+				exactCond += " AND NOT em.is_system"
+			}
 			if f.ExcludeSystem {
-				exactCond += " AND em.is_system = FALSE AND " + db.PostgresSystemPrefixSQL("em.content", "em.role")
+				if !f.DialogueOnly {
+					exactCond += " AND NOT em.is_system"
+				}
+				exactCond += " AND " + db.PostgresSystemPrefixSQL("em.content", "em.role")
 			}
 			exactCond += " AND " + b.ContainsPredicate("COALESCE(em.dialogue_text, em.content)", f.Pattern)
 			rawWhere += " AND NOT EXISTS (SELECT 1 FROM messages em WHERE " + exactCond + ")"

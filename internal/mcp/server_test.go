@@ -584,7 +584,7 @@ func TestServer_BudgetTextResults(t *testing.T) {
 	require.Len(t, result.Content, 1)
 	content, ok := result.Content[0].(*mcp.TextContent)
 	require.True(t, ok)
-	assert.LessOrEqual(t, len(content.Text), responseBudgetBytes)
+	assert.LessOrEqual(t, len(content.Text), messageResponseBudgetBytes)
 	assert.Contains(t, content.Text, `\u003c`)
 	assert.Contains(t, content.Text, `\u0026`)
 }

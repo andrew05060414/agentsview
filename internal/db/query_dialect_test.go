@@ -383,3 +383,57 @@ func TestQueryDialectPosition(t *testing.T) {
 		QueryDialect{name: "missing"}.Position("content", "'needle'")
 	})
 }
+
+func TestPostgresContainsPredicate(t *testing.T) {
+	col := "COALESCE(m.dialogue_text, m.content)"
+	for _, tc := range []struct {
+		name     string
+		pattern  string
+		wantSQL  string
+		wantArgs []any
+	}{
+		{
+			name:     "pure 2-char CJK uses LIKE",
+			pattern:  "飞牛",
+			wantSQL:  col + ` LIKE $1 ESCAPE E'\\'`,
+			wantArgs: []any{"%飞牛%"},
+		},
+		{
+			name:     "pure 3-char CJK uses LIKE",
+			pattern:  "记忆宫",
+			wantSQL:  col + ` LIKE $1 ESCAPE E'\\'`,
+			wantArgs: []any{"%记忆宫%"},
+		},
+		{
+			name:     "symbols and digits use LIKE",
+			pattern:  "#4236",
+			wantSQL:  col + ` LIKE $1 ESCAPE E'\\'`,
+			wantArgs: []any{"%#4236%"},
+		},
+		{
+			name:     "short 2-char ASCII expands case-insensitive LIKE",
+			pattern:  "PR",
+			wantSQL:  `(` + col + ` LIKE $1 ESCAPE E'\\' OR ` + col + ` LIKE $2 ESCAPE E'\\' OR ` + col + ` LIKE $3 ESCAPE E'\\' OR ` + col + ` LIKE $4 ESCAPE E'\\')`,
+			wantArgs: []any{"%pr%", "%pR%", "%Pr%", "%PR%"},
+		},
+		{
+			name:     "mixed ASCII and CJK combines LIKE and ILIKE",
+			pattern:  "Go语言",
+			wantSQL:  `(` + col + ` LIKE $1 ESCAPE E'\\' AND ` + col + ` ILIKE $2 ESCAPE E'\\')`,
+			wantArgs: []any{"%语言%", "%Go语言%"},
+		},
+		{
+			name:     "3+ char ASCII keeps ILIKE",
+			pattern:  "Workspace",
+			wantSQL:  col + ` ILIKE $1 ESCAPE E'\\'`,
+			wantArgs: []any{"%Workspace%"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewQueryBuilder(PostgresQueryDialect(), 0)
+			got := b.ContainsPredicate(col, tc.pattern)
+			assert.Equal(t, tc.wantSQL, got)
+			assert.Equal(t, tc.wantArgs, b.Args())
+		})
+	}
+}

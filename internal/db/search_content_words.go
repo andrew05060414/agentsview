@@ -391,8 +391,8 @@ func contentWordPageRows(
 func lexicalMessageFilter(f ContentSearchFilter) contentWordFilter {
 	scope, args := sessionScopeSubquery(f)
 	where := LexicalAnchorScopeSQL(f, "s", "m", SQLiteQueryDialect())
-	if f.ExcludeSystem {
-		where += " AND m.is_system = 0 AND " + SystemPrefixSQL("m.content", "m.role")
+	if vis := sqliteMessageVisibilityPred(f, true); vis != "1=1" {
+		where += " AND " + vis
 	}
 	return contentWordFilter{scope: scope, scopeArgs: args, where: where}
 }

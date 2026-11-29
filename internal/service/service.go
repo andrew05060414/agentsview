@@ -195,6 +195,7 @@ type ContentSearchRequest struct {
 	KeywordFallback bool     `json:"allow_keyword_fallback,omitempty"`
 	Sources         []string `json:"sources,omitempty"`
 	ExcludeSystem   bool     `json:"exclude_system,omitempty"`
+	DialogueOnly    bool     `json:"dialogue_only,omitempty"`
 	Reveal          bool     `json:"reveal,omitempty"`
 	// Context requests N messages of inline context before and after each
 	// match (0 = off, max 10). See directBackend.SearchContent.

@@ -496,3 +496,40 @@ func TestWrapPGSearchError_StatementTimeout(t *testing.T) {
 	nonTimeout := wrapPGSearchError("pg search", userCancelErr)
 	assert.NotErrorIs(t, nonTimeout, db.ErrSearchTimeout)
 }
+
+func TestPGSearchSQL_PartialIndexAndBigmLike(t *testing.T) {
+	f := db.ContentSearchFilter{
+		Pattern:       "飞牛",
+		Mode:          "substring",
+		Sources:       []string{"messages"},
+		ExcludeSystem: true,
+		DialogueOnly:  true,
+	}
+	pb := &paramBuilder{}
+	branch, err := pgMessagesBranch(f, escapeLike(f.Pattern), pb)
+	require.NoError(t, err)
+	assert.Contains(t, branch, "m.role IN ('user', 'assistant') AND NOT m.is_system")
+	assert.Contains(t, branch, `COALESCE(m.dialogue_text, m.content) LIKE $1 ESCAPE E'\\'`)
+	assert.NotContains(t, branch, "ILIKE")
+	assert.Equal(t, []any{"%飞牛%"}, pb.args)
+
+	cand := pgMessagesCandidateBranch(f, "飞牛", &paramBuilder{})
+	assert.Contains(t, cand, "m.role IN ('user', 'assistant') AND NOT m.is_system")
+	assert.Contains(t, cand, `COALESCE(m.dialogue_text, m.content) LIKE $1 ESCAPE E'\\'`)
+
+	fWords, words, ranked := db.RouteContentWords(db.ContentSearchFilter{
+		Pattern:       "Workspace Gmail 账号",
+		Mode:          "substring",
+		Sources:       []string{"messages"},
+		ExcludeSystem: true,
+		DialogueOnly:  true,
+	})
+	require.True(t, ranked)
+	wpb := &paramBuilder{}
+	from := "FROM messages m JOIN scoped s ON s.id = m.session_id WHERE " +
+		pgMessageVisibilityPred(fWords, true)
+	cte := pgWordMatches(fWords, words, false, from, wpb)
+	assert.Contains(t, cte, "m.role IN ('user', 'assistant') AND NOT m.is_system")
+	assert.Contains(t, cte, `COALESCE(m.dialogue_text, m.content) ILIKE $`)
+	assert.Contains(t, cte, `COALESCE(m.dialogue_text, m.content) LIKE $`)
+}

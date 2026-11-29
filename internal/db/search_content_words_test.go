@@ -297,7 +297,8 @@ func TestRouteContentWords_CJKAllowedForNonSQLite(t *testing.T) {
 	assert.True(t, routed)
 	require.Len(t, words.Terms, 2)
 	sql := WordCountSQL(NewQueryBuilder(PostgresQueryDialect(), 0), "m.content", words)
-	assert.Contains(t, sql, "ILIKE")
+	assert.Contains(t, sql, "LIKE")
+	assert.NotContains(t, sql, "ILIKE")
 }
 
 func TestSearchContent_UniqueSessionsAndExcludePatterns(t *testing.T) {

@@ -101,13 +101,13 @@ func TestBuildPostgresTermsSearchSQL(t *testing.T) {
 		{
 			name:     "mixed trigram and short cjk",
 			pattern:  "agentsview 记忆 修复",
-			wantCTEs: []string{"raw_scoped AS (", "tri_0 AS MATERIALIZED", "anchor_hits AS MATERIALIZED", "started AS (", "candidates AS (", "EXISTS (SELECT 1 FROM messages x", "page AS (", "COALESCE(m.dialogue_text, m.content)"},
+			wantCTEs: []string{"raw_scoped AS (", "tri_0 AS MATERIALIZED", "anchor_hits AS MATERIALIZED", "started AS (", "candidates AS (", "EXISTS (SELECT 1 FROM messages x", "page AS (", "COALESCE(m.dialogue_text, m.content)", "NOT m.is_system", "ILIKE $", "LIKE $"},
 			wantSub:  "%agentsview%",
 		},
 		{
 			name:     "short cjk only",
 			pattern:  "记忆 修复",
-			wantCTEs: []string{"raw_scoped AS (", "anchor_hits AS MATERIALIZED", "started AS (", "candidates AS (", "EXISTS (SELECT 1 FROM messages x", "page AS ("},
+			wantCTEs: []string{"raw_scoped AS (", "anchor_hits AS MATERIALIZED", "started AS (", "candidates AS (", "EXISTS (SELECT 1 FROM messages x", "page AS (", "m.role IN ('user','assistant') AND NOT m.is_system", "LIKE $"},
 			wantSub:  "%记忆%",
 		},
 		{

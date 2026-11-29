@@ -154,12 +154,18 @@ func buildPostgresTermsAnchorSQL(
 	text := func(alias string) string {
 		return "COALESCE(" + alias + ".dialogue_text, " + alias + ".content)"
 	}
+	notSys := func(alias string) string {
+		if dialect.name == "postgres" {
+			return "NOT " + alias + ".is_system"
+		}
+		return alias + ".is_system = " + dialect.falseLiteral
+	}
 	member := func(alias string) string {
-		return alias + ".role IN ('user','assistant') AND " + alias + ".is_system = " + dialect.falseLiteral + " AND " +
+		return alias + ".role IN ('user','assistant') AND " + notSys(alias) + " AND " +
 			frag.systemPrefix(alias+".content", alias+".role")
 	}
 	turn := func(alias string) string {
-		return alias + ".role = 'user' AND " + alias + ".is_system = " + dialect.falseLiteral + " AND " +
+		return alias + ".role = 'user' AND " + notSys(alias) + " AND " +
 			frag.systemPrefix(alias+".content", alias+".role")
 	}
 	within := func(alias, exchange string) string {
@@ -174,8 +180,8 @@ func buildPostgresTermsAnchorSQL(
 	prevCTE := "raw_scoped"
 	for i, term := range triTerms {
 		cteName := fmt.Sprintf("tri_%d", i)
-		fmt.Fprintf(&ctes, ", %s AS MATERIALIZED (\n\t\t\tSELECT DISTINCT m.session_id AS id\n\t\t\tFROM messages m\n\t\t\tJOIN %s sc ON sc.id = m.session_id\n\t\t\tWHERE m.role IN ('user','assistant') AND m.is_system = %s\n\t\t\t  AND %s\n\t\t)",
-			cteName, prevCTE, dialect.falseLiteral, b.ContainsPredicate(text("m"), term))
+		fmt.Fprintf(&ctes, ", %s AS MATERIALIZED (\n\t\t\tSELECT DISTINCT m.session_id AS id\n\t\t\tFROM messages m\n\t\t\tJOIN %s sc ON sc.id = m.session_id\n\t\t\tWHERE m.role IN ('user','assistant') AND %s\n\t\t\t  AND %s\n\t\t)",
+			cteName, prevCTE, notSys("m"), b.ContainsPredicate(text("m"), term))
 		prevCTE = cteName
 	}
 

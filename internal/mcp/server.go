@@ -182,7 +182,12 @@ func newServer(opts ServeOptions) *mcp.Server {
 		}
 	})
 
-	t := &toolset{svc: opts.Service, now: opts.Now, version: version}
+	t := &toolset{
+		svc:           opts.Service,
+		now:           opts.Now,
+		version:       version,
+		memoryProfile: opts.Profile == ProfileMemory,
+	}
 	closedWorld, nonDestructive, openWorld := false, false, true
 	readOnly := &mcp.ToolAnnotations{
 		ReadOnlyHint: true, DestructiveHint: &nonDestructive,
@@ -202,7 +207,7 @@ func newServer(opts ServeOptions) *mcp.Server {
 	listSessionsHint := "Use search_sessions for ranked keyword search or search_content for exchange-level terms/substring matches. "
 	searchContentDesc := "Search conversation text (defaulting to messages; pass locations for thinking, tool_input, or tool_result). " +
 		"Use terms when every literal word must occur within one user/assistant exchange, or substring/regex for exact phrases, error messages, and identifiers. " +
-		"Set unique_sessions to return at most one match per session, and include_noise to include projects excluded by default_exclude_projects. " +
+		"Set unique_sessions to return at most one match per session (defaults to true in memory profile, false otherwise), and include_noise to include projects excluded by default_exclude_projects. " +
 		"Use session_id without pattern to list messages. " +
 		"Multi-word substring searches rank exact matches first, then messages holding every word, then partial word hits, reporting matched_words. " +
 		"Scope defaults to all (top excludes child sessions/sidechains; subordinate returns only them); child sessions bypass the one-shot exclusion. " +

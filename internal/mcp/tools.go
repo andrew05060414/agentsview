@@ -32,6 +32,7 @@ type toolset struct {
 	now                func() time.Time
 	version            string
 	slowHintsThreshold time.Duration
+	memoryProfile      bool
 }
 
 func (t *toolset) hintsSlowThreshold() time.Duration {
@@ -770,37 +771,149 @@ func (t *toolset) getMessagesAround(
 	if len(roles) == 0 {
 		roles = []string{"user", "assistant"}
 	}
-	res, err := t.svc.Messages(ctx, in.SessionID, service.MessageFilter{
-		From:             in.From,
-		Direction:        in.Direction,
-		Around:           in.Around,
-		Before:           in.Before,
-		After:            in.After,
-		Roles:            roles,
-		ExpectedRevision: in.ExpectedRevision,
-	})
-	if err != nil {
-		return nil, getMessagesOut{}, err
+	const defaultAroundSpan = 5
+	wantBefore := defaultAroundSpan
+	if in.Before != nil {
+		wantBefore = max(*in.Before, 0)
+	}
+	wantAfter := defaultAroundSpan
+	if in.After != nil {
+		wantAfter = max(*in.After, 0)
 	}
 	maxChars := clampLimit(
 		in.MaxCharsPerMessage, defaultMaxCharsPerMessage, maxMaxCharsPerMessage)
-	out := getMessagesOut{
-		Messages:           make([]messageOut, 0, len(res.Messages)),
-		TranscriptRevision: res.TranscriptRevision,
-	}
-	for _, m := range res.Messages {
-		mo, ok := filterAndMapMessage(m, roles, maxChars, in.IncludeThinking)
-		if !ok {
-			out.Filtered++
-			continue
+
+	anchor := *in.Around
+	fetchBefore, fetchAfter := wantBefore, wantAfter
+	var (
+		res       *service.MessageList
+		beforeVis []messageOut
+		anchorVis []messageOut
+		afterVis  []messageOut
+		err       error
+	)
+	const maxAroundExpansions = 4
+	for attempt := range maxAroundExpansions {
+		var beforeArg, afterArg *int
+		if in.Before != nil || attempt > 0 {
+			b := fetchBefore
+			beforeArg = &b
 		}
-		out.Messages = append(out.Messages, mo)
+		if in.After != nil || attempt > 0 {
+			a := fetchAfter
+			afterArg = &a
+		}
+		res, err = t.svc.Messages(ctx, in.SessionID, service.MessageFilter{
+			From:             in.From,
+			Direction:        in.Direction,
+			Around:           in.Around,
+			Before:           beforeArg,
+			After:            afterArg,
+			Roles:            roles,
+			ExpectedRevision: in.ExpectedRevision,
+		})
+		if err != nil {
+			return nil, getMessagesOut{}, err
+		}
+
+		beforeVis = beforeVis[:0]
+		anchorVis = anchorVis[:0]
+		afterVis = afterVis[:0]
+		rawBefore, rawAfter := 0, 0
+		for _, m := range res.Messages {
+			switch {
+			case m.Ordinal < anchor:
+				rawBefore++
+			case m.Ordinal > anchor:
+				rawAfter++
+			}
+			mo, ok := filterAndMapMessage(m, roles, maxChars, in.IncludeThinking)
+			if !ok {
+				continue
+			}
+			switch {
+			case m.Ordinal < anchor:
+				beforeVis = append(beforeVis, mo)
+			case m.Ordinal == anchor:
+				anchorVis = append(anchorVis, mo)
+			default:
+				afterVis = append(afterVis, mo)
+			}
+		}
+
+		needMoreBefore := len(beforeVis) < wantBefore && fetchBefore > 0 && rawBefore >= fetchBefore
+		needMoreAfter := len(afterVis) < wantAfter && fetchAfter > 0 && rawAfter >= fetchAfter
+		if !needMoreBefore && !needMoreAfter {
+			break
+		}
+		const maxAroundBudget = db.MaxMessageLimit - 1
+		nextBefore, nextAfter := fetchBefore, fetchAfter
+		if needMoreBefore {
+			nextBefore = max(fetchBefore*4, wantBefore*4, 16)
+		}
+		if needMoreAfter {
+			nextAfter = max(fetchAfter*4, wantAfter*4, 16)
+		}
+		if nextBefore+nextAfter > maxAroundBudget {
+			if needMoreBefore && needMoreAfter {
+				half := maxAroundBudget / 2
+				nextBefore = min(nextBefore, half)
+				nextAfter = min(nextAfter, maxAroundBudget-nextBefore)
+			} else if needMoreBefore {
+				nextBefore = max(0, maxAroundBudget-nextAfter)
+			} else {
+				nextAfter = max(0, maxAroundBudget-nextBefore)
+			}
+		}
+		if nextBefore <= fetchBefore && nextAfter <= fetchAfter {
+			break
+		}
+		fetchBefore, fetchAfter = nextBefore, nextAfter
+	}
+
+	trimmedBefore := len(beforeVis) > wantBefore
+	if trimmedBefore {
+		beforeVis = beforeVis[len(beforeVis)-wantBefore:]
+	}
+	trimmedAfter := len(afterVis) > wantAfter
+	if trimmedAfter {
+		afterVis = afterVis[:wantAfter]
+	}
+
+	visible := make([]messageOut, 0, len(beforeVis)+len(anchorVis)+len(afterVis))
+	visible = append(visible, beforeVis...)
+	visible = append(visible, anchorVis...)
+	visible = append(visible, afterVis...)
+
+	scanned := res.Messages
+	if (trimmedBefore || trimmedAfter) && len(res.Messages) > 0 {
+		minOrd := res.Messages[0].Ordinal
+		if trimmedBefore {
+			minOrd = beforeVis[0].Ordinal
+		}
+		maxOrd := res.Messages[len(res.Messages)-1].Ordinal
+		if trimmedAfter {
+			maxOrd = afterVis[len(afterVis)-1].Ordinal
+		}
+		trimmed := make([]db.Message, 0, len(res.Messages))
+		for _, m := range res.Messages {
+			if m.Ordinal >= minOrd && m.Ordinal <= maxOrd {
+				trimmed = append(trimmed, m)
+			}
+		}
+		scanned = trimmed
+	}
+
+	out := getMessagesOut{
+		Messages:           visible,
+		Filtered:           max(0, len(scanned)-len(visible)),
+		TranscriptRevision: res.TranscriptRevision,
 	}
 	if len(out.Messages) > 0 {
 		next := out.Messages[len(out.Messages)-1].Ordinal + 1
 		out.NextFrom = &next
 	}
-	if err := t.fitMessagePage(ctx, &out, res.Messages, res.EvidenceSource, in); err != nil {
+	if err := t.fitMessagePage(ctx, &out, scanned, res.EvidenceSource, in); err != nil {
 		return nil, getMessagesOut{}, err
 	}
 	return nil, out, nil
@@ -814,7 +927,7 @@ func (t *toolset) fitMessagePage(ctx context.Context, out *getMessagesOut, scann
 		in.MaxCharsPerMessage, defaultMaxCharsPerMessage, maxMaxCharsPerMessage)
 	items, baseNext, filtered := out.Messages, out.NextFrom, out.Filtered
 	attachBodyCursors(out, source, in.SessionID, revision, in.Roles, in.IncludeThinking)
-	if fitsResponse(out) {
+	if fitsMessageResponse(out) {
 		return nil
 	}
 	detail, err := t.svc.Get(ctx, in.SessionID)
@@ -848,7 +961,7 @@ func (t *toolset) fitMessagePage(ctx context.Context, out *getMessagesOut, scann
 	n := fitPrefix(len(items), func(k int) bool {
 		cut(k)
 		attachBodyCursors(out, source, in.SessionID, revision, in.Roles, in.IncludeThinking)
-		return fitsResponse(out)
+		return fitsMessageResponse(out)
 	})
 	if i := anchorBeyond(items, in.Around, n); i >= 0 {
 		next := items[i].Ordinal + 1
@@ -880,7 +993,7 @@ func anchorBeyond(items []messageOut, around *int, n int) int {
 func fitSingle(out *getMessagesOut, msgs []messageOut, next *int, source, revision string, in getMessagesIn) error {
 	out.Messages, out.NextFrom = msgs, next
 	attachBodyCursors(out, source, in.SessionID, revision, in.Roles, in.IncludeThinking)
-	if fitsResponse(out) {
+	if fitsMessageResponse(out) {
 		return nil
 	}
 	roles := in.Roles
@@ -891,7 +1004,7 @@ func fitSingle(out *getMessagesOut, msgs []messageOut, next *int, source, revisi
 	progress := fitOneMessage(out, &msgs[0], messageBodyCursor{EvidenceSource: source, SessionID: in.SessionID, Revision: revision, Ordinal: msgs[0].Ordinal, NextFrom: next, Roles: roles, IncludeThinking: in.IncludeThinking})
 	out.Messages = msgs
 	attachBodyCursors(out, source, in.SessionID, revision, in.Roles, in.IncludeThinking)
-	if !progress || !fitsResponse(out) {
+	if !progress || !fitsMessageResponse(out) {
 		return errors.New("message metadata exceeds response budget")
 	}
 	return nil
@@ -906,7 +1019,7 @@ func fitOneMessage(out *getMessagesOut, item *messageOut, cursor messageBodyCurs
 	start := cursor.Offset
 	cursor.Offset = item.FullLength
 	item.BodyCursor = encodeMessageBodyCursor(cursor)
-	item.Content = fitText(item.Content, responseBudgetBytes-responseSize(out), func(text string) any { m := *item; m.Content = text; return m })
+	item.Content = fitText(item.Content, messageResponseBudgetBytes-responseSize(out), func(text string) any { m := *item; m.Content = text; return m })
 	cursor.Offset = start + utf8.RuneCountInString(item.Content)
 	item.BodyCursor = encodeMessageBodyCursor(cursor)
 	if cursor.EvidenceSource == "" || cursor.Revision == "" {
@@ -1001,14 +1114,14 @@ func (t *toolset) getMessageBodyContinuation(
 	} else {
 		out.NextFrom = cursor.NextFrom
 	}
-	if !fitsResponse(out) {
+	if !fitsMessageResponse(out) {
 		out.NextFrom = nil
 		cursor.Offset = end - utf8.RuneCountInString(mo.Content)
 		item := out.Messages[0]
 		out.Messages = []messageOut{}
 		progress := fitOneMessage(&out, &item, cursor)
 		out.Messages = []messageOut{item}
-		if !progress || !fitsResponse(out) {
+		if !progress || !fitsMessageResponse(out) {
 			return nil, getMessagesOut{}, errors.New("message metadata exceeds response budget")
 		}
 	}
@@ -1022,7 +1135,7 @@ type searchContentIn struct {
 	Concepts         []string `json:"concepts,omitempty" jsonschema:"Two to five concepts with evidence in the same session; requires semantic search and is mutually exclusive with pattern."`
 	Mode             string   `json:"mode,omitempty" jsonschema:"substring (default), regex, terms, semantic, or hybrid."`
 	Locations        []string `json:"locations,omitempty" jsonschema:"Restrict matches to one or more sources: message (default), thinking, tool_input, or tool_result."`
-	UniqueSessions   bool     `json:"unique_sessions,omitempty" jsonschema:"Return at most one match per session before paging and limit."`
+	UniqueSessions   *bool    `json:"unique_sessions,omitempty" jsonschema:"Return at most one match per session before paging and limit. Default true in memory profile, false otherwise."`
 	IncludeNoise     bool     `json:"include_noise,omitempty" jsonschema:"Include projects excluded by default_exclude_projects."`
 	Scope            string   `json:"scope,omitempty" jsonschema:"Result scope: top, all (default), or subordinate."`
 	Project          string   `json:"project,omitempty" jsonschema:"Restrict to one project."`
@@ -1237,6 +1350,10 @@ func (t *toolset) searchContent(
 			return nil, searchContentOut{}, errors.New("activity_cutoff must not be later than the recent-activity boundary: restart search_content without a cursor or activity_cutoff")
 		}
 	}
+	uniqueSessions := t.memoryProfile && !listing && in.SessionID == ""
+	if in.UniqueSessions != nil {
+		uniqueSessions = *in.UniqueSessions
+	}
 	req := service.ContentSearchRequest{
 		Pattern:            in.Pattern,
 		Concepts:           in.Concepts,
@@ -1252,9 +1369,11 @@ func (t *toolset) searchContent(
 		Limit:              limit,
 		Cursor:             in.Cursor,
 		Context:            in.Context,
+		ExcludeSystem:      !listing,
+		DialogueOnly:       !listing,
 		IncludeOneShot:     in.IncludeOneShot,
 		IncludeAutomated:   in.IncludeAutomated,
-		UniqueSessions:     in.UniqueSessions,
+		UniqueSessions:     uniqueSessions,
 		IncludeNoise:       in.IncludeNoise,
 		ExcludeSessionIDs:  excludeSessions,
 		ExcludeActiveSince: cutoff,

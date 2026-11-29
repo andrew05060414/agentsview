@@ -96,6 +96,7 @@ type ContentSearchFilter struct {
 	KeywordOnly   bool     // internal hybrid keyword leg; skips the semantic index
 	Sources       []string // subset of {"messages","thinking","tool_input","tool_result"}
 	ExcludeSystem bool
+	DialogueOnly  bool // restrict messages source to role IN ('user','assistant') AND NOT is_system
 
 	Project, ExcludeProject, Machine, Account, Agent  string
 	ExcludeProjectPatterns                            []string
@@ -497,6 +498,23 @@ func (db *DB) substringSearchPage(
 // substringOrder sorts substring matches by session recency, then position.
 const substringOrder = "julianday(sort_ts) DESC, session_id ASC, ordinal ASC, src ASC, row_id ASC, snippet ASC"
 
+func sqliteMessageVisibilityPred(f ContentSearchFilter, dialogueRole bool) string {
+	var parts []string
+	if dialogueRole && f.DialogueOnly {
+		parts = append(parts, "m.role IN ('user', 'assistant') AND m.is_system = 0")
+	}
+	if f.ExcludeSystem {
+		if !(dialogueRole && f.DialogueOnly) {
+			parts = append(parts, "m.is_system = 0")
+		}
+		parts = append(parts, SystemPrefixSQL("m.content", "m.role"))
+	}
+	if len(parts) == 0 {
+		return "1=1"
+	}
+	return strings.Join(parts, " AND ")
+}
+
 // substringUnion selects matches from every chosen source in the sessions
 // scope selects, or returns an empty query when no source is chosen. scope is
 // a "session_id IN (...)" condition with its args.
@@ -516,11 +534,8 @@ func substringUnion(
 	// the Limit+1 returned rows ship a full body.
 	snippetExpr := func(col string) string { return col }
 
-	sysPred := "1=1"
-	if f.ExcludeSystem {
-		sysPred = "m.is_system = 0 AND " +
-			SystemPrefixSQL("m.content", "m.role")
-	}
+	sysPred := sqliteMessageVisibilityPred(f, false)
+	msgSysPred := sqliteMessageVisibilityPred(f, true)
 	if hasSource(f, "messages") {
 		branches = append(branches, fmt.Sprintf(`
 			SELECT m.session_id, s.project, s.agent,
@@ -534,7 +549,7 @@ func substringUnion(
 			JOIN sessions s ON s.id = m.session_id
 			WHERE m.%s AND %s LIKE ? ESCAPE '\'%s AND %s`,
 			snippetExpr("COALESCE(m.dialogue_text, m.content)"), scope+" AND "+LexicalAnchorScopeSQL(f, "s", "m", SQLiteQueryDialect()),
-			"COALESCE(m.dialogue_text, m.content)", candidates.message.sql, sysPred))
+			"COALESCE(m.dialogue_text, m.content)", candidates.message.sql, msgSysPred))
 		args = append(args, scopeArgs...)
 		args = append(args, like)
 		args = append(args, candidates.message.args...)
@@ -961,11 +976,8 @@ func regexCandidateRows(
 		return strings.Join(conditions, " AND ")
 	}
 
-	sysPred := "1=1"
-	if f.ExcludeSystem {
-		sysPred = "m.is_system = 0 AND " +
-			SystemPrefixSQL("m.content", "m.role")
-	}
+	sysPred := sqliteMessageVisibilityPred(f, false)
+	msgSysPred := sqliteMessageVisibilityPred(f, true)
 	if hasSource(f, "messages") {
 		args = append(args, scopeArgs...)
 		w := prefilterClause("COALESCE(m.dialogue_text, m.content)") + candidates.message.sql
@@ -983,7 +995,7 @@ func regexCandidateRows(
 			FROM messages m
 			JOIN sessions s ON s.id = m.session_id
 			WHERE m.%s AND %s AND %s`,
-			"COALESCE(m.dialogue_text, m.content)", scope+" AND "+LexicalAnchorScopeSQL(f, "s", "m", SQLiteQueryDialect()), w, sysPred))
+			"COALESCE(m.dialogue_text, m.content)", scope+" AND "+LexicalAnchorScopeSQL(f, "s", "m", SQLiteQueryDialect()), w, msgSysPred))
 	}
 	if hasSource(f, "thinking") {
 		args = append(args, scopeArgs...)
@@ -1319,10 +1331,7 @@ func (db *DB) searchContentFTS(
 		return ContentSearchPage{}, err
 	}
 	scope, scopeArgs := sessionScopeSubquery(f)
-	sysPred := "1=1"
-	if f.ExcludeSystem {
-		sysPred = "m.is_system = 0 AND " + SystemPrefixSQL("m.content", "m.role")
-	}
+	sysPred := sqliteMessageVisibilityPred(f, true)
 	// A row can match OR and NOT queries without every operand, so ask SQLite
 	// which operands this row matched. Snippets then follow a branch the row
 	// actually satisfied. Unquoted input never carries these operators. Syntax

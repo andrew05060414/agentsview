@@ -163,7 +163,7 @@ func (s *Store) fetchHybridKeywordBatchPG(
 	if !s.cockroach {
 		if _, words, ok := db.RouteContentWords(kf); ok {
 			from := `FROM messages m JOIN scoped s ON s.id = m.session_id
-			WHERE m.role IN ('user', 'assistant') AND m.is_system = FALSE
+			WHERE m.role IN ('user', 'assistant') AND NOT m.is_system
 			  AND ` + db.PostgresSystemPrefixSQL("m.content", "m.role")
 			var hits []pgHybridDisplay
 			var err error
@@ -193,7 +193,7 @@ func (s *Store) fetchHybridKeywordBatchPG(
 		FROM messages m
 		JOIN sessions s ON s.id = m.session_id
 		WHERE %s
-		  AND m.role IN ('user', 'assistant') AND m.is_system = FALSE
+		  AND m.role IN ('user', 'assistant') AND NOT m.is_system
 		  AND %s
 		  AND m.session_id IN (SELECT id FROM sessions WHERE %s)
 		ORDER BY COALESCE(s.ended_at, s.started_at, s.created_at) DESC NULLS LAST,

@@ -642,7 +642,7 @@ func TestGetMessages_BodyCursorSplitsMessageOverBudget(t *testing.T) {
 		_, out, err := ts.getMessages(t.Context(), nil, in)
 		require.NoError(t, err)
 		require.Len(t, out.Messages, 1)
-		assert.True(t, fitsResponse(out))
+		assert.True(t, fitsMessageResponse(out))
 		if in.BodyCursor == "" {
 			assert.Equal(t, maxMaxCharsPerMessage+5, out.Messages[0].FullLength)
 			assert.True(t, out.Messages[0].Truncated)
@@ -667,7 +667,7 @@ func TestGetMessages_AroundBodyCursorSplitsMessageOverBudget(t *testing.T) {
 	_, out, err := ts.getMessages(t.Context(), nil, getMessagesIn{SessionID: "oversized", Around: &anchor, MaxCharsPerMessage: maxMaxCharsPerMessage})
 	require.NoError(t, err)
 	require.Len(t, out.Messages, 1)
-	assert.True(t, fitsResponse(out))
+	assert.True(t, fitsMessageResponse(out))
 	require.NotEmpty(t, out.Messages[0].BodyCursor)
 	var got strings.Builder
 	got.WriteString(out.Messages[0].Content)
@@ -2514,7 +2514,7 @@ func TestGetMessages_BudgetPages(t *testing.T) {
 				require.Less(t, i, len(messages)+1, "message pagination did not end")
 				_, out, err := ts.getMessages(t.Context(), nil, in)
 				require.NoError(t, err)
-				assert.True(t, fitsResponse(out))
+				assert.True(t, fitsMessageResponse(out))
 				filtered += out.Filtered
 				if out.Omitted > 0 {
 					assert.Equal(t, 101, out.MessageCount)
@@ -2556,7 +2556,7 @@ func TestGetMessages_BudgetPages(t *testing.T) {
 func TestGetMessages_BudgetOversizedMetadata(t *testing.T) {
 	ts, d := newTestToolset(t)
 	message := dbtest.UserMsg("large-model", 0, "message")
-	message.Model = strings.Repeat("x", 12000)
+	message.Model = strings.Repeat("x", messageResponseBudgetBytes)
 	dbtest.SeedSessionWithMessages(t, d, "large-model", "proj", []db.Message{message}, dbtest.WithMessageCounts(1, 1))
 	_, _, err := ts.getMessages(t.Context(), nil, getMessagesIn{SessionID: "large-model"})
 	require.ErrorContains(t, err, "message metadata exceeds response budget")
@@ -2649,16 +2649,16 @@ func TestSearchContent_BudgetOversized(t *testing.T) {
 
 func TestGetMessages_BudgetAroundLinearContinuation(t *testing.T) {
 	ts, d := newTestToolset(t)
-	messages := make([]db.Message, 5)
+	messages := make([]db.Message, 16)
 	for i := range messages {
 		messages[i] = dbtest.UserMsg("around-budget", i, strings.Repeat("x", 5000))
 	}
-	dbtest.SeedSessionWithMessages(t, d, "around-budget", "proj", messages, dbtest.WithMessageCounts(5, 5))
-	anchor, before, after := 2, 2, 2
+	dbtest.SeedSessionWithMessages(t, d, "around-budget", "proj", messages, dbtest.WithMessageCounts(16, 16))
+	anchor, before, after := 8, 8, 7
 	in := getMessagesIn{SessionID: "around-budget", Around: &anchor, Before: &before, After: &after, MaxCharsPerMessage: 5000}
 	_, out, err := ts.getMessages(t.Context(), nil, in)
 	require.NoError(t, err)
-	assert.True(t, fitsResponse(out))
+	assert.True(t, fitsMessageResponse(out))
 	require.NotEmpty(t, out.Messages)
 	assert.Equal(t, anchor, out.Messages[0].Ordinal)
 	require.NotNil(t, out.NextFrom)
@@ -2933,13 +2933,15 @@ func TestSearchContent_DefaultsMessagesSourceAndForwardsFlags(t *testing.T) {
 
 	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
 		Pattern:        "needle",
-		UniqueSessions: true,
+		UniqueSessions: new(true),
 		IncludeNoise:   true,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"messages"}, svc.lastReq.Sources)
 	assert.True(t, svc.lastReq.UniqueSessions)
 	assert.True(t, svc.lastReq.IncludeNoise)
+	assert.True(t, svc.lastReq.ExcludeSystem)
+	assert.True(t, svc.lastReq.DialogueOnly)
 	require.Len(t, out.Matches, 1)
 	assert.Equal(t, "Readable Session", out.Matches[0].DisplayName)
 
@@ -2993,4 +2995,66 @@ func TestGetMessages_DialogueTextIncludeThinkingAndLegacySlimming(t *testing.T) 
 	assert.Contains(t, withThinking.Messages[1].Content, "secret reasoning")
 	assert.Contains(t, withThinking.Messages[1].Content, "raw content with thoughts")
 	assert.Contains(t, withThinking.Messages[2].Content, "[Thinking]")
+}
+
+func TestSearchContent_MemoryProfileUniqueSessionsDefaultAndOverride(t *testing.T) {
+	svc := &fakeContentSearchService{result: &service.ContentSearchResult{ActiveFilterApplied: true}}
+	ts := &toolset{svc: svc, now: func() time.Time { return fixedNow }, memoryProfile: true}
+
+	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle"})
+	require.NoError(t, err)
+	assert.True(t, svc.lastReq.UniqueSessions, "memory profile should default unique_sessions=true when omitted")
+	assert.True(t, svc.lastReq.ExcludeSystem)
+	assert.True(t, svc.lastReq.DialogueOnly)
+
+	svc.lastReq = service.ContentSearchRequest{}
+	_, _, err = ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", UniqueSessions: new(false)})
+	require.NoError(t, err)
+	assert.False(t, svc.lastReq.UniqueSessions, "explicit unique_sessions=false must override memory profile default")
+
+	svc.lastReq = service.ContentSearchRequest{}
+	_, _, err = ts.searchContent(t.Context(), nil, searchContentIn{SessionID: "older", Pattern: "needle"})
+	require.NoError(t, err)
+	assert.False(t, svc.lastReq.UniqueSessions, "single-session pattern search should not collapse to 1 hit when omitted")
+
+	svc.lastReq = service.ContentSearchRequest{}
+	_, _, err = ts.searchContent(t.Context(), nil, searchContentIn{SessionID: "older"})
+	require.NoError(t, err)
+	assert.False(t, svc.lastReq.UniqueSessions, "listing mode must keep unique_sessions=false")
+	assert.False(t, svc.lastReq.ExcludeSystem, "listing mode must preserve system/tool visibility contract")
+	assert.False(t, svc.lastReq.DialogueOnly)
+}
+
+func TestGetMessages_AroundExpandsWhenAnchorAndNeighborsFiltered(t *testing.T) {
+	ts, d := newTestToolset(t)
+	msgs := []db.Message{
+		dbtest.UserMsg("expand", 0, "before-1"),
+		dbtest.AsstMsg("expand", 1, "before-2"),
+		dbtest.UserMsg("expand", 2, "before-3"),
+		{SessionID: "expand", Ordinal: 3, Role: "assistant", Content: "[Thinking]\nthought 1\n[/Thinking]"},
+		{SessionID: "expand", Ordinal: 4, Role: "assistant", Content: "", HasToolUse: true},
+		{SessionID: "expand", Ordinal: 5, Role: "assistant", Content: "[Thinking]\nthought 2\n[/Thinking]"},
+		{SessionID: "expand", Ordinal: 6, Role: "assistant", Content: "", HasToolUse: true}, // anchor=6
+		{SessionID: "expand", Ordinal: 7, Role: "assistant", Content: "[Thinking]\nthought 3\n[/Thinking]"},
+		{SessionID: "expand", Ordinal: 8, Role: "assistant", Content: "", HasToolUse: true},
+		{SessionID: "expand", Ordinal: 9, Role: "assistant", Content: "[Thinking]\nthought 4\n[/Thinking]"},
+		dbtest.AsstMsg("expand", 10, "after-1"),
+		dbtest.UserMsg("expand", 11, "after-2"),
+		dbtest.AsstMsg("expand", 12, "after-3"),
+	}
+	dbtest.SeedSessionWithMessages(t, d, "expand", "proj", msgs, dbtest.WithMessageCounts(len(msgs), 3))
+
+	anchor, before, after := 6, 3, 3
+	_, out, err := ts.getMessages(t.Context(), nil, getMessagesIn{
+		SessionID: "expand", Around: &anchor, Before: &before, After: &after,
+	})
+	require.NoError(t, err)
+	gotOrds := make([]int, len(out.Messages))
+	for i, m := range out.Messages {
+		gotOrds[i] = m.Ordinal
+	}
+	assert.Equal(t, []int{0, 1, 2, 10, 11, 12}, gotOrds, "around should expand past consecutive filtered shells")
+	assert.Equal(t, 7, out.Filtered)
+	require.NotNil(t, out.NextFrom)
+	assert.Equal(t, 13, *out.NextFrom)
 }
