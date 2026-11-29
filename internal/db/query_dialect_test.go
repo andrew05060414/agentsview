@@ -423,6 +423,18 @@ func TestPostgresContainsPredicate(t *testing.T) {
 			wantArgs: []any{"%语言%", "%Go语言%"},
 		},
 		{
+			name:     "punctuation-joined lowercase identifier uses LIKE",
+			pattern:  "apple-notes-importer",
+			wantSQL:  col + ` LIKE $1 ESCAPE E'\\'`,
+			wantArgs: []any{"%apple-notes-importer%"},
+		},
+		{
+			name:     "mixed-case hyphenated token keeps ILIKE",
+			pattern:  "Apple-Notes-Importer",
+			wantSQL:  col + ` ILIKE $1 ESCAPE E'\\'`,
+			wantArgs: []any{"%Apple-Notes-Importer%"},
+		},
+		{
 			name:     "3+ char ASCII keeps ILIKE",
 			pattern:  "Workspace",
 			wantSQL:  col + ` ILIKE $1 ESCAPE E'\\'`,

@@ -2649,12 +2649,12 @@ func TestSearchContent_BudgetOversized(t *testing.T) {
 
 func TestGetMessages_BudgetAroundLinearContinuation(t *testing.T) {
 	ts, d := newTestToolset(t)
-	messages := make([]db.Message, 16)
+	messages := make([]db.Message, 24)
 	for i := range messages {
 		messages[i] = dbtest.UserMsg("around-budget", i, strings.Repeat("x", 5000))
 	}
-	dbtest.SeedSessionWithMessages(t, d, "around-budget", "proj", messages, dbtest.WithMessageCounts(16, 16))
-	anchor, before, after := 8, 8, 7
+	dbtest.SeedSessionWithMessages(t, d, "around-budget", "proj", messages, dbtest.WithMessageCounts(24, 24))
+	anchor, before, after := 12, 12, 11
 	in := getMessagesIn{SessionID: "around-budget", Around: &anchor, Before: &before, After: &after, MaxCharsPerMessage: 5000}
 	_, out, err := ts.getMessages(t.Context(), nil, in)
 	require.NoError(t, err)

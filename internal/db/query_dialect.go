@@ -546,10 +546,33 @@ func likeCaseVariants(s string) []string {
 	return out
 }
 
+func isLowerASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func hasPunctuationJoinedLowercase(s string) bool {
+	if len(s) < 3 || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	joined := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 || (c >= 'A' && c <= 'Z') {
+			return false
+		}
+		if (c == '-' || c == '/' || c == '.') && i > 0 && i+1 < len(s) &&
+			isLowerASCIIAlnum(s[i-1]) && isLowerASCIIAlnum(s[i+1]) {
+			joined = true
+		}
+	}
+	return joined
+}
+
 // PostgresContainsPredicate renders a PostgreSQL substring match predicate on
-// col using LIKE (~~) for case-invariant, CJK, or short (<3 rune) terms so
-// pg_bigm GIN indexes accelerate them, while keeping ILIKE (~~*) for >=3-rune
-// ASCII/cased terms so pg_trgm stays case-insensitive.
+// col using LIKE (~~) for case-invariant, CJK, punctuation-joined lowercase
+// identifiers, or short (<3 rune) terms so pg_bigm GIN indexes accelerate them
+// (or pg_trgm skips case-folding TOAST rechecks), while keeping ILIKE (~~*)
+// for >=3-rune ASCII/cased terms so pg_trgm stays case-insensitive.
 func PostgresContainsPredicate(col, pattern string, add func(any) string) string {
 	likeClause := func(pat string) string {
 		ph := add("%" + EscapeLikePattern(pat) + "%")
@@ -559,7 +582,7 @@ func PostgresContainsPredicate(col, pattern string, add func(any) string) string
 		ph := add("%" + EscapeLikePattern(pat) + "%")
 		return col + " ILIKE " + ph + ` ESCAPE E'\\'`
 	}
-	if !hasCasedRune(pattern) {
+	if !hasCasedRune(pattern) || hasPunctuationJoinedLowercase(pattern) {
 		return likeClause(pattern)
 	}
 	cjk := containsCJK(pattern)

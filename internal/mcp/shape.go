@@ -15,7 +15,7 @@ import (
 
 const (
 	responseBudgetBytes        = 12_000
-	messageResponseBudgetBytes = 36_000
+	messageResponseBudgetBytes = 56_000
 
 	// activeExclusionWindow is how recently a session must have been
 	// active for search tools to exclude it by default. This keeps an

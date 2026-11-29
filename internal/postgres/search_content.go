@@ -1,16 +1,20 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"go.kenn.io/agentsview/internal/db"
 )
@@ -101,6 +105,72 @@ func pgHasSource(f db.ContentSearchFilter, src string) bool {
 	return slices.Contains(f.Sources, src)
 }
 
+type pgExplainPlanEntry struct {
+	Plan struct {
+		TotalCost float64 `json:"Total Cost"`
+	} `json:"Plan"`
+}
+
+func parsePGExplainTotalCost(rawJSON string) (float64, bool) {
+	var entries []pgExplainPlanEntry
+	if err := json.Unmarshal([]byte(rawJSON), &entries); err != nil || len(entries) == 0 {
+		return 0, false
+	}
+	return entries[0].Plan.TotalCost, true
+}
+
+// orderPGTermsByCost asks PostgreSQL's planner (via EXPLAIN, no table scan) for
+// each term's estimated filter cost and puts the cheapest term first so
+// anchor_sessions indexes the rarest term first. Uses QueryExecModeDescribeExec
+// so PostgreSQL does not switch to a parameterized generic plan after 5 calls.
+func (s *Store) orderPGTermsByCost(ctx context.Context, terms []string) []string {
+	if s.pg == nil || len(terms) <= 1 {
+		return terms
+	}
+	type rankedTerm struct {
+		term string
+		cost float64
+		idx  int
+	}
+	ranked := make([]rankedTerm, len(terms))
+	anyCost := false
+	for i, term := range terms {
+		pb := &paramBuilder{}
+		pred := db.PostgresContainsPredicate(
+			"COALESCE(m.dialogue_text, m.content)", term, pb.add)
+		explainSQL := s.latin1SearchSQL(
+			"EXPLAIN (format json) SELECT 1 FROM messages m " +
+				"WHERE m.role IN ('user','assistant') AND NOT m.is_system AND " + pred)
+		callArgs := append([]any{pgx.QueryExecModeDescribeExec}, pb.args...)
+		var rawJSON string
+		cost := math.MaxFloat64
+		if err := s.pg.QueryRowContext(ctx, explainSQL, callArgs...).Scan(&rawJSON); err == nil {
+			if parsed, ok := parsePGExplainTotalCost(rawJSON); ok {
+				cost = parsed
+				anyCost = true
+			}
+		}
+		ranked[i] = rankedTerm{term: term, cost: cost, idx: i}
+	}
+	if !anyCost {
+		return terms
+	}
+	slices.SortStableFunc(ranked, func(a, b rankedTerm) int {
+		if a.cost < b.cost {
+			return -1
+		}
+		if a.cost > b.cost {
+			return 1
+		}
+		return cmp.Compare(a.idx, b.idx)
+	})
+	ordered := make([]string, len(ranked))
+	for i, r := range ranked {
+		ordered[i] = r.term
+	}
+	return ordered
+}
+
 // searchContentTermsPG runs the shared terms-mode query
 // (db.BuildTermsSearchSQL) against PostgreSQL.
 func (s *Store) searchContentTermsPG(
@@ -117,14 +187,19 @@ func (s *Store) searchContentTermsPG(
 	var args []any
 	var err error
 	if !s.cockroach {
-		query, args, err = db.BuildPostgresTermsSearchSQL(f, terms, s.sessionDialect())
+		ordered := s.orderPGTermsByCost(ctx, terms)
+		query, args, err = db.BuildPostgresTermsSearchSQL(f, ordered, s.sessionDialect())
 	} else {
 		query, args, err = db.BuildTermsSearchSQL(f, terms, s.sessionDialect())
 	}
 	if err != nil {
 		return db.ContentSearchPage{}, err
 	}
-	rows, err := s.pg.QueryContext(ctx, s.latin1SearchSQL(query), args...)
+	callArgs := args
+	if !s.cockroach {
+		callArgs = append([]any{pgx.QueryExecModeDescribeExec}, args...)
+	}
+	rows, err := s.pg.QueryContext(ctx, s.latin1SearchSQL(query), callArgs...)
 	if err != nil {
 		return db.ContentSearchPage{}, wrapPGSearchError("pg terms search", err)
 	}
