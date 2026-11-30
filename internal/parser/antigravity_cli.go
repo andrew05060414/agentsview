@@ -833,11 +833,15 @@ type antigravityLastConversationsSnapshot struct {
 
 var antigravityCLIMetadataCache = struct {
 	sync.Mutex
-	history           map[string]antigravityHistorySnapshot
-	lastConversations map[string]antigravityLastConversationsSnapshot
+	history                 map[string]antigravityHistorySnapshot
+	lastConversations       map[string]antigravityLastConversationsSnapshot
+	diffedHistory           map[string]antigravityHistorySnapshot
+	diffedLastConversations map[string]antigravityLastConversationsSnapshot
 }{
-	history:           make(map[string]antigravityHistorySnapshot),
-	lastConversations: make(map[string]antigravityLastConversationsSnapshot),
+	history:                 make(map[string]antigravityHistorySnapshot),
+	lastConversations:       make(map[string]antigravityLastConversationsSnapshot),
+	diffedHistory:           make(map[string]antigravityHistorySnapshot),
+	diffedLastConversations: make(map[string]antigravityLastConversationsSnapshot),
 }
 
 func antigravityVerifiedFileStatKey(path string) (antigravityFileStatKey, bool) {
@@ -879,15 +883,22 @@ func loadAntigravityLastConversationsMap(path string) map[string]string {
 	}
 
 	if cacheable {
+		snap := antigravityLastConversationsSnapshot{
+			stat:        key,
+			projectByID: out,
+			valid:       true,
+		}
 		antigravityCLIMetadataCache.Lock()
 		if _, ok := antigravityCLIMetadataCache.lastConversations[path]; !ok &&
 			len(antigravityCLIMetadataCache.lastConversations) >= 32 {
 			clear(antigravityCLIMetadataCache.lastConversations)
 		}
-		antigravityCLIMetadataCache.lastConversations[path] = antigravityLastConversationsSnapshot{
-			stat:        key,
-			projectByID: out,
-			valid:       true,
+		antigravityCLIMetadataCache.lastConversations[path] = snap
+		if _, ok := antigravityCLIMetadataCache.diffedLastConversations[path]; !ok {
+			if len(antigravityCLIMetadataCache.diffedLastConversations) >= 32 {
+				clear(antigravityCLIMetadataCache.diffedLastConversations)
+			}
+			antigravityCLIMetadataCache.diffedLastConversations[path] = snap
 		}
 		antigravityCLIMetadataCache.Unlock()
 	}
@@ -920,25 +931,34 @@ func parseAntigravityLastConversationsFile(path string) (map[string]string, bool
 func diffAntigravityLastConversationsChange(path string) ([]string, bool) {
 	path = filepath.Clean(path)
 	antigravityCLIMetadataCache.Lock()
-	prevSnap, hasPrev := antigravityCLIMetadataCache.lastConversations[path]
+	prevSnap, hasPrev := antigravityCLIMetadataCache.diffedLastConversations[path]
+	if !hasPrev {
+		prevSnap, hasPrev = antigravityCLIMetadataCache.lastConversations[path]
+	}
 	antigravityCLIMetadataCache.Unlock()
 	if !hasPrev || !prevSnap.valid {
 		return nil, true
 	}
 	key, cacheable := antigravityVerifiedFileStatKey(path)
-	if !cacheable || key == prevSnap.stat {
+	if !cacheable {
 		return nil, true
 	}
 	curr, valid := parseAntigravityLastConversationsFile(path)
 	if !valid {
 		return nil, true
 	}
-	antigravityCLIMetadataCache.Lock()
-	antigravityCLIMetadataCache.lastConversations[path] = antigravityLastConversationsSnapshot{
+	newSnap := antigravityLastConversationsSnapshot{
 		stat:        key,
 		projectByID: curr,
 		valid:       true,
 	}
+	antigravityCLIMetadataCache.Lock()
+	antigravityCLIMetadataCache.lastConversations[path] = newSnap
+	if _, ok := antigravityCLIMetadataCache.diffedLastConversations[path]; !ok &&
+		len(antigravityCLIMetadataCache.diffedLastConversations) >= 32 {
+		clear(antigravityCLIMetadataCache.diffedLastConversations)
+	}
+	antigravityCLIMetadataCache.diffedLastConversations[path] = newSnap
 	antigravityCLIMetadataCache.Unlock()
 
 	seen := make(map[string]struct{})
@@ -1030,6 +1050,12 @@ func loadAntigravityHistorySnapshot(path string) (antigravityHistorySnapshot, er
 			clear(antigravityCLIMetadataCache.history)
 		}
 		antigravityCLIMetadataCache.history[path] = snap
+		if _, ok := antigravityCLIMetadataCache.diffedHistory[path]; !ok {
+			if len(antigravityCLIMetadataCache.diffedHistory) >= 32 {
+				clear(antigravityCLIMetadataCache.diffedHistory)
+			}
+			antigravityCLIMetadataCache.diffedHistory[path] = snap
+		}
 		antigravityCLIMetadataCache.Unlock()
 	}
 	return snap, nil
@@ -1038,7 +1064,10 @@ func loadAntigravityHistorySnapshot(path string) (antigravityHistorySnapshot, er
 func diffAntigravityHistoryChange(path string) ([]string, bool) {
 	path = filepath.Clean(path)
 	antigravityCLIMetadataCache.Lock()
-	prevSnap, hasPrev := antigravityCLIMetadataCache.history[path]
+	prevSnap, hasPrev := antigravityCLIMetadataCache.diffedHistory[path]
+	if !hasPrev {
+		prevSnap, hasPrev = antigravityCLIMetadataCache.history[path]
+	}
 	antigravityCLIMetadataCache.Unlock()
 	if !hasPrev {
 		return nil, true
@@ -1051,6 +1080,13 @@ func diffAntigravityHistoryChange(path string) ([]string, bool) {
 	if err != nil {
 		return nil, true
 	}
+	antigravityCLIMetadataCache.Lock()
+	if _, ok := antigravityCLIMetadataCache.diffedHistory[path]; !ok &&
+		len(antigravityCLIMetadataCache.diffedHistory) >= 32 {
+		clear(antigravityCLIMetadataCache.diffedHistory)
+	}
+	antigravityCLIMetadataCache.diffedHistory[path] = currSnap
+	antigravityCLIMetadataCache.Unlock()
 	if len(currSnap.untagged) != len(prevSnap.untagged) {
 		return nil, true
 	}

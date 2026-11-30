@@ -826,8 +826,14 @@ func (s cursorSourceSet) WatchPlan(context.Context) (WatchPlan, error) {
 			continue
 		}
 		roots = append(roots, WatchRoot{
-			Path:         root,
-			Recursive:    true,
+			Path:      root,
+			Recursive: true,
+			MaxDepth:  1,
+			ExtraDirectories: []string{
+				"*/agent-transcripts",
+				"*/agent-transcripts/*",
+				"*/agent-transcripts/*/" + cursorSubagentsDirName,
+			},
 			IncludeGlobs: []string{"*.jsonl", "*.txt"},
 			DebounceKey:  string(AgentCursor) + ":transcripts:" + root,
 		})
