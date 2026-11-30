@@ -109,7 +109,16 @@ func watchDaemonArchive(
 	if err != nil {
 		return err
 	}
-	response, err := api.GetAPIV1EventsStreamWithResponse(ctx, &apiclient.GetAPIV1EventsRequestOptions{})
+	response, err := api.GetAPIV1EventsStreamWithResponse(
+		ctx,
+		&apiclient.GetAPIV1EventsRequestOptions{},
+		func(_ context.Context, req *http.Request) error {
+			// Passive archive replication listens for committed data_changed
+			// broadcasts without pinning the daemon's watcher to LiveInterval.
+			req.Header.Set("X-AgentsView-Passive", "1")
+			return nil
+		},
+	)
 	if response != nil && response.HTTPResponse != nil {
 		defer response.HTTPResponse.Body.Close()
 	}

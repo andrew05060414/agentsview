@@ -1575,7 +1575,9 @@ func (s *Server) humaEvents(ctx context.Context, in *eventsInput) (*huma.StreamR
 			var unsub func()
 			sub, unsub = s.broadcaster.Subscribe()
 			defer unsub()
-			defer s.holdSyncInterval(syncpkg.LiveInterval)()
+			if hctx.Header("X-AgentsView-Passive") != "1" {
+				defer s.holdSyncInterval(syncpkg.LiveInterval)()
+			}
 		}
 		type tick struct {
 			id     string

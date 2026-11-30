@@ -2144,6 +2144,15 @@ func (e *Engine) classifyProviderChangedPathWithSummaryFailures(
 				// whole-container child digest scan.
 				AllowWatermarkOnlySources: true,
 			}
+			relevance, relevanceErr := parser.ResolveChangedPathRelevance(ctx, provider, request)
+			if relevanceErr != nil {
+				if errors.Is(relevanceErr, context.Canceled) ||
+					errors.Is(relevanceErr, context.DeadlineExceeded) {
+					return nil, failedSummaryStores, relevanceErr
+				}
+			} else if relevance == parser.ChangedPathNonData {
+				continue
+			}
 			if watermarkContainer != "" && watermarkPreStateOK &&
 				!e.forceParse && !e.forceFullParse && e.pathRewriter == nil {
 				request.StoredMemberFreshnessPage = e.storedMemberFreshnessPager(watermarkContainer, def.IDPrefix, nil)

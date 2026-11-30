@@ -836,11 +836,13 @@ var antigravityCLIMetadataCache = struct {
 	history                 map[string]antigravityHistorySnapshot
 	lastConversations       map[string]antigravityLastConversationsSnapshot
 	diffedHistory           map[string]antigravityHistorySnapshot
+	consumedHistoryStat     map[string]antigravityFileStatKey
 	diffedLastConversations map[string]antigravityLastConversationsSnapshot
 }{
 	history:                 make(map[string]antigravityHistorySnapshot),
 	lastConversations:       make(map[string]antigravityLastConversationsSnapshot),
 	diffedHistory:           make(map[string]antigravityHistorySnapshot),
+	consumedHistoryStat:     make(map[string]antigravityFileStatKey),
 	diffedLastConversations: make(map[string]antigravityLastConversationsSnapshot),
 }
 
@@ -1068,12 +1070,19 @@ func diffAntigravityHistoryChange(path string) ([]string, bool) {
 	if !hasPrev {
 		prevSnap, hasPrev = antigravityCLIMetadataCache.history[path]
 	}
+	consumedStat, hasConsumed := antigravityCLIMetadataCache.consumedHistoryStat[path]
 	antigravityCLIMetadataCache.Unlock()
 	if !hasPrev {
 		return nil, true
 	}
 	key, cacheable := antigravityVerifiedFileStatKey(path)
-	if !cacheable || key == prevSnap.stat || key.size < prevSnap.stat.size {
+	if !cacheable || key.size < prevSnap.stat.size {
+		return nil, true
+	}
+	if key == prevSnap.stat {
+		if hasConsumed && consumedStat == key {
+			return nil, false
+		}
 		return nil, true
 	}
 	currSnap, err := loadAntigravityHistorySnapshot(path)
@@ -1084,8 +1093,10 @@ func diffAntigravityHistoryChange(path string) ([]string, bool) {
 	if _, ok := antigravityCLIMetadataCache.diffedHistory[path]; !ok &&
 		len(antigravityCLIMetadataCache.diffedHistory) >= 32 {
 		clear(antigravityCLIMetadataCache.diffedHistory)
+		clear(antigravityCLIMetadataCache.consumedHistoryStat)
 	}
 	antigravityCLIMetadataCache.diffedHistory[path] = currSnap
+	antigravityCLIMetadataCache.consumedHistoryStat[path] = key
 	antigravityCLIMetadataCache.Unlock()
 	if len(currSnap.untagged) != len(prevSnap.untagged) {
 		return nil, true

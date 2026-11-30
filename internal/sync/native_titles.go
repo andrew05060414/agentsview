@@ -16,6 +16,7 @@ import (
 type appliedNativeTitleStore struct {
 	state  parser.SQLiteContainerState
 	readAt time.Time
+	titles map[string]string
 }
 
 type nativeTitleRetryContextKey struct{}
@@ -103,13 +104,24 @@ func (e *Engine) reconcileNativeTitlesLocked(ctx context.Context, stats *SyncSta
 				seen[store] = true
 				state, exists := parser.StatSQLiteContainerState(store)
 				now := time.Now()
-				if prior, ok := e.appliedNativeTitles[store]; ok && exists && prior.state == state && now.Sub(prior.readAt) < parser.SQLiteContainerDigestVerifyInterval {
+				prior, hadPrior := e.appliedNativeTitles[store]
+				if hadPrior && exists && prior.state == state && now.Sub(prior.readAt) < parser.SQLiteContainerDigestVerifyInterval {
 					continue
 				}
 				delete(e.appliedNativeTitles, store)
 				parser.InvalidateSQLiteTitles(store)
 				titles, state, err := source.read(ctx, store)
 				if err == nil {
+					if hadPrior && stats.Synced == 0 && prior.state == state && maps.Equal(prior.titles, titles) {
+						if state != (parser.SQLiteContainerState{}) {
+							e.appliedNativeTitles[store] = appliedNativeTitleStore{
+								state:  state,
+								readAt: now,
+								titles: prior.titles,
+							}
+						}
+						continue
+					}
 					var n int
 					n, err = e.applyNativeStoreTitles(ctx, source, root, titles)
 					stats.TitlesUpdated += n
@@ -129,7 +141,11 @@ func (e *Engine) reconcileNativeTitlesLocked(ctx context.Context, stats *SyncSta
 					continue
 				}
 				if state != (parser.SQLiteContainerState{}) {
-					e.appliedNativeTitles[store] = appliedNativeTitleStore{state: state, readAt: now}
+					e.appliedNativeTitles[store] = appliedNativeTitleStore{
+						state:  state,
+						readAt: now,
+						titles: maps.Clone(titles),
+					}
 				}
 			}
 		}
