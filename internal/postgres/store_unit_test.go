@@ -515,7 +515,7 @@ func TestPGSearchSQL_PartialIndexAndBigmLike(t *testing.T) {
 	assert.NotContains(t, branch, "ILIKE")
 	assert.Equal(t, []any{"%飞牛%"}, pb.args)
 
-	cand := pgMessagesCandidateBranch(f, "飞牛", &paramBuilder{})
+	cand := pgMessagesCandidateBranch(f, []db.RegexText{{Text: "飞牛"}}, &paramBuilder{})
 	assert.Contains(t, cand, "m.role IN ('user', 'assistant') AND NOT m.is_system")
 	assert.Contains(t, cand, `COALESCE(m.dialogue_text, m.content) LIKE $1 ESCAPE E'\\'`)
 
