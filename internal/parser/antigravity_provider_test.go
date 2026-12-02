@@ -1410,7 +1410,7 @@ The user changed setting Model Selection from None to Gemini 3.8 Flash (Low). No
 		{"legacy sidecar", antigravityCLIBrainFixture{pb: true, sidecar: sidecar}, sidecarMessages},
 		{"selected SQLite without history", antigravityCLIBrainFixture{setupDB: func(t *testing.T, db *sql.DB) {
 			t.Helper()
-			mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?)`, antigravityTestStepPayload(1793357626, envelope))
+			mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?)`, agTestUserStep(1793357626, envelope))
 		}}, userMessages},
 	}
 	for _, tc := range tests {
@@ -1475,7 +1475,7 @@ func TestAntigravityCLISQLiteLiteralEnvelopeWhitespaceHistory(t *testing.T) {
 	path := antigravityCLIBrainFixture{
 		setupDB: func(t *testing.T, db *sql.DB) {
 			t.Helper()
-			mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?)`, antigravityTestStepPayload(1793357626, raw))
+			mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?)`, agTestUserStep(1793357626, raw))
 		},
 		history: string(history) + "\n" + `{"conversationId":"99999999-aaaa-bbbb-cccc-dddddddddddd","display":"Follow up","timestamp":1793357686000}` + "\n",
 	}.write(t, id)
@@ -1495,7 +1495,7 @@ func TestAntigravityCLIBrainTranscriptAndFailClosed(t *testing.T) {
 		corruptDB bool
 		wantErr   bool
 	}{
-		{"brain transcript wins and preserves gen_metadata usage", false, false},
+		{"covering brain transcript preserves gen_metadata usage", false, false},
 		{"unreadable db without fallback fails closed", true, true},
 	}
 	for _, tc := range tests {
@@ -1506,14 +1506,14 @@ func TestAntigravityCLIBrainTranscriptAndFailClosed(t *testing.T) {
 			if tc.corruptDB {
 				mustWrite(t, dbPath, []byte("not-a-sqlite-database"))
 			} else {
-				createAntigravityTestDB(t, dbPath)
+				createAntigravityUndecodableDB(t, dbPath, 2)
 				db, err := sql.Open("sqlite3", dbPath)
 				require.NoError(t, err)
 				mustExec(t, db, `CREATE TABLE gen_metadata (idx integer, data blob, size integer, PRIMARY KEY (idx))`)
 				genData := createAntigravityMockGenMetadata(t, 2400, 180, 0, "Test Gemini 3.5")
 				// The planner row is undecodable, so its usage event takes
 				// the brain transcript's timestamp for the same step.
-				mustExec(t, db, `UPDATE steps SET step_type = 15, step_payload = X'00' WHERE idx = 1`)
+				mustExec(t, db, `UPDATE steps SET step_type = 15 WHERE idx = 1`)
 				mustExec(t, db, `INSERT INTO gen_metadata (idx, data, size) VALUES (1, ?, ?)`, genData, len(genData))
 				require.NoError(t, db.Close())
 				tp := antigravityBrainTranscriptPath(root, id)
@@ -1591,14 +1591,6 @@ func (f antigravityCLIBrainFixture) write(t *testing.T, id string) string {
 	return path
 }
 
-func antigravityTestStepPayload(unix uint64, text string) []byte {
-	ts := encodePB([]pbField{{num: 1, wire: pbWireVarint, varint: unix}})
-	return encodePB([]pbField{
-		{num: 5, wire: pbWireBytes, bytes: ts},
-		{num: 17, wire: pbWireBytes, bytes: []byte(text)},
-	})
-}
-
 func TestAntigravityCLIBrainTranscriptSourceSelection(t *testing.T) {
 	const id = "99999999-aaaa-bbbb-cccc-dddddddddddd"
 	const coveringSidecar = `{"steps":[
@@ -1616,17 +1608,17 @@ func TestAntigravityCLIBrainTranscriptSourceSelection(t *testing.T) {
 	decodedSteps := func(t *testing.T, db *sql.DB) {
 		t.Helper()
 		mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?)`,
-			antigravityTestStepPayload(1779000000, "user prompt text goes here"))
-		mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 17, ?)`,
-			antigravityTestStepPayload(1779000100, "assistant reply content body"))
+			agTestUserStep(1779000000, "user prompt text goes here"))
+		mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 15, ?)`,
+			agTestPlannerStep(1779000100, "assistant reply content body", ""))
 	}
 	decodedStepsAroundUndecodableTool := func(t *testing.T, db *sql.DB) {
 		t.Helper()
 		mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?)`,
-			antigravityTestStepPayload(1779000000, "user prompt text goes here"))
+			agTestUserStep(1779000000, "user prompt text goes here"))
 		mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 21, X'00')`)
-		mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (2, 17, ?)`,
-			antigravityTestStepPayload(1779000100, "assistant reply content body"))
+		mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (2, 15, ?)`,
+			agTestPlannerStep(1779000100, "assistant reply content body", ""))
 	}
 	replyLine := func(idx int) string {
 		return `{"step_index":` + strconv.Itoa(idx) + `,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-05-17T06:41:40Z","content":"assistant reply content body"}` + "\n"
@@ -1682,7 +1674,7 @@ func TestAntigravityCLIBrainTranscriptSourceSelection(t *testing.T) {
 		{
 			name: "empty brain line covers an undecodable middle step",
 			fixture: antigravityCLIBrainFixture{
-				setupDB: decodedStepsAroundUndecodableTool,
+				setupDB: undecodableSteps(14, 21, 15),
 				transcript: userLine +
 					`{"step_index":1,"source":"SYSTEM","type":"RUN_COMMAND","created_at":"2026-05-17T06:40:10Z"}` + "\n" +
 					replyLine(2),
@@ -1690,13 +1682,13 @@ func TestAntigravityCLIBrainTranscriptSourceSelection(t *testing.T) {
 			wantContents: []string{"Check deployment", "", "assistant reply content body"},
 		},
 		{
-			name: "system brain step covers a decoded db step of another role",
+			name: "decoded db wins even when a brain entry covers every step",
 			fixture: antigravityCLIBrainFixture{
 				setupDB: decodedSteps,
 				transcript: userLine +
 					`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-05-17T06:41:40Z","content":"assistant reply content body"}` + "\n",
 			},
-			wantContents: []string{"Check deployment", "assistant reply content body"},
+			wantContents: []string{"user prompt text goes here", "assistant reply content body"},
 		},
 		{
 			name: "partial brain transcript keeps repeated history prompts within one second",
@@ -1755,7 +1747,7 @@ func TestAntigravityGenMetadataDoesNotAttachToNonPlannerStep(t *testing.T) {
 	path := antigravityCLIBrainFixture{setupDB: func(t *testing.T, db *sql.DB) {
 		t.Helper()
 		mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?)`,
-			antigravityTestStepPayload(1779000000, "user prompt text goes here"))
+			agTestUserStep(1779000000, "user prompt text goes here"))
 		mustExec(t, db, `CREATE TABLE gen_metadata (idx integer, data blob, size integer, PRIMARY KEY (idx))`)
 		genData := createAntigravityMockGenMetadataForSteps(
 			t, 2400, 180, 0, "Test Gemini 3.5", agChatModelMetadataModelDisplayNameField, 0, 1,
@@ -1803,8 +1795,7 @@ func TestAntigravityBrainTranscriptGenMetadataTargetsModelEntry(t *testing.T) {
 			name: "undecodable non-planner last step keeps usage as an event",
 			steps: func(t *testing.T, db *sql.DB) {
 				t.Helper()
-				mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?)`,
-					antigravityTestStepPayload(1779000000, "user prompt text goes here"))
+				mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, X'00')`)
 				mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 21, X'00')`)
 			},
 			wantModelIdx: -1,
@@ -1814,10 +1805,9 @@ func TestAntigravityBrainTranscriptGenMetadataTargetsModelEntry(t *testing.T) {
 			name: "known non-planner last step keeps usage as an event",
 			steps: func(t *testing.T, db *sql.DB) {
 				t.Helper()
-				mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?)`,
-					antigravityTestStepPayload(1779000000, "user prompt text goes here"))
-				mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 21, ?)`,
-					antigravityTestStepPayload(1779000020, "ran the deployment check command"))
+				mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, X'00')`)
+				mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 132, ?)`,
+					agTestToolStep(1779000020, agTestToolCall{id: "call_check", name: "run_command", args: `{"CommandLine":"make check"}`}, "ran the deployment check command"))
 			},
 			wantModelIdx: -1,
 			wantOccurred: "",
@@ -1870,11 +1860,9 @@ func TestAntigravityBrainTranscriptTransfersNormalizedModelAndReasoningEffort(t 
 	path := antigravityCLIBrainFixture{
 		setupDB: func(t *testing.T, db *sql.DB) {
 			t.Helper()
-			mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?)`,
-				antigravityTestStepPayload(1779000000, "First turn"))
+			mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, X'00')`)
 			mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 15, X'00')`)
-			mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (2, 14, ?)`,
-				antigravityTestStepPayload(1779000060, "Second turn"))
+			mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (2, 14, X'00')`)
 			mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (3, 15, X'00')`)
 			mustExec(t, db, `CREATE TABLE gen_metadata (idx integer, data blob, size integer, PRIMARY KEY (idx))`)
 			genHigh := createAntigravityMockGenMetadataForSteps(
