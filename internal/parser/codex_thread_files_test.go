@@ -546,7 +546,53 @@ func TestCodexLabeledForkResolvesAndCapturesParent(t *testing.T) {
 	for _, entry := range plan.Entries {
 		paths = append(paths, entry.LocalPath)
 	}
-	assert.Contains(t, paths, parent)
+	assert.Contains(t, paths, canonicalRawCaptureTestPath(t, parent))
+}
+
+func TestCodexLabeledForkResolvesAndCapturesParentThroughSymlinkedRoot(t *testing.T) {
+	base := t.TempDir()
+	realRoot := filepath.Join(base, "real-roots")
+	linkedRoot := filepath.Join(base, "linked-roots")
+	sessions := filepath.Join(realRoot, "label", ".codex-run-v1-a", "sessions", "2026", "09", "01")
+	require.NoError(t, os.MkdirAll(sessions, 0o755))
+	realParent := filepath.Join(sessions, "rollout-2026-09-01T10-00-00-"+revertThread+".jsonl")
+	require.NoError(t, os.WriteFile(realParent, []byte(testjsonl.JoinJSONL(
+		testjsonl.CodexSessionMetaJSON(revertThread, "/work/project", "user", tsEarly),
+		testjsonl.CodexTurnContextWithIDJSON("gpt-5", "head-turn", tsEarly),
+	)), 0o600))
+	realChild := filepath.Join(sessions, "rollout-2026-09-01T11-00-00-"+revertOther+".jsonl")
+	require.NoError(t, os.WriteFile(realChild, []byte(testjsonl.JoinJSONL(
+		testjsonl.CodexForkedSessionMetaJSON(revertOther, revertThread, "/work/project", "user", tsEarly),
+		testjsonl.CodexTurnContextWithIDJSON("gpt-5", "head-turn", tsEarly),
+		testjsonl.CodexMsgJSON("assistant", "copied answer", tsEarly),
+		testjsonl.CodexTurnContextWithIDJSON("gpt-5", "child-turn", tsEarlyS1),
+		testjsonl.CodexMsgJSON("assistant", "new answer", tsEarlyS1),
+	)), 0o600))
+	if err := os.Symlink(realRoot, linkedRoot); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	provider, ok := NewProvider(AgentCodex, ProviderConfig{Roots: []string{linkedRoot}})
+	require.True(t, ok)
+	linkedChild := filepath.Join(linkedRoot, "label", ".codex-run-v1-a", "sessions", "2026", "09", "01", filepath.Base(realChild))
+	source, ok := provider.(interface {
+		SourceRefForPath(string) (SourceRef, bool)
+	}).SourceRefForPath(linkedChild)
+	require.True(t, ok)
+	out, err := provider.Parse(t.Context(), ParseRequest{Source: source})
+	require.NoError(t, err)
+	require.Len(t, out.Results, 1)
+	require.Len(t, out.Results[0].Result.Messages, 1)
+	assert.Equal(t, "new answer", out.Results[0].Result.Messages[0].Content)
+
+	plan, supported, err := ResolveRawCapturePlan(t.Context(), provider, source)
+	require.NoError(t, err)
+	require.True(t, supported)
+	var paths []string
+	for _, entry := range plan.Entries {
+		paths = append(paths, entry.LocalPath)
+	}
+	assert.Contains(t, paths, canonicalRawCaptureTestPath(t, realParent))
 }
 func BenchmarkCodexForkParentDatedDirectories(b *testing.B) {
 	for _, days := range []int{10, 1000} {
