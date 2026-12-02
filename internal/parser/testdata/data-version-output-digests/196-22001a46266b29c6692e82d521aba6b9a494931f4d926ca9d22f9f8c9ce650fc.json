@@ -1,7 +1,7 @@
 {
-  "version": 195,
+  "version": 196,
   "bump": true,
-  "digest": "8df06f9f163f2457db3a563369fcf1f25ef629b9a0a65ba8109af857f8141b2b",
+  "digest": "22001a46266b29c6692e82d521aba6b9a494931f4d926ca9d22f9f8c9ce650fc",
   "providers": {
     "aider": {
       "myrepo/.aider.chat.history.md": "bd3361561a4547452dddf33ac27898f2b60e8c305f2ef07ed13ec520f1f51244"
@@ -15,11 +15,11 @@
       "conversations/cccccccc-dddd-eeee-ffff-000000000000.db": "7c73d609202d51ddc4235656908d608f55f109e8290339d8bd44257c9d3a021f"
     },
     "antigravity-cli": {
-      "conversations/aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee.db": "372d1dd6c3068924624a7d3fab6be1bedb1d6a946f69de9ea07771e91bc03360",
-      "conversations/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.db": "1922ea2b6b6da4dc98ba78cf3b1b9b46357d971f62b43104d2402477c3c3c97d",
-      "conversations/bbbbbbbb-cccc-dddd-eeee-ffffffffffff.db": "1d22755d9c156976cabd7fab2535eb92697c0c65b602482c0d374f24521b1a98",
-      "conversations/cccccccc-dddd-eeee-ffff-000000000000.db": "4ac842f5a45575ef82d79e77794c0e62085ab80fcad5d0c55c61eea140340abe",
-      "implicit/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.pb": "a16d566d42ecbaf73dc5921e3c5b60b74279443bd792d7d12be1c0d3b1968a87"
+      "conversations/aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee.db": "c63077e8534c5880bc4a18abf9144180cbe780d6e0a4a1893a89d90e5037efda",
+      "conversations/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.db": "c40d90f8b8361981192dabcab9efc61746c3a96b6998627ae822a49c3942ab38",
+      "conversations/bbbbbbbb-cccc-dddd-eeee-ffffffffffff.db": "c8281a3c97d035cd717aae1cfcf604a9e87e7453d60867433418b3f00fb2663f",
+      "conversations/cccccccc-dddd-eeee-ffff-000000000000.db": "2147b81894e3463e65235fe4afc5f01fc4d169bf79b55de47122ba5c9a1ae38b",
+      "implicit/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.pb": "16ff742ae81bcaae022c397090af18f59ad52245855e130e5e80ca7bf80ed3ac"
     },
     "augure-code": {
       "2026/09/07/rollout-2026-09-07T14-02-01-3f2b1c9a-7d51-4e0a-9b2f-1c8a4d5e6f70.jsonl": "e2ac5d9bdeaa466cda6cb22b8b000cbe8b958bef3fd158b80b61c001c16595ee"
@@ -42,6 +42,7 @@
       "project/usage_peer_conversation.jsonl": "042c5bd106d57edd53544bee56fde9c7edc6d4c4cec905a8595a04c5f84be80f",
       "project/usage_probe.jsonl": "579cfd986159667a5a6cec957bf0fd8339598b47cfbff08a6ee1542986c4b78e",
       "project/valid_session.jsonl": "69aa290420349073d1c64e57d869d450defc712d272aa58970daedc2ed4d2572",
+      "project/valid_session/subagents/agent-meta.jsonl": "77d7779f3c8575962e34c32264c80cbc3c6765080deb22f1d6cf0a078c5ed9a4",
       "project/websearch.jsonl": "4f2745ec0dafb8d261ad910a24f5af87f79518b1512c2d555ed324494cbc19ee"
     },
     "cline": {

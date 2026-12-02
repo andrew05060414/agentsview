@@ -46,9 +46,10 @@ search_content, get_usage_summary, get_tool_calls, get_recent_edits,
 get_child_sessions, compare_usage, get_activity_report, get_tool_usage,
 get_quality_signals, and search_docs, plus query_recall for distilled session
 knowledge and get_friction_digest/list_friction_patterns for the Friction Log.
-Use --profile memory to advertise only get_memory_status, search_content,
-get_messages, and get_compaction_summaries for focused conversation-memory
-clients. The full profile is the default.
+The agentsview.skills tool lists and reads the bundled history guide.
+Use --profile memory to advertise agentsview.skills, get_memory_status,
+search_content, get_messages, and get_compaction_summaries for focused
+conversation-memory clients. The full profile is the default.
 
 The server talks to the local agentsview daemon, starting it when needed, and
 reuses the connection until the daemon restarts or a call fails. A failed call
@@ -757,8 +758,10 @@ func (s *mcpDaemonService) SessionCommits(ctx context.Context, id string) (*db.S
 	return mcpDaemonCall(ctx, s, func(svc service.SessionService) (*db.SessionCommitList, error) { return svc.SessionCommits(ctx, id) })
 }
 
-func (s *mcpDaemonService) CommitSessions(ctx context.Context, shas []string) (*db.CommitSessionList, error) {
-	return mcpDaemonCall(ctx, s, func(svc service.SessionService) (*db.CommitSessionList, error) { return svc.CommitSessions(ctx, shas) })
+func (s *mcpDaemonService) CommitSessions(ctx context.Context, shas []string, origin string) (*db.CommitSessionList, error) {
+	return mcpDaemonCall(ctx, s, func(svc service.SessionService) (*db.CommitSessionList, error) {
+		return svc.CommitSessions(ctx, shas, origin)
+	})
 }
 
 func (s *mcpDaemonService) FileReferences(ctx context.Context, id string) (service.FileReferencesResult, error) {

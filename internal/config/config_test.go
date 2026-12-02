@@ -2298,6 +2298,32 @@ func TestLoadRejectsInvalidLocalMachineName(t *testing.T) {
 	}
 }
 
+func TestLoadReportingMachineID(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    string
+		wantErr bool
+	}{
+		{name: "installation identity", value: "00112233445566778899aabbccddeeff", want: "00112233445566778899aabbccddeeff"},
+		{name: "host name", value: "host-a.example", wantErr: true},
+		{name: "short identity", value: "00112233", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := setupTestEnv(t)
+			writeConfig(t, dir, map[string]any{"reporting_machine_id": tt.value})
+			cfg, err := LoadMinimal()
+			if tt.wantErr {
+				require.ErrorContains(t, err, "reporting_machine_id")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.ReportingMachineID)
+		})
+	}
+}
+
 func TestSavedMachineNamePreservesSymlinkedCodexMetadata(t *testing.T) {
 	skipIfNotUnix(t)
 	dir := setupTestEnv(t)
@@ -3303,4 +3329,10 @@ statement_timeout = "5s"
 	require.NoError(t, err)
 	assert.Equal(t, 5*time.Second, cfg.PG.StatementTimeout)
 	assert.Equal(t, []string{"agent_*", "worker-pool", "workdir"}, cfg.DefaultExcludeProjects)
+}
+
+func TestResolvePushLinksConfig(t *testing.T) {
+	var cfg Config
+	require.NoError(t, cfg.applyConfigTOML("resolve_push_links = true"))
+	assert.True(t, cfg.ResolvePushLinks)
 }

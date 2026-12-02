@@ -722,8 +722,13 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // (194: link Claude Code forks to the session their derived-from record
 // names and trim the replayed prefix. Re-parse Claude sources in place;
 // source and session identities are unchanged.)
-// (195: isolate antigravity-cli file_size from shared history/workspace cache files.)
-const dataVersion = 195
+// (195: derive push links from retained tool calls.)
+// (196: read Claude Code subagent titles from sibling agent-*.meta.json
+// description fields when the transcript has no title of its own. Re-parse
+// Claude sources in place; source and session identities are unchanged.)
+// (197: capture repository touches for Claude and Codex sessions.)
+// (198: isolate antigravity-cli file_size from shared history/workspace cache files.)
+const dataVersion = 198
 
 const archiveOnlyVersionBase = 1 << 20
 
@@ -991,6 +996,9 @@ type DB struct {
 	usageFlights         kept.Flights[DailyUsageResult]
 	sessionStatsFacts    *sessionStatsFactsMemo
 	frustrationMemo      FrustrationMarkerMemo
+	usageRollupMu        sync.Mutex
+	usageRollupReaders   int
+	usageRollupIdle      chan struct{}
 	usageBackfillMu      sync.Mutex
 	usageBackfillCancel  context.CancelFunc
 	usageBackfillDone    chan struct{}
@@ -1023,6 +1031,10 @@ type DB struct {
 	messageFTSRepairPending    atomic.Bool
 	searchIndexRepairPending   atomic.Bool
 	toolSubstringRepairPending atomic.Bool
+	prLinksBackfillPending     atomic.Bool
+	// scopedRepairOwed is set once a scoped upgrade clears its marker and
+	// stays set until the repair it started finishes.
+	scopedRepairOwed atomic.Bool
 	// writerClosed is set while the writer pool is intentionally closed for a
 	// worker maintenance pass (CloseWriter). It lets write attempts report
 	// ErrWriterClosed instead of the generic read-only error.
@@ -1041,6 +1053,9 @@ type DB struct {
 	customPricing       map[string]config.CustomModelRate
 	effectivePricing    map[string]export.ModelRates
 	emptyCatalogPricing map[string]export.ModelRates
+	// reportingMachine overrides the installation identity that per-machine
+	// reporting exports name as local. See SetReportingMachine.
+	reportingMachine string
 	// pricingConfigGen advances whenever the in-memory pricing above
 	// changes, so usagePricing never serves rows built from older inputs.
 	pricingConfigGen atomic.Uint64
@@ -1417,6 +1432,15 @@ func (db *DB) SetEmptyCatalogPricing(
 	db.pricingConfigGen.Add(1)
 }
 
+// SetReportingMachine names the machine identity that per-machine reporting
+// exports report as this host. An archive restored on another computer keeps
+// the installation identity of the computer it came from, and its history stays
+// attributed there; the new host's own sessions carry the identity named here.
+// Empty keeps the installation identity.
+func (db *DB) SetReportingMachine(machine string) {
+	db.reportingMachine = machine
+}
+
 // SetCursorSecret updates the secret key used for cursor signing.
 func (db *DB) SetCursorSecret(secret []byte) {
 	db.cursorMu.Lock()
@@ -1467,6 +1491,41 @@ func configureReaderPool(reader *sql.DB) {
 	// the full schema.
 	reader.SetMaxIdleConns(readerMaxOpenConns)
 	reader.SetConnMaxIdleTime(readerConnMaxIdleTime)
+}
+
+// holdUsageRollup lets the counter fill yield between batches while reads run.
+func (db *DB) holdUsageRollup() func() {
+	db.usageRollupMu.Lock()
+	if db.usageRollupReaders == 0 {
+		db.usageRollupIdle = make(chan struct{})
+	}
+	db.usageRollupReaders++
+	db.usageRollupMu.Unlock()
+	return func() {
+		db.usageRollupMu.Lock()
+		db.usageRollupReaders--
+		if db.usageRollupReaders == 0 {
+			close(db.usageRollupIdle)
+		}
+		db.usageRollupMu.Unlock()
+	}
+}
+
+func (db *DB) waitForUsageRollups(ctx context.Context) error {
+	for {
+		db.usageRollupMu.Lock()
+		if db.usageRollupReaders == 0 {
+			db.usageRollupMu.Unlock()
+			return nil
+		}
+		idle := db.usageRollupIdle
+		db.usageRollupMu.Unlock()
+		select {
+		case <-idle:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 func (db *DB) tryAcquireBulkRead() (func(), bool) {
@@ -1551,9 +1610,10 @@ func OpenWithProgress(
 	return open(ctx, path, openOptions{backgroundMaintenance: true}, policy, progress)
 }
 
-// OpenDaemonWithProgress defers search index repair until the daemon listens.
+// OpenDaemonWithProgress defers search index repair and pull request link
+// backfill until the daemon listens.
 func OpenDaemonWithProgress(ctx context.Context, path string, policy config.ArchiveContent, progress OpenProgressFunc) (*DB, error) {
-	return open(ctx, path, openOptions{backgroundMaintenance: true, deferMessageFTSRepair: true}, policy, progress)
+	return open(ctx, path, openOptions{backgroundMaintenance: true, deferMessageFTSRepair: true, deferPRLinksBackfill: true}, policy, progress)
 }
 
 // OpenIsolated opens an archive without starting long-running database
@@ -1671,6 +1731,7 @@ type openOptions struct {
 	backgroundMaintenance        bool
 	deferRepositoryProjectRepair bool
 	deferMessageFTSRepair        bool
+	deferPRLinksBackfill         bool
 }
 
 func open(
@@ -1769,12 +1830,44 @@ func open(
 		if err := d.setDataVersion(ctx); err != nil {
 			return closeOnError(fmt.Errorf("setting data version: %w", err))
 		}
+		if err := d.preparePRLinksBackfill(ctx, progress, options.deferPRLinksBackfill); err != nil {
+			return closeOnError(fmt.Errorf("backfilling pull request links: %w", err))
+		}
 	}
 
+	if err := d.prepareToolIndexLocked(ctx, progress, options.deferMessageFTSRepair); err != nil {
+		return closeOnError(fmt.Errorf("preparing tool search index: %w", err))
+	}
 	if err := ctx.Err(); err != nil {
 		return closeOnError(err)
 	}
 	return d, nil
+}
+
+func (db *DB) prepareToolIndexLocked(ctx context.Context, progress OpenProgressFunc, deferBuild bool) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	w := db.getWriter()
+	pending, err := prepareToolSubstringIndex(ctx, w)
+	if err != nil || !pending {
+		return err
+	}
+	if !deferBuild {
+		progress.report("Building tool search index")
+		log.Print("building SQLite tool search index; scanning tool text")
+		builder := newToolSubstringBuilder()
+		for {
+			done, err := buildToolSubstringBatch(ctx, w, builder)
+			if err != nil {
+				return err
+			}
+			if done {
+				return nil
+			}
+		}
+	}
+	db.toolSubstringRepairPending.Store(true)
+	return nil
 }
 
 const projectIdentityRevisionSchemaSQL = `
@@ -2227,6 +2320,7 @@ func OpenReadOnly(ctx context.Context, path string) (*DB, error) {
 }
 
 var readOnlyRequiredTables = []string{
+	"branch_pushes",
 	"cursor_account_polls",
 	"commit_trailers",
 	"commit_links",
@@ -2573,8 +2667,20 @@ func readUserVersion(ctx context.Context, conn interface {
 	return version, archiveOnly, nil
 }
 
+// Reserve two small ranges outside normal parser versions for pending fills.
+const usageCounterFillVersionBase = 1 << 30
+
+func isUsageCounterFillVersion(version int) bool {
+	version -= usageCounterFillVersionBase
+	return (version >= 0 && version <= dataVersion) ||
+		(version >= archiveOnlyVersionBase && version <= archiveOnlyVersionBase+dataVersion)
+}
+
 // DecodeUserVersion returns the parser version and permanent archive-only mode.
 func DecodeUserVersion(version int) (int, bool) {
+	if isUsageCounterFillVersion(version) {
+		version -= usageCounterFillVersionBase
+	}
 	if version >= archiveOnlyVersionBase {
 		return version - archiveOnlyVersionBase, true
 	}
@@ -2582,6 +2688,13 @@ func DecodeUserVersion(version int) (int, bool) {
 }
 
 func writeUserVersion(ctx context.Context, tx *sql.Tx, version int) error {
+	var current int
+	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&current); err != nil {
+		return err
+	}
+	if isUsageCounterFillVersion(current) {
+		version += usageCounterFillVersionBase
+	}
 	var metadataExists bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'archive_metadata')`).Scan(&metadataExists); err != nil {
 		return err
@@ -2654,6 +2767,7 @@ func legacySchemaColumnMigrations() []schemaColumnMigration {
 
 func schemaColumnMigrations() []schemaColumnMigration {
 	return []schemaColumnMigration{
+		{"commit_trailers", "origin", "ALTER TABLE commit_trailers ADD COLUMN origin TEXT NOT NULL DEFAULT ''"},
 		{"cursor_usage_events", "account_user_id", "ALTER TABLE cursor_usage_events ADD COLUMN account_user_id TEXT NOT NULL DEFAULT ''"},
 		{"cursor_usage_events", "account_polled_at", "ALTER TABLE cursor_usage_events ADD COLUMN account_polled_at TEXT NOT NULL DEFAULT ''"},
 		{"cursor_usage_events", "conversation_id", "ALTER TABLE cursor_usage_events ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''"},
@@ -2673,7 +2787,7 @@ func schemaColumnMigrations() []schemaColumnMigration {
 		},
 		{
 			"sessions", "structured_pr_links",
-			"ALTER TABLE sessions ADD COLUMN structured_pr_links TEXT NOT NULL DEFAULT ''; UPDATE sessions SET structured_pr_links=pr_links",
+			"ALTER TABLE sessions ADD COLUMN structured_pr_links TEXT NOT NULL DEFAULT ''; UPDATE sessions SET structured_pr_links=pr_links WHERE structured_pr_links IS NOT pr_links",
 		},
 		{"excluded_sessions", "file_path", "ALTER TABLE excluded_sessions ADD COLUMN file_path TEXT"},
 		{
@@ -3150,6 +3264,10 @@ func schemaColumnMigrations() []schemaColumnMigration {
 		{
 			"tool_calls", "call_index",
 			"ALTER TABLE tool_calls ADD COLUMN call_index INTEGER",
+		},
+		{
+			"tool_calls", "repository_touches",
+			"ALTER TABLE tool_calls ADD COLUMN repository_touches TEXT",
 		},
 		{
 			"worktree_project_mappings", "layout",
@@ -3637,6 +3755,16 @@ func (db *DB) migrateColumns(ctx context.Context, progress OpenProgressFunc, def
 	if err := addMessageUsageCounters(ctx, w, progress); err != nil {
 		return err
 	}
+	pending, err := usageCounterFillPending(w.QueryRowContext(ctx, usageCounterFillPendingSQL))
+	if err != nil {
+		return err
+	}
+	if !deferMessageFTSRepair && pending {
+		progress.report("Filling message usage counters")
+		if err := fillMessageUsageCounters(ctx, w); err != nil {
+			return fmt.Errorf("filling message usage counters: %w", err)
+		}
+	}
 	if _, err := w.ExecContext(ctx, artifactSessionQueueTriggerCreatesSQL); err != nil {
 		return fmt.Errorf("installing artifact session queue triggers: %w", err)
 	}
@@ -3662,27 +3790,6 @@ func (db *DB) migrateColumns(ctx context.Context, progress OpenProgressFunc, def
 	}
 	if deferred {
 		db.searchIndexRepairPending.Store(true)
-	}
-	toolPending, err := prepareToolSubstringIndex(ctx, w)
-	if err != nil {
-		return err
-	}
-	if toolPending {
-		if deferMessageFTSRepair {
-			db.toolSubstringRepairPending.Store(true)
-		} else {
-			progress.report("Building tool search index")
-			log.Print("building SQLite tool search index; scanning tool text")
-			for {
-				done, err := buildToolSubstringBatch(ctx, w)
-				if err != nil {
-					return err
-				}
-				if done {
-					break
-				}
-			}
-		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err

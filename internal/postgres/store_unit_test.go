@@ -290,7 +290,8 @@ func (c *emptyTrashProbeConn) ExecContext(
 	defer c.state.mu.Unlock()
 
 	switch {
-	case strings.Contains(normalized, "update commit_links"):
+	case strings.HasPrefix(strings.TrimSpace(normalized), "delete from commit_links"),
+		strings.Contains(normalized, "update commit_links"):
 		return driver.RowsAffected(0), nil
 	case strings.Contains(normalized, "set deleted_at = deleted_at"):
 		return driver.RowsAffected(c.state.trashedCountLocked()), nil
@@ -515,7 +516,7 @@ func TestPGSearchSQL_PartialIndexAndBigmLike(t *testing.T) {
 	assert.NotContains(t, branch, "ILIKE")
 	assert.Equal(t, []any{"%飞牛%"}, pb.args)
 
-	cand := pgMessagesCandidateBranch(f, "飞牛", &paramBuilder{})
+	cand := pgMessagesCandidateBranch(f, []db.RegexText{{Text: "飞牛"}}, &paramBuilder{})
 	assert.Contains(t, cand, "m.role IN ('user', 'assistant') AND NOT m.is_system")
 	assert.Contains(t, cand, `COALESCE(m.dialogue_text, m.content) LIKE $1 ESCAPE E'\\'`)
 
