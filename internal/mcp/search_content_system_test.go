@@ -128,15 +128,14 @@ func TestSearchContent_SystemFieldsOnTheWire(t *testing.T) {
 // on unless the caller passes false.
 func TestSearchContent_ExcludeSystemReachesService(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		in     searchContentIn
-		set    bool
-		listed bool
+		name string
+		in   searchContentIn
+		set  bool
 	}{
 		{name: "omitted", in: searchContentIn{Pattern: "needle"}, set: true},
 		{name: "false", in: searchContentIn{Pattern: "needle", ExcludeSystem: new(false)}},
 		{name: "true", in: searchContentIn{Pattern: "needle", ExcludeSystem: new(true)}, set: true},
-		{name: "listing", in: searchContentIn{SessionID: "child"}, set: true, listed: true},
+		{name: "listing", in: searchContentIn{SessionID: "child"}, set: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeContentSearchService{result: &service.ContentSearchResult{}}
@@ -145,7 +144,7 @@ func TestSearchContent_ExcludeSystemReachesService(t *testing.T) {
 			_, _, err := ts.searchContent(t.Context(), nil, tc.in)
 			require.NoError(t, err)
 			assert.Equal(t, tc.set, fake.lastReq.ExcludeSystem)
-			assert.Equal(t, tc.listed, len(fake.lastReq.Sources) > 0)
+			assert.Equal(t, []string{"messages"}, fake.lastReq.Sources)
 		})
 	}
 }

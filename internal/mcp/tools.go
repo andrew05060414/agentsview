@@ -1380,7 +1380,7 @@ func (t *toolset) searchContent(
 		Limit:              limit,
 		Cursor:             in.Cursor,
 		Context:            in.Context,
-		DialogueOnly:       !listing,
+		DialogueOnly:       !listing && excludeSystem,
 		IncludeOneShot:     in.IncludeOneShot,
 		IncludeAutomated:   in.IncludeAutomated,
 		UniqueSessions:     uniqueSessions,

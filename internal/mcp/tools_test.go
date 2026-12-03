@@ -3007,7 +3007,7 @@ func TestSearchContent_MemoryProfileUniqueSessionsDefaultAndOverride(t *testing.
 	_, _, err = ts.searchContent(t.Context(), nil, searchContentIn{SessionID: "older"})
 	require.NoError(t, err)
 	assert.False(t, svc.lastReq.UniqueSessions, "listing mode must keep unique_sessions=false")
-	assert.False(t, svc.lastReq.ExcludeSystem, "listing mode must preserve system/tool visibility contract")
+	assert.True(t, svc.lastReq.ExcludeSystem, "listing mode defaults exclude_system=true per #3561")
 	assert.False(t, svc.lastReq.DialogueOnly)
 }
 
