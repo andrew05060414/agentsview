@@ -2287,6 +2287,97 @@ func TestZCodeToolResultImageUpgradeReparsesAndIndexes(t *testing.T) {
 	assert.Positive(t, occCount)
 }
 
+func TestAntigravityCLIFileSizeUpgradeReparsesInPlace(t *testing.T) {
+	// The fork recorded this fix as dv 198; upstream later took 198-202, and its
+	// 199 Antigravity reparse already covers antigravity-cli, so no extra bump.
+	scope := db.ScopedDataVersionProviders(198, 199)
+	require.Contains(t, scope, parser.AgentAntigravityCLI)
+	version := db.CurrentDataVersion()
+	t.Cleanup(db.InstallDataVersionScopesForTest(map[int][]parser.AgentType{version: scope}))
+
+	ctx := t.Context()
+	database := dbtest.OpenTestDB(t)
+	root := t.TempDir()
+	convDir := filepath.Join(root, "conversations")
+	require.NoError(t, os.MkdirAll(convDir, 0o755))
+
+	const rawID = "33333333-4444-5555-6666-777777777777"
+	historyPath := filepath.Join(root, "history.jsonl")
+	dbtest.WriteTestFile(t, historyPath, []byte(
+		`{"conversationId":"`+rawID+`","workspace":"/workspace/acme","timestamp":1716244800000,"display":"Hello"}`+"\n",
+	))
+	pbPath := filepath.Join(convDir, rawID+".pb")
+	dbtest.WriteTestFile(t, pbPath, []byte("dummy-pb"))
+	trajPath := filepath.Join(convDir, rawID+".trajectory.json")
+	dbtest.WriteTestFile(t, trajPath, []byte(`{
+		"trajectoryId":"`+rawID+`",
+		"steps":[
+			{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"STATUS_COMPLETED","metadata":{"createdAt":"2026-05-20T22:40:00Z"},"userInput":{"userResponse":"Hello"}},
+			{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"STATUS_COMPLETED","metadata":{"createdAt":"2026-05-20T22:41:00Z"},"plannerResponse":{"response":"Hi there"}}
+		]
+	}`))
+
+	cfg := sync.EngineConfig{
+		Machine:                           "local",
+		AgentDirs:                         map[parser.AgentType][]string{parser.AgentAntigravityCLI: {root}},
+		DisableFilesystemProjectDiscovery: true,
+	}
+	engine := sync.NewEngine(ctx, database, cfg)
+	stats := engine.SyncAll(ctx, nil)
+	require.Zero(t, stats.Failed)
+	require.Equal(t, 1, stats.Synced)
+	engine.Close()
+
+	const id = "antigravity-cli:" + rawID
+	displayName := "Keep CLI title"
+	require.NoError(t, database.RenameSession(ctx, id, &displayName))
+
+	sessionInfo, err := parser.AntigravityCLISessionFileInfo(pbPath)
+	require.NoError(t, err)
+	combinedInfo, err := parser.AntigravityCLIFileInfo(pbPath)
+	require.NoError(t, err)
+	require.Greater(t, combinedInfo.Size(), sessionInfo.Size())
+
+	// Reproduce pre-198 archive state where file_size included history.jsonl.
+	require.NoError(t, database.Update(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, fmt.Sprintf(
+			`UPDATE sessions SET file_size = ?, data_version = %d WHERE id = ?;
+			 PRAGMA user_version = %d`,
+			version-1, version-1),
+			combinedInfo.Size(), id,
+		)
+		return err
+	}))
+
+	path := database.Path()
+	require.NoError(t, database.Close())
+	database, err = db.OpenIsolated(ctx, path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, database.Close()) })
+	require.False(t, database.NeedsResync(), "the scoped upgrade must preserve the archive")
+
+	needsSync, fullRebuild, _, err := db.ArchiveResyncState(ctx, path)
+	require.NoError(t, err)
+	assert.True(t, needsSync)
+	assert.False(t, fullRebuild, "antigravity-cli file_size upgrade must reparse in place")
+
+	engine = sync.NewEngine(ctx, database, cfg)
+	t.Cleanup(engine.Close)
+	stats = engine.SyncAll(ctx, nil)
+	require.Zero(t, stats.Failed)
+	require.Equal(t, 1, stats.Synced)
+
+	session, err := database.GetSessionFull(ctx, id)
+	require.NoError(t, err)
+	require.NotNil(t, session)
+	assert.Equal(t, &pbPath, session.FilePath)
+	assert.Equal(t, &displayName, session.DisplayName)
+	assert.Equal(t, 2, session.MessageCount)
+	assert.Equal(t, version, session.DataVersion)
+	require.NotNil(t, session.FileSize)
+	assert.Equal(t, sessionInfo.Size(), *session.FileSize)
+}
+
 func TestRepositoryTouchUpgradeReparsesInPlace(t *testing.T) {
 	for _, tc := range []struct {
 		agent       parser.AgentType

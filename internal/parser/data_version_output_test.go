@@ -38,8 +38,9 @@ func storedFields(v reflect.Value, root string) any {
 		fields := make(map[string]any)
 		for i := range v.NumField() {
 			field := v.Type().Field(i)
+			// Account is populated post-ingest via browser backfill, never by parsers.
 			// ContentText is on the carrier that pairs a result with its call and is never stored.
-			if !field.IsExported() || field.Name == "FileMtime" || field.Name == "FileInode" || field.Name == "FileDevice" || field.Name == "FileHash" || field.Name == "RecordedProject" || field.Name == "ContentText" {
+			if !field.IsExported() || field.Name == "FileMtime" || field.Name == "FileInode" || field.Name == "FileDevice" || field.Name == "FileHash" || field.Name == "RecordedProject" || field.Name == "ContentText" || (v.Type() == reflect.TypeFor[db.Session]() && field.Name == "Account") {
 				continue
 			}
 			// Sessions without launched runs keep the digests recorded before the field existed.
@@ -337,4 +338,6 @@ func TestStoredFieldsNormalizesPaths(t *testing.T) {
 	require.Equal(t, "$ROOT/a/b.jsonl", storedFields(reflect.ValueOf("/tmp/fixture/a/b.jsonl"), "/tmp/fixture"))
 	require.Equal(t, "read $ROOT/a then continue", storedFields(reflect.ValueOf("read /tmp/fixture/a then continue"), "/tmp/fixture"))
 	require.Equal(t, "$ROOT", storedFields(reflect.ValueOf("fixture"), "/tmp/fixture"))
+	sessionFields := storedFields(reflect.ValueOf(db.Session{ID: "s1", Account: "chatgpt:acct"}), "/tmp/fixture").(map[string]any)
+	require.NotContains(t, sessionFields, "Account")
 }
