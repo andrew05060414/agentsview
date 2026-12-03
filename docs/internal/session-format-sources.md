@@ -155,6 +155,14 @@ evidence; they do not establish whether a tool helped the task.
 
 ## Claude Code (`claude`)
 
+- **Starting folder:** Claude-format transcript records can carry a top-level
+  `cwd`, as in `internal/parser/testdata/claude/valid_session.jsonl`. The
+  producer format has no public source; the fixture records the shape the
+  parser accepts. AgentsView takes the `cwd` of the first parsed entry in each
+  session or fork. If that entry has no `cwd`, the starting folder is unknown;
+  a later entry does not fill it. `TestClaudeSubagentContinuationMetadata`
+  covers continuation handling.
+
 - **Tool paths (rechecked 2026-11-29):** The
   [hooks reference](https://code.claude.com/docs/en/hooks#pretooluse-input)
   describes `file_path` as an absolute path for Read, Write, and Edit. The
@@ -852,9 +860,8 @@ fixtures retain this field; missing identities remain source-local.
   `token_usage_record` rows carry `response_id`, per-response `usage`, and
   running turn and thread totals
   ([protocol.rs](https://github.com/openai/codex/blob/87b7bdbf2efb9cb6fb15d821ef535061012c0138/codex-rs/protocol/src/protocol.rs)).
-  They mirror `token_count` (291,310 records against 292,444 `token_count`
-  events with usage in a second scan of the same, still-growing corpus), so
-  the parser still reads only `token_count` and adds no session totals.
+  Many have a matching `token_count` (291,310 records against 292,444
+  `token_count` events with usage in a second scan of the same corpus).
   Repeated `token_count` events are now recognized by their whole `info`
   object, including the cumulative `total_token_usage`, so two calls with
   equal per-call counts both count. The scan suppressed the same 753 repeats
@@ -868,6 +875,25 @@ fixtures retain this field; missing identities remain source-local.
   `TestCodexFidelityUsageReachesCost`,
   `TestCodexFidelityAppendMatchesFullParse`, and
   `TestCodexTranscriptFidelityUpgradeReparsesInPlace`.
+
+- **Unmirrored usage records:** The parser counts `token_usage_record` and
+  skips the next `token_count` in the same turn when its per-response
+  counters match and its cumulative total equals the record's
+  `thread_token_usage.total_tokens`. A larger total means a separate response,
+  so both count. A record without a thread total falls back to the previous
+  `token_count`: the cumulative total may grow by no more than the records
+  counted since then. With neither total, matching counters are a mirror. The
+  parser skips an unchanged `token_count` repeat and leaves a pending record in
+  place.
+  Repeated records use the counters and `response_id` when present, so
+  distinct responses with equal counters can still count. The parser stores
+  `reasoning_output_tokens` separately. `output_tokens` already includes
+  those tokens, so billing counts them once. Checkpoint version 9 retains this
+  state across appends. Data version 201 reparses Codex,
+  TraeX, Augure Code, and Open Interpreter. `TestCodexTokenUsageRecordAndMirror`
+  covers mirrored, unmirrored, and repeated usage records.
+  `TestCodexRecordMirrorUsesRecordThreadTotal` covers a first record and a
+  thread total that includes history the file does not contain.
 
 - **Archived shell argv:** Older Codex shell calls record `command` as an
   argument array, including `bash -lc` scripts. Commit links read these arrays
@@ -993,7 +1019,13 @@ fixtures retain this field; missing identities remain source-local.
   [issue #2248](https://github.com/kenn-io/agentsview/issues/2248); the
   particular file's history remains unverified.
   `TestCodexMisfiledPageUpgradeRetainsTranscriptMetadata` verifies that a
-  proven page correction preserves transcript metadata during upgrade.
+  proven page correction preserves transcript metadata during upgrade. For the
+  starting folder, AgentsView keeps the `cwd` from the first accepted
+  `session_meta`, even when it is empty. The pinned
+  [session metadata schema](https://github.com/openai/codex/blob/6b9826e3aa83b1a5947db50f4332cb9c65f1b340/codex-rs/protocol/src/protocol.rs#L3040-L3055)
+  includes `cwd`. The
+  `internal/parser/testdata/codex/standard_session.jsonl` fixture shows the
+  metadata shape, and `TestCodexStartCwdFirstOwnerRecord` covers selection.
 
 - **Ordinary fork lineage (checked 2026-10-27 at
   `6b9826e3aa83b1a5947db50f4332cb9c65f1b340`):** Current Codex
@@ -1802,10 +1834,10 @@ fixtures retain this field; missing identities remain source-local.
   independent archive format.
 - **Usage and cost:** `token_count` records carry the Codex fields. Newer
   rollouts can instead write the same per-response usage shape at
-  `token_usage_record.payload.usage`. Both paths use Codex normalization and
-  catalog pricing, including the same reasoning-output omission. Consecutive
-  repeats are suppressed using a single usage digest keyed by `response_id`
-  when present, so equal counts for different responses remain distinct.
+  `token_usage_record.payload.usage`. Both paths use Codex normalization,
+  mirror detection, and catalog pricing, and retain reasoning output. The
+  record deduplication key includes `response_id` when present, so equal
+  counts for different responses remain distinct.
   `cache_creation_input_tokens` is unread on purpose; the only capture has 0
   and no source shows whether it sits inside `input_tokens`. Empty usage
   objects leave the response available for a later valid record.
@@ -1884,12 +1916,10 @@ fixtures retain this field; missing identities remain source-local.
   Interpreter 0.0.59 attached to agentsview issue 2745 has
   `originator: "codex-tui"` and the Codex record shapes.
 - **Usage and cost:** Each model response persists both a `token_count` event
-  and a `token_usage_record` with the same per-response usage. The parser
-  counts `token_count` alone, as for Codex, and skips `token_usage_record`,
-  which only TraeX reads because its rollouts lack `token_count`. Reading both
-  would add a response's usage once per tool call it issued. Open Interpreter
-  targets open models through third-party providers (the sample used
-  `glm-5.2`); slugs absent from the pricing catalog price as unpriced.
+  and a `token_usage_record` with the same per-response usage. The shared
+  Codex parser counts the record and skips its matching `token_count`.
+  Open Interpreter targets open models through third-party providers. The
+  sample used `glm-5.2`. Slugs absent from the pricing catalog stay unpriced.
 - **Agentsview:** `internal/parser/openinterpreter.go` relabels the shared Codex
   parser (`internal/parser/codex.go`, `internal/parser/codex_provider.go`)
   onto the `open-interpreter:` ID namespace, and `parser.IsCodexFormatAgent`
@@ -5904,44 +5934,52 @@ schemas keep their existing ordering behavior.
 
 ## CodeBuddy (`codebuddy`)
 
-- **Format:** Hierarchical session manifest (`index.json`) and individual
-  message files (`messages/*.json`). Workspace metadata lives in the parent
-  `index.json`. Message and `extra` envelopes accept JSON objects or encoded
-  JSON strings. Source text blocks are concatenated; working directories are
-  extracted independently from the user envelope. Explicit `thinking` and
-  `reasoning` content blocks are retained as thinking text.
+- **Format:** One provider reads two storage families. CLI and IDE 5.x write
+  Claude-layout CBC JSONL transcripts at
+  `<home>/projects/<project>/<session>.jsonl`, with subagents at
+  `<session>/subagents/agent-*.jsonl` and large tool outputs at
+  `<session>/tool-results/`. Items are `message`, `reasoning`,
+  `function_call`, and `function_call_result` linked by `parentId` (and
+  `logicalParentId` across compaction), plus custom items (`custom-title`,
+  `ai-title`, `topic`, `resend-fork-notice`, `model-usage`,
+  `acp-terminal-state`). Optional `<home>/codebuddy.db` supplies local IDE
+  `title`, `custom_title`, and `fork_source_id` metadata. IDE 4.x keeps a
+  hierarchical session manifest (`index.json`) and individual message files
+  (`messages/*.json`) under `CodeBuddyExtension/Data/history`, with workspace
+  metadata in the parent `index.json`.
 - **Evidence:** `no-public-source`.
-- **Upstream:** Tencent CodeBuddy's product site and public repositories were
-  searched 2026-09-17; no authoritative persistence producer or versioned
-  schema is publicly published. Storage format and accounting semantics were
-  verified against local Tencent CodeBuddy IDE and CodeBuddyExtension session
-  data under `CodeBuddyExtension/Data/history`.
-- **Usage and cost:** The parser interprets `lastStepInputTokens` as inclusive
-  input, subtracts `lastStepCachedInputTokens` for uncached input (floored at
-  zero), and preserves `lastStepOutputTokens` and
-  `statsSnapshot.thinkingTokens` separately. Missing, null, or negative
-  counters do not establish known usage; explicit zero does. Cache-only
-  records do not establish a complete context size. Monetary cost is
-  catalog-derived.
-- **Verification boundary:** Parser behavior was reverified on 2026-09-17 with
-  synthetic regression fixtures in `internal/parser/codebuddy_test.go`,
-  including thinking-only and usage-only messages, composite fingerprints,
-  workspace metadata changes, and deleted message events. Sync regression
-  fixtures in `internal/sync/codebuddy_integration_test.go` also verify that
-  equal-size rewrites with restored modification times invalidate both stored
-  freshness and warm skip caches through the composite content hash. Valid
-  manifests with no readable messages produce an empty session replacement,
-  clearing previously stored messages. Invalid JSON or a missing/non-array
-  `messages` field is a parse error and preserves the archive. Integration
-  fixtures cover empty manifests, deleted or invalid message files, and
-  invalid manifests after an initial import. These fixtures do not
-  independently establish producer counter semantics. The original local
-  artifact observation above has no pinned producer version; whether thinking
-  snapshots are cumulative and which releases include cached input in the input
-  counter remain unverified. Do not treat this as audited billing parity.
-- **Agentsview:** `internal/parser/codebuddy.go` and
-  `internal/parser/codebuddy_provider.go`; counter semantics are
-  implementation evidence.
+- **Upstream:** Tencent publishes no authoritative persistence producer source
+  or versioned schema (product site and public repositories searched
+  2026-09-17). The 4.x layout was verified against local CodeBuddy IDE and
+  CodeBuddyExtension session data under `CodeBuddyExtension/Data/history`. The
+  5.x CBC JSONL layout, replay rules, and `codebuddy.db` catalog schema were
+  documented from local CodeBuddy Code CLI 2.184.0 and CodeBuddy CN 1.122.1
+  installations in PR #3435.
+- **Usage and cost:** Monetary cost is catalog-derived for both families. For
+  CLI and IDE 5.x, `providerData.rawUsage` takes precedence over normalized
+  `providerData.usage`: `prompt_tokens` is inclusive input, cache-read and
+  cache-write tokens are subtracted (floored at zero), and reasoning tokens
+  are clamped to output tokens. Explicit zeros remain known while missing or
+  negative counters do not, and responses carry a billing identity
+  (`cb:<requestId>:<messageId>:<stepSeq>`) as `source_uuid`. For IDE 4.x,
+  `lastStepInputTokens` is inclusive input minus `lastStepCachedInputTokens`
+  (floored at zero), preserving `lastStepOutputTokens` and
+  `statsSnapshot.thinkingTokens` separately.
+- **Verification boundary:** CBC 5.x parsing, active replay, compaction,
+  persisted tool-result sidecars, subagents, `codebuddy.db` metadata, and
+  coexistence with 4.x manifests are covered by synthetic regression fixtures
+  in `internal/parser/codebuddy_cbc_test.go` and
+  `internal/sync/codebuddy_integration_test.go`. IDE 4.x behavior was
+  reverified on 2026-09-17 with `internal/parser/codebuddy_test.go` and
+  `internal/sync/codebuddy_integration_test.go` (composite fingerprints,
+  equal-size/same-mtime rewrites, workspace metadata changes, empty/invalid
+  manifests, deleted messages). Neither family has an upstream public schema;
+  do not treat counter semantics as audited billing parity.
+- **Agentsview:** `internal/parser/codebuddy_provider.go` composes the shared
+  `claudeSourceSet` (5.x) with the legacy `codeBuddySourceSet` (4.x);
+  `internal/parser/codebuddy_cbc.go` parses 5.x CBC transcripts and optional
+  `codebuddy.db` metadata; `internal/parser/codebuddy.go` parses 4.x
+  manifests. Counter semantics are implementation evidence.
 
 ## Zencoder (`zencoder`)
 

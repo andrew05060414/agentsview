@@ -88,6 +88,10 @@ var dataVersionScopes = map[int][]parser.AgentType{
 	197:                         {parser.AgentClaude, parser.AgentCodex}, // Observe touched repositories while checkouts exist.
 	198:                         {parser.AgentClaude, parser.AgentCowork, parser.AgentQoder, parser.AgentIcodemate, parser.AgentCodex, parser.AgentTraeX, parser.AgentAugureCode, parser.AgentInterpreter},
 	199:                         {parser.AgentAntigravity, parser.AgentAntigravityCLI},
+	// Every provider whose parser infers a skill name from a SKILL.md read.
+	200: {parser.AgentClaude, parser.AgentCowork, parser.AgentQoder, parser.AgentIcodemate, parser.AgentOpenClaude, parser.AgentAmp, parser.AgentCursor, parser.AgentFactory, parser.AgentIflow, parser.AgentOpenClaw, parser.AgentQClaw, parser.AgentDevin, parser.AgentOpenHands, parser.AgentCodex, parser.AgentTraeX, parser.AgentAugureCode, parser.AgentInterpreter, parser.AgentOpenCode, parser.AgentKilo, parser.AgentMiMoCode, parser.AgentPi, parser.AgentOMP, parser.AgentOMO, parser.AgentStepCode, parser.AgentDirectAPI, parser.AgentPrimeAgent, parser.AgentKimi, parser.AgentKimiWork, parser.AgentCline, parser.AgentCrush, parser.AgentGoose, parser.AgentGrok, parser.AgentKiloLegacy, parser.AgentPoolside, parser.AgentRooCode, parser.AgentZCode},
+	201: {parser.AgentCodex, parser.AgentTraeX, parser.AgentAugureCode, parser.AgentInterpreter},
+	202: {parser.AgentClaude, parser.AgentCodex},
 }
 
 // firstScopedDataVersion is the oldest version that may be declared. Released
@@ -210,7 +214,10 @@ func (db *DB) CompleteScopedUpgrade(ctx context.Context) error {
 		return err
 	}
 	if pending {
-		db.toolSubstringRepairPending.Store(true)
+		db.queueToolIndexRepair()
+		if db.deferToolIndex {
+			return nil
+		}
 		db.scopedRepairOwed.Store(true)
 	}
 	if !db.scopedRepairOwed.Load() {
@@ -243,9 +250,6 @@ func advanceDataVersion(ctx context.Context, tx *sql.Tx, target int) error {
 			scopedUpgradePendingKey, target,
 		); err != nil {
 			return fmt.Errorf("recording pending scoped upgrade: %w", err)
-		}
-		if err := dropPendingToolSubstringIndex(ctx, tx); err != nil {
-			return err
 		}
 	}
 	if providers != nil {
@@ -306,51 +310,4 @@ func promoteUnaffectedSessions(
 		return fmt.Errorf("advancing unaffected parser versions: %w", err)
 	}
 	return nil
-}
-
-// dropPendingToolSubstringIndex removes write triggers only if stored sessions
-// still need a reparse for a scoped version.
-func dropPendingToolSubstringIndex(ctx context.Context, tx *sql.Tx) error {
-	var target int
-	if err := tx.QueryRowContext(ctx, "SELECT value FROM stats WHERE key=?", scopedUpgradePendingKey).Scan(&target); err != nil {
-		return err
-	}
-	rows, err := tx.QueryContext(ctx, "SELECT DISTINCT agent, data_version FROM sessions WHERE data_version < ?", target)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var affected bool
-	for rows.Next() {
-		var agent string
-		var version int
-		if err := rows.Scan(&agent, &version); err != nil {
-			return err
-		}
-		for v := max(version+1, firstScopedDataVersion); v <= target && !affected; v++ {
-			for _, provider := range dataVersionScopes[v] {
-				if slices.Contains(parser.ProviderStoredAgents(provider), parser.AgentType(agent)) {
-					affected = true
-					break
-				}
-			}
-		}
-		if affected {
-			break
-		}
-	}
-	err = rows.Err()
-	if closeErr := rows.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil || !affected {
-		return err
-	}
-	for _, stmt := range dropToolSubstringSQL() {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return err
-		}
-	}
-	_, err = tx.ExecContext(ctx, "DELETE FROM stats WHERE key=?", toolSubstringStateKey)
-	return err
 }

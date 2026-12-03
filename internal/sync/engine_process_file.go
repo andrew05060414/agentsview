@@ -108,6 +108,8 @@ type processResult struct {
 	// messages can reuse existing ordinals, so the default
 	// append-only writeMessages would silently drop the rewrite.
 	forceReplace bool
+	// ordinalDrift requires an atomic replacement so a failed recovery retries.
+	ordinalDrift bool
 	cacheKey     string
 	// retrySessionIDs carries provider per-result data-version state.
 	// Legacy parsers use needsRetry as a source-wide fallback.
@@ -1265,9 +1267,9 @@ func (e *Engine) processProviderFile(
 	memberForceParseRequested := e.forceParse || e.forceFullParse || file.ForceParse ||
 		fileForceFullParse
 	if !forceSourceCwdParse && !incForceReplace && !memberForceParseRequested &&
-		e.providerSourceUnchangedInDB(
+		(e.providerDBBackedWorkerSourceFresh(ctx, file.Agent, source, fingerprint) || e.providerSourceUnchangedInDB(
 			ctx, source, fingerprint, providerSemantics, preParseStatHash,
-		) {
+		)) {
 		return processResult{
 			skip:      true,
 			mtime:     fingerprint.MTimeNS,
@@ -1667,6 +1669,7 @@ func (e *Engine) processProviderFile(
 		cacheKey:             cacheKey,
 		noCacheSkip:          !cleanCache || truncationVerifyFailed,
 		forceReplace:         outcome.ForceReplace || incForceReplace,
+		ordinalDrift:         incRes.ordinalDrift,
 		suppressPresenceSweep: outcome.SkipReason == parser.SkipUnsupportedSource ||
 			!outcome.ResultSetComplete,
 		providerFailureCount:     providerFailureCount,
@@ -1736,6 +1739,17 @@ func (e *Engine) processProviderFile(
 		)
 	}
 	return res, true
+}
+
+// DB-backed sources use their provider's mtime and hash freshness contract;
+// their fingerprints need not carry the size stored in the session row.
+func (e *Engine) providerDBBackedWorkerSourceFresh(ctx context.Context, agent parser.AgentType, source parser.SourceRef, fingerprint parser.SourceFingerprint) bool {
+	switch agent {
+	case parser.AgentWarp, parser.AgentForge, parser.AgentPiebald, parser.AgentZCode, parser.AgentGoose, parser.AgentCrush:
+		return e.providerDBBackedSourceFresh(ctx, agent, source, fingerprint)
+	default:
+		return false
+	}
 }
 
 // dropUnchangedSharedSQLiteResults reproduces the legacy per-session skip the

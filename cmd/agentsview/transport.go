@@ -293,7 +293,8 @@ func ensureTransportContext(
 	if tr.Mode == transportHTTP {
 		if allowReplacement && (intent == transportIntentRead ||
 			intent == transportIntentArchiveWrite) &&
-			shouldReplaceDaemonRuntime(tr.Runtime, version) {
+			((autostartDisabled && shouldReplaceDaemonRuntime(tr.Runtime, version)) ||
+				(!autostartDisabled && shouldReplaceForLookup(ctx, cfg, tr.Runtime))) {
 			if autostartDisabled {
 				if intent == transportIntentRead {
 					return transport{}, errors.New(
@@ -306,7 +307,6 @@ func ensureTransportContext(
 			if err := guardDaemonAutoStartConfig(*cfg); err != nil {
 				return transport{}, err
 			}
-			cfg.NoSync = cfg.NoSync || tr.Runtime.NoSync
 			rt, err := startBackgroundServeForTransport(
 				ctx, cfg, waitTimeout, allowReplacement,
 			)
@@ -329,7 +329,6 @@ func ensureTransportContext(
 			if err := guardDaemonAutoStartConfig(*cfg); err != nil {
 				return transport{}, err
 			}
-			cfg.NoSync = cfg.NoSync || rt.NoSync
 			rt, err := startBackgroundServeForTransport(
 				ctx, cfg, waitTimeout, allowReplacement,
 			)
@@ -459,6 +458,17 @@ func waitForBackgroundLaunchBeforeArchiveWrite(
 		}
 	}
 	return true, ctx.Err()
+}
+
+func shouldReplaceForLookup(ctx context.Context, cfg *config.Config, rt *DaemonRuntime) bool {
+	if shouldReplaceDaemonRuntime(rt, version) {
+		return true
+	}
+	if !cfg.CollectOnNoSync || rt.ReadOnly || !rt.NoSync || !rt.temporary() || rt.Record.Version != version {
+		return false
+	}
+	archiveOnly, err := db.ArchiveOnlyAt(ctx, cfg.DBPath)
+	return err == nil && !archiveOnly
 }
 
 func shouldReplaceDaemonRuntime(rt *DaemonRuntime, currentVersion string) bool {

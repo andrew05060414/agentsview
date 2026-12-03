@@ -60,6 +60,7 @@ type exportSessionsConfig struct {
 	Format             exportSessionsFormat
 	JSON               bool
 	All                bool
+	StartFolders       bool
 	Wait               bool
 	MinToolFailuresSet bool
 }
@@ -162,7 +163,7 @@ func newExportStatusCommand() *cobra.Command {
 }
 
 func openExportReadOnlyDB(ctx context.Context, appCfg config.Config) (*db.DB, error) {
-	database, err := openReadOnlyDB(ctx, appCfg)
+	database, err := openReadOnlyDBAllowScoped(ctx, appCfg)
 	if err == nil {
 		return database, nil
 	}
@@ -173,9 +174,9 @@ func openExportReadOnlyDB(ctx context.Context, appCfg config.Config) (*db.DB, er
 		appCfg.DBPath, err,
 	); upgradeErr != nil {
 		return nil, fmt.Errorf(
-			"upgrade local archive schema for export: %w", upgradeErr)
+			"upgrade local archive schema for export: %w\n\n%w", upgradeErr, err)
 	}
-	database, err = openReadOnlyDB(ctx, appCfg)
+	database, err = openReadOnlyDBAllowScoped(ctx, appCfg)
 	if err != nil {
 		return nil, fmt.Errorf("reopen upgraded local archive: %w", err)
 	}
@@ -258,6 +259,8 @@ func newExportSessionsCommand() *cobra.Command {
 	flags.BoolVar(&cfg.JSON, "json", false,
 		"Emit JSON output (alias for --format json)")
 	flags.BoolVar(&cfg.Wait, "wait", false, "Wait for project identification")
+	flags.BoolVar(&cfg.StartFolders, "start-folders", false,
+		"Include local Claude Code and Codex starting folders")
 	flags.BoolVar(&cfg.All, "all", false,
 		"Export every page as one output stream")
 	return cmd
@@ -352,6 +355,11 @@ func runExportSessions(cmd *cobra.Command, cfg exportSessionsConfig) error {
 		}
 		database = reopened
 	}
+	localMachine := appCfg.ReportingMachineID
+	if localMachine == "" {
+		localMachine = appCfg.InstallationID
+	}
+	database.SetReportingMachine(localMachine)
 	if err := ensureExportSessionsPricing(ctx, database, appCfg); err != nil {
 		return err
 	}
@@ -565,6 +573,7 @@ func collectExportSessionPages(
 	opts := db.SessionExportOptions{
 		SchemaVersion:   cfg.SchemaVersion,
 		Filter:          exportSessionsFilter(cfg),
+		StartFolders:    cfg.StartFolders,
 		Cursor:          cfg.Cursor,
 		UseCursorFilter: cfg.Cursor != "",
 		Limit:           cfg.Limit,

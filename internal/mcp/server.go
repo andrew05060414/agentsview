@@ -220,7 +220,9 @@ func newServer(opts ServeOptions) *mcp.Server {
 		"Multi-word substring searches rank exact matches first, then messages holding every word, then partial word hits, reporting matched_words. " +
 		"Scope defaults to all (top excludes child sessions/sidechains; subordinate returns only them); child sessions bypass the one-shot exclusion. " +
 		"Set context to include surrounding messages. Active sessions (last 10 minutes) are excluded unless include_active or current_session_id is set. " +
-		"One-shot and automated sessions are excluded by default; set include_one_shot or include_automated to include them."
+		"One-shot and automated sessions are excluded by default; set include_one_shot or include_automated to include them. " +
+		"System messages such as hook output are excluded unless exclude_system is false. " +
+		"Empty first pages return measured hints with code, message, and retry_with arguments; preserve other arguments when retrying."
 	if semantic {
 		searchSessionsHint = "For prior-work questions, prefer search_content with mode hybrid or semantic when a vector search index is configured. Use this tool for keyword search, with optional date_from/date_to bounds. "
 		listSessionsHint = "For prior-work questions, prefer search_content with mode hybrid or semantic when a vector search index is configured; use search_sessions for keyword search. "
@@ -230,7 +232,9 @@ func newServer(opts ServeOptions) *mcp.Server {
 			"Use concepts (2-5 ideas) when semantic search is available, or session_id without pattern/concepts to list messages. " +
 			"Set unique_sessions to return at most one match per session, and include_noise to include excluded projects. " +
 			"Scope defaults to all; set context for surrounding messages. Active sessions (last 10 minutes) are excluded unless include_active or current_session_id is set. " +
-			"One-shot and automated sessions are excluded by default; set include_one_shot or include_automated to include them."
+			"One-shot and automated sessions are excluded by default; set include_one_shot or include_automated to include them. " +
+			"System messages such as hook output are excluded unless exclude_system is false. " +
+			"Empty first pages return measured hints with code, message, and retry_with arguments; preserve other arguments when retrying."
 	}
 
 	if !memoryOnly {

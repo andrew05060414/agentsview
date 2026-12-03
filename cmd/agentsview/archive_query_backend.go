@@ -149,6 +149,7 @@ func resolveArchiveQueryTransport(
 	cfg *config.Config,
 	policy archiveQueryPolicy,
 ) (transport, error) {
+	cfg.CollectOnNoSync = true
 	if policy.AutoStart && !policy.NoSync {
 		// Queries that skip startup ingestion can read committed data
 		// while the daemon syncs after readiness.
@@ -156,7 +157,8 @@ func resolveArchiveQueryTransport(
 		return ensureTransportContext(ctx, cfg, transportIntentArchiveWrite, 0)
 	}
 	if policy.NoSync {
-		cfg.NoSync = true
+		cfg.NoSync = false
+		cfg.SkipInitialSync = true
 	}
 	return ensureTransportContext(ctx, cfg, transportIntentRead, 0)
 }
@@ -192,7 +194,7 @@ func openArchiveQueryDB(
 	readOnly bool,
 ) (*db.DB, *writeOwnerLock, error) {
 	if readOnly {
-		database, err := openReadOnlyDB(ctx, cfg)
+		database, err := openReadOnlyDBAllowScoped(ctx, cfg)
 		if err != nil {
 			return nil, nil, fmt.Errorf("opening database: %w", err)
 		}
@@ -258,6 +260,12 @@ func (b localArchiveQueryBackend) ActivityReport(
 	cfg ActivityReportConfig,
 ) (activity.Report, error) {
 	ensureFreshData(ctx, b.cfg, b.database, b.skipFreshData)
+	if b.offline {
+		pending, err := b.database.ScopedUpgradePending(ctx)
+		if err != nil || pending {
+			fmt.Fprintln(os.Stderr, apiclient.ArchiveStaleWarning)
+		}
+	}
 	return resolveActivityReportPriced(
 		ctx, cfg, b.database, b.cfg.CustomModelPricing,
 	)

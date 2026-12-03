@@ -409,6 +409,7 @@ type Session struct {
 	RunawayToolLoopCount        int    `json:"-"`
 	DataVersion                 int    `json:"-"`
 	Cwd                         string `json:"cwd,omitempty"`
+	StartCwd                    string `json:"-"`
 	GitBranch                   string `json:"git_branch,omitempty"`
 	ProjectAssigned             bool   `json:"project_assigned,omitempty"`
 	// PRLinks lists pull or merge requests from structured records and retained
@@ -1606,7 +1607,7 @@ const insertSessionSQL = `
 			has_total_output_tokens, has_peak_context_tokens,
 			is_automated,
 			termination_status,
-			cwd, git_branch, source_session_id,
+			cwd, start_cwd, git_branch, source_session_id,
 			source_version, group_key, transcript_fidelity,
 			parser_malformed_lines,
 			is_truncated,
@@ -1659,6 +1660,7 @@ const upsertSessionBaseSQL = insertSessionSQL + `
 			is_automated = excluded.is_automated,
 			termination_status = excluded.termination_status,
 			cwd = excluded.cwd,
+			start_cwd = excluded.start_cwd,
 			git_branch = excluded.git_branch,
 			source_session_id = excluded.source_session_id,
 			source_version = excluded.source_version,
@@ -1756,7 +1758,7 @@ func upsertSessionArgs(s Session) []any {
 		s.HasTotalOutputTokens, s.HasPeakContextTokens,
 		s.IsAutomated,
 		s.TerminationStatus,
-		s.Cwd, s.GitBranch, s.SourceSessionID,
+		s.Cwd, s.StartCwd, s.GitBranch, s.SourceSessionID,
 		s.SourceVersion, s.GroupKey, s.TranscriptFidelity,
 		s.ParserMalformedLines,
 		s.IsTruncated,
@@ -1877,6 +1879,17 @@ func (db *DB) upsertSession(ctx context.Context,
 		return sessionUpsertResult{}, fmt.Errorf("beginning session upsert: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	result, err := db.upsertSessionTx(ctx, tx, s, reviveSourceMissing)
+	if err != nil {
+		return result, err
+	}
+	if err := tx.Commit(); err != nil {
+		return result, fmt.Errorf("committing session upsert: %w", err)
+	}
+	return result, nil
+}
+
+func (db *DB) upsertSessionTx(ctx context.Context, tx *sql.Tx, s Session, reviveSourceMissing bool) (sessionUpsertResult, error) {
 	if err := db.checkArchiveSessionProvenanceTx(ctx, tx, SessionBatchWrite{Session: s}); err != nil {
 		return sessionUpsertResult{}, err
 	}
@@ -1902,9 +1915,6 @@ func (db *DB) upsertSession(ctx context.Context,
 		if err := settleUsageOnlySessionTx(tx, s.ID); err != nil {
 			return result, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return result, fmt.Errorf("committing session upsert: %w", err)
 	}
 	return result, nil
 }

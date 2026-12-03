@@ -80,8 +80,9 @@ machine, syncs them into a local SQLite database, and serves a web UI at
 
 The daemon is the server: the web UI, API, session sync, and file watchers share
 one process. Choose `serve` for a foreground process or `daemon start` for a
-background process. Running `serve` when a compatible daemon is already running
-reports its URL and exits with an error (status 1) in the foreground.
+background process. Foreground `serve` replaces a same-version temporary
+background daemon. If a persistent compatible daemon is running, `serve`
+reports its URL and exits with an error (status 1).
 `daemon stop` and `serve stop` both stop that writable server, including sync;
 `serve stop` also stops read-only replica servers for the same data directory.
 
@@ -418,7 +419,7 @@ local Amp thread JSON files.
 | TraeX (TRAE CLI)      | `~/.trae/cli/sessions/`, `~/.trae/cli/archived_sessions/`                                                                                                                                                                                            |
 | Warp                  | `~/.warp/` (platform-dependent)                                                                                                                                                                                                                      |
 | WorkBuddy             | `~/.workbuddy/projects/`                                                                                                                                                                                                                             |
-| CodeBuddy CN          | `%LOCALAPPDATA%\\CodeBuddyExtension\\Data\\` (Windows), `~/Library/Application Support/CodeBuddyExtension/Data/` (macOS), `~/.config/CodeBuddyExtension/Data/` (Linux)                                                                               |
+| CodeBuddy CN          | `~/.codebuddy/projects/` (CLI/5.x), `CodeBuddyExtension/Data/` (4.x, platform-dependent)                                                                                                                                                             |
 | ZCode                 | `~/.zcode/cli/db/`, `~/.zcode/cli/`                                                                                                                                                                                                                  |
 | Zed                   | `~/Library/Application Support/Zed/` (macOS)                                                                                                                                                                                                         |
 | Zencoder              | `~/.zencoder/sessions/`                                                                                                                                                                                                                              |

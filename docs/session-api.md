@@ -735,7 +735,11 @@ report. Ordinary push output and commands with dynamic option arguments are
 skipped. Only `github.com` remotes are supported.
 For forks, lookup searches the fork and its parent. Failed lookups remain
 eligible for the next pass. Lookups run at startup and every ten minutes,
-processing up to 100 branches per pass, least recently attempted first.
+processing up to 100 branches per pass. Each pass first retries the least
+recently attempted failed branch, then the oldest and newest untried pushes.
+It processes the remaining untried pushes oldest first, followed by other
+failed branches, newest push first. A failed pass logs how many branches await
+links and how many have failed a lookup.
 
 All transcript-only and usage-only archives omit the inputs and results
 needed to derive push links. Hosted raw projection does not perform lookups;
@@ -1029,7 +1033,9 @@ unit), along with the lineage fields `subordinate`, `relationship`,
 `parent_session_id`, and `is_sidechain`. `ordinal` stays the anchor for the
 exact matched message in every mode. Only the lineage fields use `omitempty`,
 so a missing key unambiguously means a top-level session with no lineage,
-whereas `ordinal_range` is never omitted, even at `[0, 0]`. `score` is the only
+whereas `ordinal_range` is never omitted, even at `[0, 0]`. A match on an
+archived system message, such as hook output, also carries `is_system: true`;
+the key is omitted for ordinary messages. `score` is the only
 field emitted exclusively by `--semantic` and `--hybrid`. Outside `--semantic`
 and `--hybrid`, `--scope` is rejected; in those modes it supersedes
 `--include-children`, and subagent, fork-typed, or parent-linked sessions are
@@ -1391,7 +1397,9 @@ returns a retry error; once all four are clear, it returns exit 2 without
 remains pending until a successful authoritative pass clears the marker.
 
 Pass `--wait` to give HTTP lookup, ingestion, and refresh a shared 30-second
-budget after daemon discovery. When startup is deferred, combined usage
+budget after daemon discovery. While a scoped upgrade reports progress, each
+update extends the deadline by 30 seconds; the wait expires if progress stops.
+When startup is deferred, combined usage
 requests it once and keeps watching status if that request fails, without
 starting an archive rebuild. Once startup and rebuild are clear, a known
 session may refresh while catch-up is pending, and a missing ID is looked up
@@ -1419,9 +1427,10 @@ answers at once and is not marked stale. A required parser rebuild sets the
 stale header independently.
 
 With HTTP `--own-only`, the CLI reads usage from the archive and, if you pass
-`--wait`, can start deferred ingestion. HTTP `--no-sync` reads the archive and
-never starts source sync. If the wait fails, the command warns and sets
-`wait_incomplete: true` in JSON without marking a refresh. Direct and
+`--wait`, can start deferred ingestion. HTTP `--no-sync` reads the archive
+without requesting source sync. A daemon started by the query collects sessions
+in the background when source sync is enabled. If the wait fails, the command
+warns and sets `wait_incomplete: true` in JSON without marking a refresh. Direct and
 PostgreSQL reads do not wait for a daemon. HTTP archive-only waits require
 daemon API 15, and waits that refresh require API 26; upgrade or restart an
 older server, and upgrade the client for a newer server API. Direct mode still
@@ -1440,8 +1449,8 @@ This keeps the full subagent rollup and the exit codes above; combine it with
 `--own-only` only when you want to exclude subagents. Local and remote HTTP
 queries skip the sync request, so recent usage appears after the watcher or a
 separate sync indexes it, while PostgreSQL reads already use archived data. The
-local `--no-sync` path requires a compatible daemon and starts one with source
-synchronization disabled if needed. With `AGENTSVIEW_NO_DAEMON=1`, it requires
+local `--no-sync` path requires a compatible daemon and can start one that
+collects in the background. With `AGENTSVIEW_NO_DAEMON=1`, the lookup requires
 an existing compatible daemon.
 
 `session usage` uses a writable local daemon when one is running, or starts a

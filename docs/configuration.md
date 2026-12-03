@@ -301,7 +301,7 @@ cannot be watched follows the same rule: its usual pace while someone is
 watching, and the background interval otherwise. Because a read does not poll
 roots that cannot be watched, their sessions can lag by up to one background
 interval. To sync at `sync_interval` all the time, set
-`background_sync_interval` to `"0s"` and restart the server.
+`background_sync_interval` to `"0s"` in Settings > Sync.
 
 `sync_idle_after` defaults to `"10m"`. After that much time without a client
 request or an open event stream, local `serve` pauses local sync. It keeps
@@ -339,8 +339,8 @@ syncing while idle, set `sync_idle_after` to `"0"` and restart the server.
 | `public_origins`                    | Additional trusted origins for request Host/Origin checks                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `daemon_idle_timeout`               | Idle timeout for automatically started and `serve --background` writable daemons; set to `"0s"` to keep them alive                                                                                                                                                                                                                                                                                                                                                               |
 | `sync_idle_after`                   | Pause local collection after this long without client activity; defaults to `"10m"`, with `"0"` disabling the pause                                                                                                                                                                                                                                                                                                                                                              |
-| `sync_interval`                     | Minimum time between watcher-triggered session sync starts while the web UI is open, and in archive push commands. Default `"5s"`; use `"60s"` for less frequent syncs. Zero or negative durations disable the minimum interval. While a [change stream](/docs/conversation-export/#follow-changes-live) is open, `serve` uses at most `"1s"`. Applies on restart or when provider changes rebuild watchers. Raw sync and periodic catch-up keep their own timers.               |
-| `background_sync_interval`          | Minimum time between watcher-triggered session sync starts in `serve` while nobody is watching the archive. Default `"10m"`. Archive requests sync pending changes first. `"0s"` uses `sync_interval` all the time, and a longer `sync_interval` takes precedence. Applies on restart.                                                                                                                                                                                           |
+| `sync_interval`                     | Minimum time between watcher-triggered session sync starts while the web UI is open, and in archive push commands. Default `"5s"`; use `"60s"` for less frequent syncs. Zero or negative durations disable the minimum interval. While a [change stream](/docs/conversation-export/#follow-changes-live) is open, `serve` uses at most `"1s"`. Settings applies changes after the current sync finishes; config file edits take effect on restart. Raw sync and periodic catch-up keep their own timers.               |
+| `background_sync_interval`          | Minimum time between watcher-triggered session sync starts in `serve` while nobody is watching the archive. Default `"10m"`. Archive requests sync pending changes first. `"0s"` uses `sync_interval` all the time, and a longer `sync_interval` takes precedence. Settings applies changes after the current sync finishes; config file edits take effect on restart.                                                                                                                               |
 | `chart_palette`                     | Server-wide categorical chart colors: `"agentsview"` (default), `"matplotlib"`, or `"colorblind"`; also configurable under **Settings > Appearance**                                                                                                                                                                                                                                                                                                                             |
 | `zoom_level`                        | Default interface zoom for clients without a local preference: `67`, `75`, `80`, `90`, `100`, `110`, `120`, `125`, `130`, `150`, `175`, or `200`. Defaults to `100` when omitted. Restart the daemon after manual edits                                                                                                                                                                                                                                                          |
 | `disabled_agents`                   | Session providers to exclude from local filesystem scanning — see [Disabling Session Providers](#disabling-session-providers)                                                                                                                                                                                                                                                                                                                                                    |
@@ -359,6 +359,7 @@ syncing while idle, set `sync_idle_after` to `"0"` and restart the server.
 | `[[remote_hosts]]`                  | Remote machines synced by a bare `agentsview source sync` — see [CLI Reference](/docs/commands/#agentsview-sync)                                                                                                                                                                                                                                                                                                                                                                 |
 | `[agents.claude-ai]`                | Organizations Claude.ai Sync imports — see [Choose which organizations Sync imports](/docs/chat-import/#choose-which-organizations-sync-imports) |
 | `[[session_sources]]`               | Additional filesystem session roots with per-root machine keys — see [Filesystem Session Sync](/docs/filesystem-sync/)                                                                                                                                                                                                                                                                                                                                                           |
+| `[[worktree_mappings]]`             | Local project rules declared in config.toml — see [Worktree Project Mappings](#declare-rules-in-configtoml)                                                                                                                                                                                                                                                                                                                                                                      |
 | `[automated]`                       | Custom automated-session patterns — see [Automated Session Detection](#automated-session-detection)                                                                                                                                                                                                                                                                                                                                                                              |
 | `[custom_model_pricing]`            | Per-model price overrides for usage reports — see [Custom Model Pricing](/docs/token-usage/#custom-model-pricing)                                                                                                                                                                                                                                                                                                                                                                |
 | `[model_aliases]`                   | Model names mapped to display groups. See [Model aliases](/docs/token-usage/#model-aliases).                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -679,6 +680,8 @@ Amp support is deprecated because current Amp releases may keep full threads
 server-side and leave only local stubs, though historical local Amp thread JSON
 files can still be parsed.
 
+Settings > Agent Directories edits each agent's primary scan folders. Alternate homes and `session_sources` remain separate. Settings applies folder changes after the current sync finishes; edits to `config.toml` take effect on restart.
+
 You can override an agent's default directories with its matching environment
 variable or `agents.<id>.dirs` in `config.toml`; environment variables take
 precedence when both are set. An explicit empty `agents.<id>.dirs` array, such
@@ -765,7 +768,7 @@ keeps the default directories.
 | TraeX (TRAE CLI)      | `~/.trae/cli/sessions/` and `~/.trae/cli/archived_sessions/`                                                                                                     | Codex-compatible rollout JSONL per session                                                                                                                    |
 | Warp                  | (platform-specific, see below)                                                                                                                                   | SQLite database                                                                                                                                               |
 | WorkBuddy             | `~/.workbuddy/projects/`                                                                                                                                         | JSONL per session                                                                                                                                             |
-| CodeBuddy             | (platform-specific, see below)                                                                                                                                   | Hierarchical session JSON manifest (`index.json`) and message files (`messages/*.json`)                                                                       |
+| CodeBuddy             | (platform-specific, see below)                                                                                                                                   | CBC JSONL transcripts (`~/.codebuddy/projects/`) plus IDE 4.x manifests (`index.json`, `messages/*.json`)                                                     |
 | ZCode                 | `~/.zcode/cli/db/` or `~/.zcode/cli/`                                                                                                                            | SQLite database (`db.sqlite`) with usage rows                                                                                                                 |
 | Zed                   | (platform-specific, see below)                                                                                                                                   | SQLite database (`threads/threads.db`)                                                                                                                        |
 | Zencoder              | `~/.zencoder/sessions/`                                                                                                                                          | JSONL per session                                                                                                                                             |
@@ -1438,17 +1441,22 @@ documents the projection's limits.
 
 ### CodeBuddy
 
-Tencent CodeBuddy CN uses the `codebuddy` agent ID and reads `history` under the
-configured `CodeBuddyExtension/Data` directory. On Windows, the default follows
-`%LOCALAPPDATA%`, falling back to `~/AppData/Local` when that variable is unset
-or not absolute. macOS uses
-`~/Library/Application Support/CodeBuddyExtension/Data`, and Linux uses
-`~/.config/CodeBuddyExtension/Data`. Set `CODEBUDDY_DIR` to replace these
-defaults.
+Tencent CodeBuddy uses the `codebuddy` agent ID and reads two layouts under the
+same provider:
 
-Session projects use the working directory when present, falling back to the
-workspace identifier. Message changes, including deletion, refresh their owning
-session, and workspace index changes refresh sessions in that workspace. See the
+- **CLI and IDE 5.x:** CBC JSONL transcripts under `~/.codebuddy/projects/`
+  (with subagents under `<session>/subagents/agent-*.jsonl`, large tool outputs
+  under `<session>/tool-results/`, and optional IDE titles and fork links from
+  `~/.codebuddy/codebuddy.db`). Set `CODEBUDDY_CONFIG_DIR` to an absolute path
+  to relocate the `~/.codebuddy` home, matching CodeBuddy itself.
+- **IDE 4.x:** `history` manifests under `CodeBuddyExtension/Data`. On Windows,
+  the default follows `%LOCALAPPDATA%` (falling back to `~/AppData/Local` when
+  unset or relative). macOS uses
+  `~/Library/Application Support/CodeBuddyExtension/Data`, and Linux checks
+  `~/.local/share/CodeBuddyExtension/Data` and
+  `~/.config/CodeBuddyExtension/Data`.
+
+Set `CODEBUDDY_DIR` to replace all default roots. See the
 [format evidence](https://github.com/kenn-io/agentsview/blob/main/docs/internal/session-format-sources.md#codebuddy)
 for usage accounting assumptions and verification limits.
 
@@ -2061,18 +2069,86 @@ project's observed session folders:
     path segment under the prefix when it is named `<repo>.worktrees`, so a path
     such as `/code/agentsview.worktrees/feature/frontend` resolves to project
     `agentsview`.
+- The `pattern` layout derives the project from the folders below the prefix,
+    so one rule covers every repository that follows a naming convention. The
+    pattern is a folder path relative to the prefix. `{repo}` marks the text
+    that names the project and must appear exactly once. `*` matches one or more
+    characters within a single folder, so `**` is rejected. Within the folder
+    that holds `{repo}`, use `*` on only one side of it. Every other character
+    matches itself.
+    A session matches when the folders at the start of its `cwd` below the prefix
+    match the pattern; folders deeper inside the worktree do not matter.
+
+    | Layout on disk                    | Prefix  | Pattern                     | Example `cwd`                         | Project      |
+    | --------------------------------- | ------- | --------------------------- | ------------------------------------- | ------------ |
+    | Sibling worktrees                 | `/code` | `{repo}.*`                  | `/code/sample-app.feat-x/src`         | `sample_app` |
+    | Root folder with a folder per repo| `/wt`   | `{repo}/*`                  | `/wt/sample-app/feat-x`               | `sample_app` |
+    | Worktrees inside the repository   | `/code` | `{repo}/.claude/worktrees/*`| `/code/sample-app/.claude/worktrees/x`| `sample_app` |
+
+    `{repo}` takes the shortest text that lets the rest of the folder match, so
+    `{repo}.*` splits `sample-app.v1.2` at the first dot. Pick a pattern with a
+    separator your repository names do not contain. The `repo_dot_worktrees`
+    layout is the same as the pattern `{repo}.worktrees/*`.
 - Rules created from the **Data** mapping editor record the mislabeled project
     they replaced as the rule's **original label**. That value is informational
     and set once; to revert a reclassification manually, edit the rule's target
     back to that original label and apply again.
-- Disabling or deleting a rule does not rewrite sessions on its own. Sessions
-    whose source files still exist return to parser-derived names on a later
-    reparse or full resync, while orphaned sessions keep their stored
-    classification.
+- Disabling or deleting a rule does not rewrite sessions on its own. If no
+    other rule or session assignment applies, a later reparse or full resync can
+    restore automatic project names. A full resync can recover a name from a
+    reliable project identity snapshot or repository evidence in the archive
+    even when the source file is missing. Without usable evidence, a session
+    with a missing source keeps its stored project.
 - Excluded, trashed, and skipped session files are left alone.
 
-Mappings change only the session's `project` field, and the rest of the session
-record stays intact through the bulk-resync rebuild-and-copy path.
+Mappings change the session's project without rewriting its transcript.
+
+#### Declare rules in config.toml
+
+Add `[[worktree_mappings]]` entries to keep local rules in configuration. This
+works even when the ingest host can read the transcripts but cannot see their
+checkouts, for example in a container running `agentsview pg push --watch`.
+Set `path_prefix` to the path as recorded in the session's working directory;
+it does not have to exist on the ingest host.
+
+```toml
+[[worktree_mappings]]
+path_prefix = "/home/user/code/sample-app/.claude/worktrees"
+project = "sample-app"
+
+[[worktree_mappings]]
+path_prefix = "/home/user/code"
+pattern = "{repo}.*"
+```
+
+- `path_prefix` is required. `~/` expands to the home directory of the process
+  loading the config, which in a container is usually not the home directory
+  the agent recorded, so write the recorded path in full there. You can declare
+  each normalized prefix only once.
+- `layout` defaults to `explicit`, which requires `project`. A rule with a
+  `pattern` and no `layout` uses the `pattern` layout. Leave `project` unset or
+  empty for `pattern` and `repo_dot_worktrees`.
+- Config rules are enabled and apply to the machine key the archive records
+  for its local installation, which local sessions carry. Sessions from
+  `remote_hosts` or from a `[[session_sources]]` root with its own `machine`
+  keep only their archive rules. Until AgentsView first records a local
+  installation, commands leave the repository name repair pending rather than
+  run it without the config rules.
+- The longest matching prefix wins. An enabled archive rule owns its exact
+  prefix and replaces any config rule at that prefix. Per-session project
+  assignments take precedence over both.
+- The **Rules** view on the Data page lists config rules beside stored rules,
+  marked `config.toml`, with their governed-session counts. They are read-only
+  there and in the settings API, so edit them in the file. PostgreSQL and
+  ClickHouse receive the resulting session project names; their rule tables
+  contain only published archive rules.
+
+Restart a running daemon or push watcher after editing the file. Incremental
+sync applies the rules to sessions it writes. To apply current rules to
+already-imported sessions without reparsing, select the machine and click
+**Apply** on the Data page, even if there are no stored rules. After removing or
+narrowing a rule, run `agentsview sync --full` to recover automatic project
+names as described above.
 
 ## Automated Session Detection
 

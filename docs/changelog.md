@@ -11,6 +11,22 @@ The latest release is
 
 **Improvements**
 
+- One worktree mapping rule can now group every worktree on a machine under
+  its repository. A `pattern` rule such as `{repo}.*` or `{repo}/*` takes the
+  project name from the folder names below the rule's prefix. Rules can also
+  live in `config.toml` under `[[worktree_mappings]]`, for example on a push
+  container that has no web UI. The Data page lists these rules read-only.
+
+- MCP `search_content` now leaves out archived system messages, such as hook
+  output, by default, so agents searching past work no longer mistake injected
+  context for what the user typed. Pass `exclude_system: false` to include them.
+  Content search results from MCP and the HTTP API mark a match on such a
+  message with `is_system: true`.
+
+- Session summary exports can include the folder where each local Claude Code
+  or Codex session started. Pass `agentsview export sessions --start-folders`
+  to add it.
+
 - Conversation exports can list repositories each session worked in, in
   first-touch order.
 
@@ -42,6 +58,9 @@ The latest release is
 
 **Bug fixes**
 
+- Foreground `serve` replaces a same-version temporary background daemon, so a
+  service can start after a command launched that daemon.
+
 - Archive capture works on Windows ReFS volumes whose directory entries lack
   file identity information.
 
@@ -66,6 +85,15 @@ The latest release is
 - The agent session-start hook no longer starts a server when none is running.
   It used to start one that could lock out a managed AgentsView service while
   it restarted. A server syncs when it starts, so nothing is missed.
+
+- `replica pg push --watch` and `replica clickhouse push --watch` no longer
+  retry a failing push about once a minute while the database is down. Each
+  retry waits twice as long as the last, starting at the debounce window and
+  capped at `--interval` (30 seconds up to 15 minutes by default). The first
+  successful push restores the normal pace. A push to an unreachable
+  PostgreSQL or ClickHouse server now fails at the connection check, before
+  AgentsView scans your local session files, so an outage no longer means a
+  full scan on every retry.
 
 - Muse Personal scheduled jobs and upkeep runs now count as automated, so they
   no longer crowd session lists and counts by default. Turn on **Include

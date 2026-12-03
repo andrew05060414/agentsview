@@ -2089,7 +2089,7 @@ func TestSyncProviderDBBackedBaselinesOnlyCompleteSuccessfulSources(t *testing.T
 				stats := SyncStats{}
 				aborted := engine.syncProviderDBBackedAgent(
 					t.Context(), agent, string(agent), writeMode, false,
-					newRootSyncScope([]string{root}), &stats, func(int, int) {},
+					newRootSyncScope([]string{root}), &stats, func(int, int) {}, nil,
 				)
 
 				assert.False(t, aborted)
@@ -2185,7 +2185,7 @@ func TestSyncProviderDBBackedBatchesWarmSourceAttributionLookup(t *testing.T) {
 
 			aborted := engine.syncProviderDBBackedAgent(
 				t.Context(), agent, string(agent), syncWriteBulk, false,
-				newRootSyncScope([]string{root}), &stats, func(int, int) {},
+				newRootSyncScope([]string{root}), &stats, func(int, int) {}, nil,
 			)
 
 			assert.False(t, aborted)
@@ -2252,7 +2252,7 @@ func TestSyncProviderDBBackedBaselinesEveryStoredMachineForSharedSource(
 
 	aborted := engine.syncProviderDBBackedAgent(
 		t.Context(), agent, string(agent), syncWriteBulk, false,
-		newRootSyncScope([]string{root}), &stats, func(int, int) {},
+		newRootSyncScope([]string{root}), &stats, func(int, int) {}, nil,
 	)
 
 	assert.False(t, aborted)
@@ -2325,7 +2325,7 @@ func TestSyncProviderDBBackedAgentFlushesEachSourceBeforeParsingNext(t *testing.
 	aborted := engine.syncProviderDBBackedAgent(
 		t.Context(), parser.AgentWarp, "warp", syncWriteBulk, false,
 		newRootSyncScope([]string{root}), &stats,
-		func(total, _ int) { progressTotal += total },
+		func(total, _ int) { progressTotal += total }, nil,
 	)
 
 	assert.False(t, aborted)
@@ -7170,7 +7170,7 @@ func TestProjectIdentityIncrementalStatePreservesExplicitSourceProject(
 						Ordinal: inc.NextOrdinal,
 					}}, nil, nil, nil, appendedInfo.ModTime(), int64(len(appended)), nil, nil, nil
 				},
-				nil, "", nil, "",
+				nil, "", nil, "", false,
 			)
 			require.True(t, ok)
 			require.NotNil(t, result.incremental)
@@ -7271,7 +7271,7 @@ func TestProjectIdentityLegacyMappedSnapshotReparsesBeforeIncrementalAppend(
 			parseCalled = true
 			return nil, nil, nil, nil, time.Time{}, 0, nil, nil, nil
 		},
-		nil, "", nil, "",
+		nil, "", nil, "", false,
 	)
 	assert.False(t, ok,
 		"legacy snapshots must fall through to a source-aware full parse")
@@ -12607,7 +12607,7 @@ func TestDBBackedProcessingFailureCountsWithoutLosingDiscovery(t *testing.T) {
 	})
 	t.Cleanup(engine.Close)
 	stats := SyncStats{}
-	aborted := engine.syncProviderDBBackedAgent(t.Context(), agent, string(agent), syncWriteDefault, false, newRootSyncScope([]string{root}), &stats, func(int, int) {})
+	aborted := engine.syncProviderDBBackedAgent(t.Context(), agent, string(agent), syncWriteDefault, false, newRootSyncScope([]string{root}), &stats, func(int, int) {}, nil)
 	require.False(t, aborted)
 	require.Equal(t, 1, stats.Failed)
 	require.Equal(t, 1, stats.providerFailures)

@@ -186,8 +186,10 @@ func newServeCommandWithDaemonDeps(deps daemonCommandDeps) *cobra.Command {
 		Long: "Start the web UI, API, and session sync in one server process.\n\n" +
 			"Runs in the foreground unless --background is set. `agentsview daemon\n" +
 			"start` starts this same server in the background using saved configuration.\n" +
-			"If a compatible server is already running, serve reports its URL and exits\n" +
-			"with status 1 so a service manager retries; --background exits with status 0.\n" +
+			"Foreground serve replaces a same-version temporary background server.\n" +
+			"If a compatible server from `daemon start` or another\n" +
+			"foreground serve is running, serve reports its URL and exits with\n" +
+			"status 1 so a service manager retries; --background exits with status 0.\n" +
 			"Stopping the server also stops its background sync and file watchers.",
 		Example: "  agentsview serve --no-browser\n" +
 			"  agentsview serve --background",
@@ -213,7 +215,6 @@ func newServeCommandWithDaemonDeps(deps daemonCommandDeps) *cobra.Command {
 			}
 			return runServeLoop(cmd.Context(), mustLoadConfig(cmd), serveOptions{
 				ReplaceDaemon:   replace,
-				NoSyncExplicit:  cmd.Flags().Changed("no-sync"),
 				SkipInitialSync: skipInitialSync,
 				BasePath:        basePath,
 				Pprof:           pprofEnabled,
@@ -899,7 +900,8 @@ func writeRootHelp(w io.Writer, root *cobra.Command) {
 	fmt.Fprintln(w, "  DSH_HOME                DeepSeek Harness home directory")
 	fmt.Fprintln(w, "  QCLAW_DIR               QClaw agents directory")
 	fmt.Fprintln(w, "  WORKBUDDY_PROJECTS_DIR  WorkBuddy projects directory")
-	fmt.Fprintln(w, "  CODEBUDDY_DIR           CodeBuddy data directory")
+	fmt.Fprintln(w, "  CODEBUDDY_DIR           CodeBuddy data directories")
+	fmt.Fprintln(w, "  CODEBUDDY_CONFIG_DIR    CodeBuddy CLI and IDE 5.x home")
 	fmt.Fprintln(w, "  PIEBALD_DIR             Piebald data directory")
 	fmt.Fprintln(w, "  AGENTSVIEW_DATA_DIR     Data directory (database, config)")
 	fmt.Fprintln(w, "  AGENTSVIEW_AUTH_TOKEN   Bearer token for the local daemon and its clients")

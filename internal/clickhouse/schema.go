@@ -39,7 +39,7 @@ const (
 	identityRevisionKeyBase     = "agentsview_identity_revision"
 	mappingRevisionKeyBase      = "agentsview_mapping_revision"
 	curationFingerprintKeyBase  = "agentsview_curation_fingerprint"
-	cursorUsageMaxIDKeyBase     = "agentsview_cursor_usage_max_id"
+	cursorUsageMaxIDKeyBase     = "agentsview_cursor_usage_max_id_v2"
 	usageSnapshotReadyKeyBase   = "agentsview_usage_snapshot_ready"
 	commitLinksReadyKeyBase     = "agentsview_commit_links_ready_v3"
 	messageDialogueReadyKeyBase = "agentsview_message_dialogue_ready"
@@ -556,6 +556,7 @@ var mirrorTables = []tableSpec{
 			col("original_project", tString),
 			colDefault("enabled", tBool, "true"),
 			col("updated_at", tString),
+			col("pattern", tString),
 		},
 		orderBy: []string{"source_archive_id", "machine", "path_prefix"},
 	},
@@ -747,28 +748,41 @@ func tableByName(name string) (tableSpec, bool) {
 
 // EnsureSchema creates the mirror database and every table, adds columns
 // missing from older mirrors, and records the schema version. It opens two
-// short-lived connections: one to the DSN's own database for CREATE
-// DATABASE, then one to the mirror database for the tables.
+// short-lived connections: one to the bootstrap database for CREATE DATABASE,
+// then one to the mirror database for the tables.
 func EnsureSchema(ctx context.Context, t Target) error {
-	database, err := t.DatabaseName()
+	conn, err := ensureSchemaOpen(ctx, t)
 	if err != nil {
 		return err
 	}
+	return conn.Close()
+}
+
+// ensureSchemaOpen creates the mirror database if missing, opens a connection
+// to it, runs EnsureSchemaOn, and returns that connection for reuse.
+func ensureSchemaOpen(ctx context.Context, t Target) (*sql.DB, error) {
+	database, err := t.DatabaseName()
+	if err != nil {
+		return nil, err
+	}
 	admin, err := OpenForAdmin(ctx, t)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	_, err = admin.ExecContext(ctx, "CREATE DATABASE IF NOT EXISTS "+database)
 	admin.Close()
 	if err != nil {
-		return fmt.Errorf("creating clickhouse database %s: %w", database, err)
+		return nil, fmt.Errorf("creating clickhouse database %s: %w", database, err)
 	}
 	conn, err := Open(ctx, t)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer conn.Close()
-	return EnsureSchemaOn(ctx, conn)
+	if err := EnsureSchemaOn(ctx, conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // EnsureSchemaOn creates missing tables and columns on an open mirror
