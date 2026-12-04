@@ -4,12 +4,14 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"slices"
 	"sort"
 	"time"
 
+	"go.kenn.io/agentsview/internal/apiclient"
 	"go.kenn.io/agentsview/internal/stringutil"
 )
 
@@ -98,15 +100,34 @@ func responseSize(out any) int {
 	return len(data)
 }
 
+// responseBudgetFor reserves space for warnings already observed on the call.
+func responseBudgetFor(ctx context.Context, baseBudget int) int {
+	budget := baseBudget
+	for _, warning := range apiclient.ArchiveWarnings(ctx) {
+		budget -= len(apiclient.FormatArchiveWarning(warning))
+	}
+	return budget
+}
+
+// responseBudget reserves space for warnings already observed on the call.
+func responseBudget(ctx context.Context) int {
+	return responseBudgetFor(ctx, responseBudgetBytes)
+}
+
+// messageResponseBudget reserves space for warnings within the message byte budget.
+func messageResponseBudget(ctx context.Context) int {
+	return responseBudgetFor(ctx, messageResponseBudgetBytes)
+}
+
 // fitsResponse reports whether the encoded response fits the search byte budget.
-func fitsResponse(out any) bool {
-	return fitsBudget(out, responseBudgetBytes)
+func fitsResponse(ctx context.Context, out any) bool {
+	return fitsBudget(out, responseBudget(ctx))
 }
 
 // fitsMessageResponse reports whether the encoded get_messages response fits
 // the message byte budget.
-func fitsMessageResponse(out any) bool {
-	return fitsBudget(out, messageResponseBudgetBytes)
+func fitsMessageResponse(ctx context.Context, out any) bool {
+	return fitsBudget(out, messageResponseBudget(ctx))
 }
 
 func fitsBudget(out any, budget int) bool {

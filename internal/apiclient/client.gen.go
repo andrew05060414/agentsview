@@ -31818,6 +31818,16 @@ type RecallScoreBreakdown struct {
 	Total                  float64 `json:"total"`
 }
 
+type RemoteHostStatus struct {
+	Host      string `json:"host" validate:"required"`
+	LastError string `json:"last_error" validate:"required"`
+	LastSync  string `json:"last_sync" validate:"required"`
+}
+
+func (r RemoteHostStatus) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(r))
+}
+
 type RemoteSyncFailure struct {
 	ErrorData string           `json:"error" validate:"required"`
 	Host      ConfigRemoteHost `json:"host"`
@@ -32639,9 +32649,13 @@ type SyncSanitizeStats struct {
 
 type SyncStatusResponse struct {
 	// ArchiveStale Results may reflect the archive before a required parser rebuild
-	ArchiveStale bool          `json:"archive_stale"`
-	LastSync     string        `json:"last_sync" validate:"required"`
-	Progress     *SyncProgress `json:"progress,omitempty"`
+	ArchiveStale bool `json:"archive_stale"`
+
+	// CollectionOff Local session collection is off
+	CollectionOff bool               `json:"collection_off"`
+	LastSync      string             `json:"last_sync" validate:"required"`
+	Progress      *SyncProgress      `json:"progress,omitempty"`
+	RemoteHosts   []RemoteHostStatus `json:"remote_hosts" validate:"required"`
 
 	// StartupPending Startup ingestion has not completed successfully
 	StartupPending bool          `json:"startup_pending"`
@@ -32666,6 +32680,16 @@ func (s SyncStatusResponse) Validate() error {
 		if v, ok := any(s.Progress).(runtime.Validator); ok {
 			if err := v.Validate(); err != nil {
 				errors = errors.Append("Progress", err)
+			}
+		}
+	}
+	if err := typesValidator.Var(s.RemoteHosts, "required"); err != nil {
+		errors = errors.Append("RemoteHosts", err)
+	}
+	for i, item := range s.RemoteHosts {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("RemoteHosts[%d]", i), err)
 			}
 		}
 	}
@@ -32969,6 +32993,7 @@ type VersionInfo struct {
 	FrictionAutoFile           *bool  `json:"friction_auto_file,omitempty"`
 	FrictionAvailable          bool   `json:"friction_available"`
 	FrictionBuildAllowed       bool   `json:"friction_build_allowed"`
+	FrictionCanEnable          *bool  `json:"friction_can_enable,omitempty"`
 	FrictionReadable           *bool  `json:"friction_readable,omitempty"`
 	HostPathsDetached          *bool  `json:"host_paths_detached,omitempty"`
 	InsightGenerationAvailable bool   `json:"insight_generation_available"`

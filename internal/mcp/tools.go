@@ -927,7 +927,7 @@ func (t *toolset) fitMessagePage(ctx context.Context, out *getMessagesOut, scann
 		in.MaxCharsPerMessage, defaultMaxCharsPerMessage, maxMaxCharsPerMessage)
 	items, baseNext, filtered := out.Messages, out.NextFrom, out.Filtered
 	attachBodyCursors(out, source, in.SessionID, revision, in.Roles, in.IncludeThinking)
-	if fitsMessageResponse(out) {
+	if fitsMessageResponse(ctx, out) {
 		return nil
 	}
 	detail, err := t.svc.Get(ctx, in.SessionID)
@@ -961,16 +961,16 @@ func (t *toolset) fitMessagePage(ctx context.Context, out *getMessagesOut, scann
 	n := fitPrefix(len(items), func(k int) bool {
 		cut(k)
 		attachBodyCursors(out, source, in.SessionID, revision, in.Roles, in.IncludeThinking)
-		return fitsMessageResponse(out)
+		return fitsMessageResponse(ctx, out)
 	})
 	if i := anchorBeyond(items, in.Around, n); i >= 0 {
 		next := items[i].Ordinal + 1
 		out.Omitted, out.Filtered = len(items)-1, 0
-		return fitSingle(out, items[i:i+1], &next, source, revision, in)
+		return fitSingle(ctx, out, items[i:i+1], &next, source, revision, in)
 	}
 	if n == 0 {
 		cut(1)
-		return fitSingle(out, items[:1], out.NextFrom, source, revision, in)
+		return fitSingle(ctx, out, items[:1], out.NextFrom, source, revision, in)
 	}
 	return nil
 }
@@ -990,10 +990,10 @@ func anchorBeyond(items []messageOut, around *int, n int) int {
 
 // fitSingle returns msgs[0] alone, truncating its body if needed, and
 // continues from next.
-func fitSingle(out *getMessagesOut, msgs []messageOut, next *int, source, revision string, in getMessagesIn) error {
+func fitSingle(ctx context.Context, out *getMessagesOut, msgs []messageOut, next *int, source, revision string, in getMessagesIn) error {
 	out.Messages, out.NextFrom = msgs, next
 	attachBodyCursors(out, source, in.SessionID, revision, in.Roles, in.IncludeThinking)
-	if fitsMessageResponse(out) {
+	if fitsMessageResponse(ctx, out) {
 		return nil
 	}
 	roles := in.Roles
@@ -1001,16 +1001,16 @@ func fitSingle(out *getMessagesOut, msgs []messageOut, next *int, source, revisi
 		roles = []string{msgs[0].Role}
 	}
 	out.Messages, out.NextFrom = msgs[:0], next
-	progress := fitOneMessage(out, &msgs[0], messageBodyCursor{EvidenceSource: source, SessionID: in.SessionID, Revision: revision, Ordinal: msgs[0].Ordinal, NextFrom: next, Roles: roles, IncludeThinking: in.IncludeThinking})
+	progress := fitOneMessage(ctx, out, &msgs[0], messageBodyCursor{EvidenceSource: source, SessionID: in.SessionID, Revision: revision, Ordinal: msgs[0].Ordinal, NextFrom: next, Roles: roles, IncludeThinking: in.IncludeThinking})
 	out.Messages = msgs
 	attachBodyCursors(out, source, in.SessionID, revision, in.Roles, in.IncludeThinking)
-	if !progress || !fitsMessageResponse(out) {
+	if !progress || !fitsMessageResponse(ctx, out) {
 		return errors.New("message metadata exceeds response budget")
 	}
 	return nil
 }
 
-func fitOneMessage(out *getMessagesOut, item *messageOut, cursor messageBodyCursor) bool {
+func fitOneMessage(ctx context.Context, out *getMessagesOut, item *messageOut, cursor messageBodyCursor) bool {
 	hadContent := item.Content != ""
 	item.Truncated = true
 	if item.FullLength == 0 {
@@ -1019,7 +1019,7 @@ func fitOneMessage(out *getMessagesOut, item *messageOut, cursor messageBodyCurs
 	start := cursor.Offset
 	cursor.Offset = item.FullLength
 	item.BodyCursor = encodeMessageBodyCursor(cursor)
-	item.Content = fitText(item.Content, messageResponseBudgetBytes-responseSize(out), func(text string) any { m := *item; m.Content = text; return m })
+	item.Content = fitText(item.Content, messageResponseBudget(ctx)-responseSize(out), func(text string) any { m := *item; m.Content = text; return m })
 	cursor.Offset = start + utf8.RuneCountInString(item.Content)
 	item.BodyCursor = encodeMessageBodyCursor(cursor)
 	if cursor.EvidenceSource == "" || cursor.Revision == "" {
@@ -1114,14 +1114,14 @@ func (t *toolset) getMessageBodyContinuation(
 	} else {
 		out.NextFrom = cursor.NextFrom
 	}
-	if !fitsMessageResponse(out) {
+	if !fitsMessageResponse(ctx, out) {
 		out.NextFrom = nil
 		cursor.Offset = end - utf8.RuneCountInString(mo.Content)
 		item := out.Messages[0]
 		out.Messages = []messageOut{}
-		progress := fitOneMessage(&out, &item, cursor)
+		progress := fitOneMessage(ctx, &out, &item, cursor)
 		out.Messages = []messageOut{item}
-		if !progress || !fitsMessageResponse(out) {
+		if !progress || !fitsMessageResponse(ctx, out) {
 			return nil, getMessagesOut{}, errors.New("message metadata exceeds response budget")
 		}
 	}
@@ -1476,7 +1476,7 @@ func (t *toolset) searchContent(
 		out.Hints = service.SearchContentHints(ctx, t.svc, req, res, false, keepMatch)
 	}
 	// Hints come only with an empty page.
-	if len(in.Concepts) == 0 && !fitsResponse(out) {
+	if len(in.Concepts) == 0 && !fitsResponse(ctx, out) {
 		items := out.Matches
 		ranked := mode == "semantic" || mode == "hybrid"
 		if ranked {
@@ -1495,7 +1495,7 @@ func (t *toolset) searchContent(
 				out.NextCursor = &next
 				out.HasMore = true
 			}
-			return fitsResponse(out)
+			return fitsResponse(ctx, out)
 		})
 		if n == 0 {
 			return nil, searchContentOut{}, errors.New("search metadata exceeds response budget")

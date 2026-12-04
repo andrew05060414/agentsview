@@ -655,6 +655,7 @@ func mergeAntigravityDBHistoryMessages(
 		}
 		if !dbMessages[i].antigravityTypedPrompt {
 			dbMessages[i].Content = history[historyIdx].Content
+			dbMessages[i].DialogueText = antigravityDialogueText(history[historyIdx].Content)
 			dbMessages[i].ContentLength = len(history[historyIdx].Content)
 		}
 		if !history[historyIdx].Timestamp.IsZero() {
@@ -739,8 +740,15 @@ func normalizeAntigravityCLIUserMessage(msg *ParsedMessage, history map[string]s
 	if _, authored := history[strings.TrimSpace(msg.Content)]; authored {
 		return
 	}
-	msg.Content = extractAntigravityCLIUserRequest(msg.Content)
+	extracted := extractAntigravityCLIUserRequest(msg.Content)
+	if extracted == msg.Content {
+		return
+	}
+	msg.Content = extracted
 	msg.ContentLength = len(msg.Content)
+	if msg.DialogueText != nil {
+		msg.DialogueText = antigravityDialogueText(msg.Content)
+	}
 }
 
 var antigravityCLIUserRequestRegex = regexp.MustCompile(
@@ -1264,6 +1272,7 @@ func collectAntigravityHistoryMessages(
 		out = append(out, ParsedMessage{
 			Role:          RoleUser,
 			Content:       display,
+			DialogueText:  antigravityDialogueText(display),
 			ContentLength: len(display),
 			Timestamp:     time.UnixMilli(tsMS),
 		})
@@ -1309,6 +1318,7 @@ func collectAntigravityBrainMessages(dir string) []ParsedMessage {
 		out = append(out, ParsedMessage{
 			Role:          RoleAssistant,
 			Content:       content,
+			DialogueText:  antigravityDialogueText(content),
 			ContentLength: len(content),
 			Timestamp:     ts,
 		})
@@ -1367,6 +1377,9 @@ func decryptAntigravityCLITranscript(
 	if statErr == nil {
 		ts = info.ModTime()
 	}
+	// Leave DialogueText nil: wire-walked strings cannot separate visible
+	// dialogue from thinking or tool output, so visible exports record
+	// visible_text_unavailable.
 	return ParsedMessage{
 		Role:          RoleAssistant,
 		Content:       content,
@@ -2224,10 +2237,11 @@ func parseAntigravityCLITrajectory(
 		// Future maintainers: do not "clean up" this empty message behavior as it is critical
 		// for correct UI rendering.
 		msgs = append(msgs, ParsedMessage{
-			Role:        RoleUser,
-			Content:     "",
-			Timestamp:   pendingResultsTime,
-			ToolResults: pendingResults,
+			Role:         RoleUser,
+			Content:      "",
+			DialogueText: new(""),
+			Timestamp:    pendingResultsTime,
+			ToolResults:  pendingResults,
 		})
 		pendingResults = nil
 	}
@@ -2244,6 +2258,7 @@ func parseAntigravityCLITrajectory(
 			msgs = append(msgs, ParsedMessage{
 				Role:          RoleUser,
 				Content:       step.UserInput.UserResponse,
+				DialogueText:  antigravityDialogueText(step.UserInput.UserResponse),
 				ContentLength: len(step.UserInput.UserResponse),
 				Timestamp:     stepTime,
 			})
@@ -2282,6 +2297,7 @@ func parseAntigravityCLITrajectory(
 			msg := ParsedMessage{
 				Role:          RoleAssistant,
 				Content:       content,
+				DialogueText:  antigravityDialogueText(pr.Response),
 				ContentLength: len(content),
 				Timestamp:     stepTime,
 				ToolCalls:     toolCalls,

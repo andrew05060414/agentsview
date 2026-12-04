@@ -1939,7 +1939,8 @@ per-agent arrays, defaults, and environment variables above. AgentsView
 deduplicates equivalent roots, using the structured entry's `machine` key when
 it duplicates a shorthand root. For a remote root, pass the peer's ID from
 `telemetry-install-id`. For a local root, omit `machine` to use this
-installation's ID, and remove `machine` from any existing local source that sets
+installation's ID, or `reporting_machine_id` when it is set (see
+[reporting export](/docs/reporting-export/)), and remove `machine` from any existing local source that sets
 it to a hostname. Source keys are used literally, so filter aliases and display
 labels do not make a source local.
 
@@ -2581,7 +2582,11 @@ kinds = [] # Kinds to file automatically; empty means all that can be filed.
 min_sessions = 2 # File only patterns seen in at least this many sessions.
 ```
 
-Restart the daemon after changing this setting. When enabled:
+Restart the daemon after changing this setting. On a server that can restart
+itself, you can instead choose **Turn on** on the empty **Friction Log** page,
+which sets `enabled = true` and restarts AgentsView. Edit `config.toml` when
+the server cannot restart itself. A read-only or usage-only archive cannot
+build digests either way. When enabled:
 
 - Sync stays as fast as with review off: sync marks changed sessions for review,
   and the daemon reviews them in the background afterward.

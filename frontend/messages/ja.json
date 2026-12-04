@@ -104,6 +104,8 @@
   "status_bar_writes_paused": "アーカイブの変更は一時停止中です。",
   "status_bar_archive_rebuilding": "アーカイブの結果が古い可能性があります。再構築が完了するまで変更は一時停止されています。",
   "status_bar_archive_stale_rebuild": "アーカイブの結果が古い可能性があります。クリックして再構築します。",
+  "status_bar_remote_sync_failed": "{host}: {reason}、最終同期 {time}",
+  "status_bar_remote_sync_failed_never": "{host}: {reason}、未同期",
   "status_bar_sync_failed": "同期に失敗しました",
   "status_bar_sessions": [
     {
@@ -3214,7 +3216,9 @@
   "friction_kind_interruption": "中断",
   "friction_kind_diagnostic": "診断",
   "friction_disabled_title": "このサーバーではフリクションログがオフです",
-  "friction_disabled_hint": "このサーバーはダイジェストを作成しません。config.toml で [friction] enabled = true を設定し、デーモンを再起動してください。読み取り専用のアーカイブではダイジェストを作成できません。",
+  "friction_disabled_hint": "この AgentsView サーバーでは、このページからフリクションログをオンにできません。",
+  "friction_enable_hint": "フリクションログは毎日のセッションから修正、ツールエラー、回避策を見つけます。オンにすると AgentsView が再起動します。",
+  "friction_turn_on": "オンにする",
   "friction_markdown_title": "Markdown",
   "friction_markdown_show": "Markdown を表示",
   "friction_markdown_copy": "Markdown をコピー",

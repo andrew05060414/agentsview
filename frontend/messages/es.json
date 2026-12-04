@@ -106,6 +106,8 @@
   "status_bar_writes_paused": "Los cambios en el archivo están en pausa.",
   "status_bar_archive_rebuilding": "Los resultados del archivo pueden estar desactualizados. Los cambios están pausados hasta que termine la reconstrucción.",
   "status_bar_archive_stale_rebuild": "Los resultados del archivo pueden estar desactualizados. Haz clic para reconstruir.",
+  "status_bar_remote_sync_failed": "{host}: {reason}, última sincronización {time}",
+  "status_bar_remote_sync_failed_never": "{host}: {reason}, nunca sincronizado",
   "status_bar_sync_failed": "La sincronización falló",
   "status_bar_sessions": [
     {
@@ -3291,7 +3293,9 @@
   "friction_kind_interruption": "Interrupción",
   "friction_kind_diagnostic": "Diagnóstico",
   "friction_disabled_title": "El registro de fricción está desactivado en este servidor",
-  "friction_disabled_hint": "Este servidor no genera resúmenes. Configura [friction] enabled = true en config.toml y reinicia el daemon. Un archivo de solo lectura no puede generar resúmenes.",
+  "friction_disabled_hint": "Este servidor de AgentsView no puede activar el registro de fricción desde esta página.",
+  "friction_enable_hint": "El registro de fricción revisa las sesiones de cada día en busca de correcciones, errores de herramientas y soluciones alternativas. Activarlo reinicia AgentsView.",
+  "friction_turn_on": "Activar",
   "friction_markdown_title": "Markdown",
   "friction_markdown_show": "Mostrar Markdown",
   "friction_markdown_copy": "Copiar Markdown",

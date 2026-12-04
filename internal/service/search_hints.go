@@ -437,7 +437,7 @@ func systemHints(ctx context.Context, svc SessionService, req ContentSearchReque
 		return nil
 	}
 	retry := req
-	retry.ExcludeSystem, retry.Context = false, 0
+	retry.ExcludeSystem, retry.DialogueOnly, retry.Context = false, false, 0
 	page, err := svc.SearchContent(ctx, retry)
 	if err != nil {
 		return nil

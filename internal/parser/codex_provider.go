@@ -753,9 +753,15 @@ func (p *codexProvider) Parse(
 // digest covering the snapshot, and a retry reason when an explicit fork
 // parent could not be resolved. The cursor, hash state, and anchor digest
 // are empty when the snapshot does not end at a safe resume boundary.
+//
+// Pass the caller's long-lived Codex provider. Fork parses list the Codex
+// thread directories into its factory's cache, and the sync batch keeps every
+// cache it sees until the batch ends, so a new provider per parse would keep
+// one inventory of the whole archive per fork.
 func ParseCodexSessionStreaming(
 	ctx context.Context,
-	cfg ProviderConfig,
+	provider Provider,
+	machine string,
 	source SourceRef,
 	sink CodexSessionSink,
 ) (*ParsedSession, []ParsedMessage, []byte, []byte, string, string, error) {
@@ -763,13 +769,8 @@ func ParseCodexSessionStreaming(
 	if _, materialized := source.Opaque.(MaterializedFileSource); materialized {
 		ctx = context.WithValue(ctx, codexThreadInventoryContextKey{}, (*codexThreadInventoryBatch)(nil))
 	}
-	provider, ok := NewProvider(AgentCodex, cfg)
-	if !ok {
-		return nil, nil, nil, nil, "", "",
-			errors.New("constructing codex provider")
-	}
 	cp, ok := provider.(*codexProvider)
-	if !ok {
+	if !ok || cp.spec.agent != AgentCodex {
 		return nil, nil, nil, nil, "", "",
 			fmt.Errorf("unexpected codex provider type %T", provider)
 	}
@@ -785,7 +786,7 @@ func ParseCodexSessionStreaming(
 	defer snapshot.Close()
 	sess, msgs, cursor, safe, hashState, anchorDigest, retryReason, err := cp.parseCodexSessionSnapshotStreaming(
 		ctx, path,
-		firstNonEmptyJSONLString("", cfg.Machine),
+		firstNonEmptyJSONLString(machine, cp.Config.Machine),
 		false, *snapshot, sink,
 	)
 	if err != nil {
@@ -822,13 +823,13 @@ func (p *codexProvider) ParseIncremental(
 			errors.New("codex source path unavailable")
 	}
 	if req.Offset < 0 || req.Fingerprint.Size < req.Offset {
-		return IncrementalOutcome{ForceReplace: true},
+		return IncrementalOutcome{ForceReplace: true, FullParseReason: "file truncated"},
 			IncrementalNeedsFullParse, nil
 	}
 	if isCompressedCodexRolloutPath(path) {
 		// A compressed rollout has no byte offsets the stored session could
 		// resume from: it is parsed in full and replaces the stored rows.
-		return IncrementalOutcome{ForceReplace: true},
+		return IncrementalOutcome{ForceReplace: true, FullParseReason: "compressed transcript"},
 			IncrementalNeedsFullParse, nil
 	}
 	f, err := os.Open(path)
@@ -844,7 +845,7 @@ func (p *codexProvider) ParseIncremental(
 	if (req.Fingerprint.Inode != 0 && req.Fingerprint.Inode != inode) ||
 		(req.Fingerprint.Device != 0 && req.Fingerprint.Device != device) ||
 		info.Size() < req.Fingerprint.Size {
-		return IncrementalOutcome{ForceReplace: true},
+		return IncrementalOutcome{ForceReplace: true, FullParseReason: "file replaced or shrank"},
 			IncrementalNeedsFullParse, nil
 	}
 	safe, err := codexSafeResumeOffsetFile(f, req.Offset)
@@ -852,7 +853,7 @@ func (p *codexProvider) ParseIncremental(
 		return IncrementalOutcome{}, IncrementalNeedsFullParse, err
 	}
 	if !safe {
-		return IncrementalOutcome{ForceReplace: true},
+		return IncrementalOutcome{ForceReplace: true, FullParseReason: "unsafe resume offset"},
 			IncrementalNeedsFullParse, nil
 	}
 	if req.Fingerprint.Size == req.Offset {
@@ -865,7 +866,7 @@ func (p *codexProvider) ParseIncremental(
 		if err := seed.UnmarshalBinary(req.Seed); err != nil {
 			// A persisted cursor the current binary cannot decode must not
 			// resume; rebuild the transcript authoritatively.
-			return IncrementalOutcome{ForceReplace: true},
+			return IncrementalOutcome{ForceReplace: true, FullParseReason: "unreadable checkpoint"},
 				IncrementalNeedsFullParse, nil
 		}
 		result, err = p.parseSessionFromCheckpoint(ctx,
@@ -893,7 +894,7 @@ func (p *codexProvider) ParseIncremental(
 	}
 	if err != nil {
 		if IsIncrementalFullParseFallback(err) {
-			return IncrementalOutcome{ForceReplace: true},
+			return IncrementalOutcome{ForceReplace: true, FullParseReason: FullParseReason(err)},
 				IncrementalNeedsFullParse, nil
 		}
 		return IncrementalOutcome{}, IncrementalNeedsFullParse, err
@@ -902,7 +903,7 @@ func (p *codexProvider) ParseIncremental(
 		// The stored session has no genuine first prompt yet, so appending this
 		// tail would leave its persisted FirstMessage preview stale. A full parse
 		// can rebuild both the messages and the session summary atomically.
-		return IncrementalOutcome{ForceReplace: true},
+		return IncrementalOutcome{ForceReplace: true, FullParseReason: "first real prompt"},
 			IncrementalNeedsFullParse, nil
 	}
 	p.cursorCache.Put(

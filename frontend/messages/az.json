@@ -106,6 +106,8 @@
   "status_bar_writes_paused": "Arxivdə dəyişikliklər dayandırılıb.",
   "status_bar_archive_rebuilding": "Arxiv nəticələri köhnəlmiş ola bilər. Yenidən qurma bitənədək dəyişikliklər dayandırılıb.",
   "status_bar_archive_stale_rebuild": "Arxiv nəticələri köhnəlmiş ola bilər. Yenidən qurmaq üçün klikləyin.",
+  "status_bar_remote_sync_failed": "{host}: {reason}, son sinxronizasiya {time}",
+  "status_bar_remote_sync_failed_never": "{host}: {reason}, heç vaxt sinxronizasiya edilməyib",
   "status_bar_sync_failed": "Sinxronizasiya uğursuz oldu",
   "status_bar_sessions": [
     {
@@ -3254,7 +3256,9 @@
   "friction_kind_interruption": "Kəsinti",
   "friction_kind_diagnostic": "Diaqnostika",
   "friction_disabled_title": "Bu serverdə sürtünmə jurnalı söndürülüb",
-  "friction_disabled_hint": "Bu server xülasələr yaratmır. config.toml faylında [friction] enabled = true təyin edin və daemonu yenidən başladın. Yalnız oxunan arxiv xülasə yarada bilməz.",
+  "friction_disabled_hint": "Bu AgentsView serveri sürtünmə jurnalını bu səhifədən aça bilmir.",
+  "friction_enable_hint": "Sürtünmə jurnalı hər günün sessiyalarında düzəlişləri, alət xətalarını və yan yolları yoxlayır. Onu açmaq AgentsView-u yenidən başladır.",
+  "friction_turn_on": "Aç",
   "friction_markdown_title": "Markdown",
   "friction_markdown_show": "Markdown-u göstər",
   "friction_markdown_copy": "Markdown-u kopyala",
