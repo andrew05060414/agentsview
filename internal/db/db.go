@@ -748,13 +748,26 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // dialogue without leaking thinking, tool renderings, or system rows.
 // Re-parse Antigravity sources in place; source and session identities are
 // unchanged.)
-const dataVersion = 203
+// (204: restore Codex usage-only row classifications.)
+// (205: protect escaped conversation usage keys from older writers.)
+// (206: retain recorded workspace cwd for remote and foreign-machine
+// Antigravity and Antigravity CLI sources while keeping local filesystem
+// project discovery disabled for remote roots. Re-parse Antigravity sources
+// in place; source and session identities are unchanged.)
+// (207: preserve Cursor conversation keys when exporting usage.)
+const (
+	codexUsageClassificationDataVersion = 204
+	dataVersion                         = 207
+)
 
 const archiveOnlyVersionBase = 1 << 20
 
 const tokenCoverageRepairStatsKey = "token_coverage_repair_v1"
 
 const toolCallFieldBackfillStatsKey = "tool_call_field_backfill_v1"
+
+// Bump this key when new work is added to deferred archive maintenance.
+const deferredMaintenanceStatsKey = "deferred_maintenance_v1"
 
 const (
 	walJournalSizeLimitBytes = 256 * 1024 * 1024
@@ -1885,7 +1898,6 @@ func open(
 		if options.deferRepositoryProjectRepair {
 			if options.deferMaintenance {
 				d.deferredRepositoryProjects.Store(true)
-				d.deferredMaintenancePending.Store(true)
 			}
 		} else if err := d.migrateRepositoryProjects(ctx, progress); err != nil {
 			return closeOnError(fmt.Errorf("repairing repository project names: %w", err))
@@ -2195,6 +2207,7 @@ var exportIdentityColumnMigrations = []schemaColumnMigration{
 	{"cursor_usage_events", "account_user_id", "ALTER TABLE cursor_usage_events ADD COLUMN account_user_id TEXT NOT NULL DEFAULT ''"},
 	{"cursor_usage_events", "account_polled_at", "ALTER TABLE cursor_usage_events ADD COLUMN account_polled_at TEXT NOT NULL DEFAULT ''"},
 	{"cursor_usage_events", "conversation_id", "ALTER TABLE cursor_usage_events ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''"},
+	{"cursor_usage_events", "cache_source_id", "ALTER TABLE cursor_usage_events ADD COLUMN cache_source_id INTEGER"},
 	{"project_identity_observations", "session_id", "ALTER TABLE project_identity_observations ADD COLUMN session_id TEXT NOT NULL DEFAULT ''"},
 	{"project_identity_observations", "source_archive_id", "ALTER TABLE project_identity_observations ADD COLUMN source_archive_id TEXT NOT NULL DEFAULT ''"},
 	{"project_identity_observations", "source_archive_salt", "ALTER TABLE project_identity_observations ADD COLUMN source_archive_salt TEXT NOT NULL DEFAULT ''"},
@@ -2618,7 +2631,7 @@ func checkReadOnlySchemaCompatibility(ctx context.Context, conn *sql.DB) error {
 			}
 		}
 	}
-	for _, column := range []string{"agent", "account_user_id", "account_polled_at", "conversation_id"} {
+	for _, column := range []string{"agent", "account_user_id", "account_polled_at", "conversation_id", "cache_source_id"} {
 		var missing bool
 		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cursor_usage_events') AND NOT EXISTS(SELECT 1 FROM pragma_table_info('cursor_usage_events') WHERE name = ?)`, column).Scan(&missing); err != nil {
 			return fmt.Errorf("checking account usage schema: %w", err)
@@ -2876,6 +2889,7 @@ func schemaColumnMigrations() []schemaColumnMigration {
 		{"cursor_usage_events", "account_user_id", "ALTER TABLE cursor_usage_events ADD COLUMN account_user_id TEXT NOT NULL DEFAULT ''"},
 		{"cursor_usage_events", "account_polled_at", "ALTER TABLE cursor_usage_events ADD COLUMN account_polled_at TEXT NOT NULL DEFAULT ''"},
 		{"cursor_usage_events", "conversation_id", "ALTER TABLE cursor_usage_events ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''"},
+		{"cursor_usage_events", "cache_source_id", "ALTER TABLE cursor_usage_events ADD COLUMN cache_source_id INTEGER"},
 		{"sessions", "account", "ALTER TABLE sessions ADD COLUMN account TEXT NOT NULL DEFAULT ''"},
 		{"sessions", "usage_generation", "ALTER TABLE sessions ADD COLUMN usage_generation TEXT;" +
 			" UPDATE sessions SET usage_generation=lower(hex(randomblob(8)))"},
@@ -3912,7 +3926,6 @@ func (db *DB) migrateColumns(ctx context.Context, progress OpenProgressFunc, def
 		if err := ensureUsageIndexesLocked(ctx, w); err != nil {
 			return err
 		}
-		db.deferredMaintenancePending.Store(true)
 	} else {
 		if err := db.createPartialIndexesLocked(ctx, w); err != nil {
 			return err
@@ -3955,7 +3968,7 @@ func (db *DB) migrateColumns(ctx context.Context, progress OpenProgressFunc, def
 	if err := scopeLegacyDevinSourceUUIDsLocked(ctx, w); err != nil {
 		return err
 	}
-	if err := ensureConversationSchemaOptionsLocked(ctx, w, deferWork); err != nil {
+	if err := ensureConversationSchemaOptionsLocked(ctx, w, deferWork, db.usageOnlyStorage()); err != nil {
 		return err
 	}
 
@@ -4129,6 +4142,11 @@ func (db *DB) migrateColumns(ctx context.Context, progress OpenProgressFunc, def
 		return err
 	}
 	if deferWork {
+		needed, err := db.deferredMaintenanceNeededLocked(ctx, w)
+		if err != nil {
+			return err
+		}
+		db.deferredMaintenancePending.Store(needed)
 		return nil
 	}
 	if err := requeueInvalidArtifactPublicationsLocked(ctx, w); err != nil {
@@ -4139,16 +4157,15 @@ func (db *DB) migrateColumns(ctx context.Context, progress OpenProgressFunc, def
 	if err != nil {
 		return err
 	}
-	if !runRepair {
-		return nil
+	if runRepair {
+		if err := db.backfillTokenCoverageFlagsLocked(ctx, w); err != nil {
+			return err
+		}
+		if err := db.markTokenCoverageRepairDoneLocked(ctx, w); err != nil {
+			return err
+		}
 	}
-	if err := db.backfillTokenCoverageFlagsLocked(ctx, w); err != nil {
-		return err
-	}
-	if err := db.markTokenCoverageRepairDoneLocked(ctx, w); err != nil {
-		return err
-	}
-	return nil
+	return db.markDeferredMaintenanceDoneLocked(ctx, w)
 }
 
 const modelPricingBandsSchemaSQL = `
@@ -5150,6 +5167,23 @@ func loadAutomatedSignalRefreshesTx(
 	return updates, nil
 }
 
+func (db *DB) deferredMaintenanceNeededLocked(ctx context.Context, w *writerHandle) (bool, error) {
+	var needed bool
+	if err := w.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM stats WHERE key = ? AND value = 1) OR EXISTS (SELECT 1 FROM stats WHERE key = ?) OR EXISTS (SELECT 1 FROM archive_metadata WHERE key IN (?, ?)) OR NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_cursor_usage_events_account_time') OR NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_cursor_usage_events_cache_source')`,
+		deferredMaintenanceStatsKey, dialogueDedupeCursorKey, conversationVisibleBackfillPendingKey, conversationUsageKeyBackfillPendingKey).Scan(&needed); err != nil {
+		return false, fmt.Errorf("probing deferred maintenance: %w", err)
+	}
+	return needed, nil
+}
+
+func (db *DB) markDeferredMaintenanceDoneLocked(ctx context.Context, w *writerHandle) error {
+	if _, err := w.Exec(ctx, `INSERT INTO stats (key, value) VALUES (?, 1)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, deferredMaintenanceStatsKey); err != nil {
+		return fmt.Errorf("storing deferred maintenance marker: %w", err)
+	}
+	return nil
+}
+
 func (db *DB) shouldRunTokenCoverageRepairLocked(ctx context.Context,
 	w *writerHandle,
 ) (bool, error) {
@@ -5988,7 +6022,7 @@ func (db *DB) setDataVersionWithOptions(ctx context.Context, deferPRLinksBackfil
 		if err := db.upgradePRLinksOptionsTx(ctx, tx, deferPRLinksBackfill); err != nil {
 			return err
 		}
-		return advanceDataVersion(ctx, tx, dataVersion)
+		return advanceDataVersionForArchive(ctx, tx, dataVersion, db.usageOnlyStorage())
 	})
 }
 

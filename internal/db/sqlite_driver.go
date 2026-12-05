@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/mattn/go-sqlite3"
+
+	corerecall "go.kenn.io/agentsview/internal/recall"
 )
 
 const (
@@ -114,6 +116,9 @@ func (db *DB) openReader(path string) *sql.DB {
 }
 
 func configureSQLiteConnection(conn *sqlite3.SQLiteConn) error {
+	if err := conn.RegisterFunc("agentsview_transcript_may_contain", transcriptMayContain, false); err != nil {
+		return err
+	}
 	if err := conn.RegisterFunc("agentsview_local_date", func(message, session, zone string) string {
 		_, date, _ := (AnalyticsFilter{Timezone: zone}).ResolveSkillRowTime(message, session)
 		return date
@@ -152,6 +157,9 @@ func configureSQLiteConnection(conn *sqlite3.SQLiteConn) error {
 		return err
 	}
 	if err := conn.RegisterFunc("agentsview_phrase_match", phraseMatch, true); err != nil {
+		return err
+	}
+	if err := conn.RegisterFunc("agentsview_recall_has_token", corerecall.HasToken, true); err != nil {
 		return err
 	}
 	if err := conn.RegisterFunc("agentsview_top_session_started_order", func(raw string) string {

@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,7 +18,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -1425,70 +1423,46 @@ func TestStartRemoteHostSync_EmitsAfterSuccess(t *testing.T) {
 	})
 }
 
-func TestRemoteHostSyncFuncSerializesWithEngineExclusiveLock(t *testing.T) {
+func TestRemoteHostSyncFuncAllowsLocalWorkDuringFetch(t *testing.T) {
 	database := dbtest.OpenTestDB(t)
-	engine := agentsync.NewEngine(t.Context(), database, agentsync.EngineConfig{
-		AgentDirs: map[parser.AgentType][]string{},
-		Machine:   "local",
-	})
-
-	remoteEntered := make(chan struct{})
-	releaseRemote := make(chan struct{})
-	syncFn := remoteHostSyncFunc(
-		t.Context(),
-		config.Config{},
-		database,
-		engine,
-		config.RemoteHost{Host: "test-host"},
-		func(
-			context.Context, config.Config, *db.DB, config.RemoteHost, bool,
-		) (remotesync.SyncStats, error) {
-			close(remoteEntered)
-			<-releaseRemote
+	engine := agentsync.NewEngine(t.Context(), database, agentsync.EngineConfig{Machine: "local"})
+	t.Cleanup(engine.Close)
+	entered, release := make(chan struct{}), make(chan struct{})
+	syncFn := remoteHostSyncFunc(t.Context(), config.Config{}, database, engine,
+		config.RemoteHost{Host: "test-host", Transport: config.RemoteTransportHTTP},
+		func(context.Context, config.Config, *db.DB, config.RemoteHost, bool) (remotesync.SyncStats, error) {
+			close(entered)
+			<-release
 			return remotesync.SyncStats{}, nil
-		},
-	)
-
-	syncErr := make(chan error, 1)
-	go func() {
-		_, err := syncFn()
-		syncErr <- err
-	}()
-
+		})
+	done := make(chan error, 1)
+	go func() { _, err := syncFn(); done <- err }()
 	select {
-	case <-remoteEntered:
-	case <-time.After(time.Second):
-		require.FailNow(t, "remote sync did not enter")
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		close(release)
+		require.FailNow(t, "remote fetch did not start")
 	}
-
-	exclusiveEntered := make(chan struct{})
-	exclusiveErr := make(chan error, 1)
+	localDone := make(chan error, 1)
 	go func() {
-		exclusiveErr <- engine.RunExclusive(func() error {
-			close(exclusiveEntered)
-			return nil
+		localDone <- engine.RunExclusive(func() error {
+			_, err := database.InsertInsight(t.Context(), db.Insight{Type: "daily_activity", DateFrom: "2025-01-15", DateTo: "2025-01-15", Agent: "claude", Content: "summary"})
+			return err
 		})
 	}()
-
 	select {
-	case <-exclusiveEntered:
-		assert.Fail(t, "exclusive operation overlapped scheduled remote sync")
-	case <-time.After(50 * time.Millisecond): //nolint:kennlint // deadlinetest: absence check; the held remote sync keeps the exclusive operation out
-	}
-
-	close(releaseRemote)
-
-	select {
-	case err := <-syncErr:
+	case err := <-localDone:
 		require.NoError(t, err)
-	case <-time.After(time.Second):
-		require.FailNow(t, "scheduled remote sync did not finish")
+	case <-time.After(10 * time.Second):
+		close(release)
+		require.FailNow(t, "local work blocked during fetch")
 	}
+	close(release)
 	select {
-	case err := <-exclusiveErr:
+	case err := <-done:
 		require.NoError(t, err)
-	case <-time.After(time.Second):
-		require.FailNow(t, "exclusive operation did not finish")
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "remote sync did not finish")
 	}
 }
 
@@ -1505,8 +1479,16 @@ func (r *scheduledLockOrderRunner) RunExclusive(work func() error) error {
 	return work()
 }
 
+func (r *scheduledLockOrderRunner) HoldExclusiveCtx(ctx context.Context) (func(), error) {
+	if r.held {
+		return nil, errors.New("engine lock acquired recursively")
+	}
+	r.held = true
+	return func() { r.held = false }, nil
+}
+
 type scheduledLockOrderCleanupError struct {
-	runner  remoteSyncExclusiveRunner
+	runner  *scheduledLockOrderRunner
 	retries int
 }
 
@@ -1535,8 +1517,14 @@ func TestRemoteHostSyncFuncAcquiresHTTPCleanupBeforeEngine(t *testing.T) {
 	originalHTTP := runRemoteHostSync
 	httpCalls := 0
 	runRemoteHostSync = func(
-		context.Context, config.Config, *db.DB, config.RemoteHost, bool,
+		ctx context.Context, _ config.Config, _ *db.DB, _ config.RemoteHost, _ bool,
 	) (remotesync.SyncStats, error) {
+		release, err := agentsync.HoldWriteTurn(ctx)
+		if err != nil {
+			return remotesync.SyncStats{}, err
+		}
+		defer release()
+		assert.True(t, runner.held)
 		httpCalls++
 		return remotesync.SyncStats{SessionsSynced: 1}, nil
 	}
@@ -3309,10 +3297,13 @@ func TestOpenReadOnlyDBRejectsStaleArchive(t *testing.T) {
 	for _, tc := range []struct {
 		name                           string
 		allowScoped, promoted, wantErr bool
+		version                        int
 	}{
-		{"strict promoted", false, true, true},
-		{"scoped unpromoted", true, false, true},
-		{"scoped promoted", true, true, false},
+		{"strict promoted", false, true, true, 0},
+		{"scoped unpromoted version 188", true, false, true, scopedUpgradeFixtureVersion},
+		{"scoped unpromoted version 204", true, false, true, db.CurrentDataVersion() - 3},
+		{"scoped unpromoted version 206", true, false, false, db.CurrentDataVersion() - 1},
+		{"scoped promoted", true, true, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "sessions.db")
@@ -3323,7 +3314,7 @@ func TestOpenReadOnlyDBRejectsStaleArchive(t *testing.T) {
 			} else {
 				raw, err := sql.Open("sqlite3", path)
 				require.NoError(t, err)
-				_, err = raw.ExecContext(t.Context(), fmt.Sprintf("PRAGMA user_version = %d", db.CurrentDataVersion()-1))
+				_, err = raw.ExecContext(t.Context(), fmt.Sprintf("PRAGMA user_version = %d", tc.version))
 				require.NoError(t, err)
 				require.NoError(t, raw.Close())
 			}
@@ -3984,22 +3975,22 @@ func TestSyncWatchBatchReportsClassifiedReconciliationRetryScope(t *testing.T) {
 // The serve daemon installs its default soft memory limit only when the
 // operator has not set GOMEMLIMIT themselves.
 func TestApplyServeMemoryLimit(t *testing.T) {
-	prev := debug.SetMemoryLimit(-1)
-	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
-
 	t.Run("sets the default when GOMEMLIMIT is unset", func(t *testing.T) {
 		t.Setenv("GOMEMLIMIT", "")
-		debug.SetMemoryLimit(math.MaxInt64)
-		applyServeMemoryLimit()
-		assert.Equal(t, int64(serveMemoryLimitBytes),
-			debug.SetMemoryLimit(-1))
+		var limits []int64
+		applyServeMemoryLimit(func(limit int64) int64 {
+			limits = append(limits, limit)
+			return 0
+		})
+		assert.Equal(t, []int64{serveMemoryLimitBytes}, limits)
 	})
 
 	t.Run("respects an operator override", func(t *testing.T) {
 		t.Setenv("GOMEMLIMIT", "1GiB")
-		debug.SetMemoryLimit(math.MaxInt64)
-		applyServeMemoryLimit()
-		assert.Equal(t, int64(math.MaxInt64), debug.SetMemoryLimit(-1))
+		applyServeMemoryLimit(func(int64) int64 {
+			assert.Fail(t, "an operator GOMEMLIMIT must leave the limit alone")
+			return 0
+		})
 	})
 }
 

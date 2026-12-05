@@ -1,10 +1,16 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.kenn.io/agentsview/internal/parser"
@@ -93,12 +99,126 @@ var dataVersionScopes = map[int][]parser.AgentType{
 	201: {parser.AgentCodex, parser.AgentTraeX, parser.AgentAugureCode, parser.AgentInterpreter},
 	202: {parser.AgentClaude, parser.AgentCodex},
 	203: {parser.AgentAntigravity, parser.AgentAntigravityCLI},
+	204: {parser.AgentCodex, parser.AgentTraeX, parser.AgentAugureCode, parser.AgentInterpreter},
+	205: {}, // Stored usage keys need no source reparse.
+	206: {parser.AgentAntigravity, parser.AgentAntigravityCLI},
+	207: {}, // Older binaries export Cursor conversation keys whole; nothing to reparse.
 }
 
 // dataVersionSessionScopes optionally narrows a scoped version to sessions
-// matching a SQL condition over stored rows. A regression test must prove that
-// sessions outside the condition cannot change.
+// matching a SQL condition. A regression test must prove that sessions outside
+// the condition cannot change. transcriptContains only narrows supported
+// single-file sources; sources with other parser inputs stay eligible to reparse.
 var dataVersionSessionScopes = map[int]string{}
+
+// dataVersionUsageOnlyScopes limits projection upgrades to usage-only archives.
+var dataVersionUsageOnlyScopes = map[int]bool{codexUsageClassificationDataVersion: true}
+
+// transcriptContains matches raw transcript bytes. Use plain ASCII without JSON
+// escape characters, and test any encoded forms a provider may write.
+func transcriptContains(text string) string {
+	return "agentsview_transcript_may_contain(COALESCE(agent, ''), COALESCE(file_path, ''), CAST(x'" + hex.EncodeToString([]byte(text)) + "' AS TEXT))"
+}
+
+// transcriptMayContain returns false only after reading a plain file to EOF.
+func transcriptMayContain(agent, path, text string) bool {
+	agentType := parser.AgentType(agent)
+	if exts, ok := plainTranscripts[agentType]; !ok || !slices.Contains(exts, filepath.Ext(path)) {
+		return true
+	}
+	// Codex titles and run labels can come from sidecars outside the transcript.
+	// Keep the session eligible whenever those path-derived inputs are present.
+	if agentType == parser.AgentCodex && !codexSupplementaryInputsAbsent(path) {
+		return true
+	}
+	// Pi subagent runs and Claude subagents may draw from other transcripts.
+	if agentType == parser.AgentPi && filepath.Base(path) == "session.jsonl" ||
+		agentType == parser.AgentClaude && strings.HasPrefix(filepath.Base(path), "agent-") {
+		return true
+	}
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+		return true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	needle := []byte(text)
+	maxNeedleLen := len(needle)
+	for _, marker := range transcriptDependencyMarkers[agentType] {
+		maxNeedleLen = max(maxNeedleLen, len(marker))
+	}
+	readSize := 32*1024 + maxNeedleLen
+	overlap := max(0, 6*maxNeedleLen-1)
+	buf := make([]byte, readSize+overlap)
+	kept := 0
+	for {
+		n, err := f.Read(buf[kept : kept+readSize])
+		data := buf[:kept+n]
+		if bytes.Contains(data, needle) {
+			return true
+		}
+		decoded := decodeASCIIUnicodeEscapes(data)
+		for _, marker := range transcriptDependencyMarkers[agentType] {
+			if bytes.Contains(decoded, marker) {
+				return true
+			}
+		}
+		if err != nil {
+			return err != io.EOF
+		}
+		kept = min(len(data), overlap)
+		copy(buf, data[len(data)-kept:])
+	}
+}
+
+func codexSupplementaryInputsAbsent(path string) bool {
+	for _, inputPath := range parser.CodexSupplementaryInputPaths(path) {
+		if _, err := os.Stat(inputPath); err == nil || !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return true
+}
+
+// decodeASCIIUnicodeEscapes exposes dependency keys hidden by JSON's ASCII
+// Unicode escapes. Other bytes remain unchanged for the marker search.
+func decodeASCIIUnicodeEscapes(data []byte) []byte {
+	if !bytes.Contains(data, []byte(`\u`)) {
+		return data
+	}
+	decoded := make([]byte, 0, len(data))
+	for i := 0; i < len(data); i++ {
+		if i+6 <= len(data) && data[i] == '\\' && data[i+1] == 'u' {
+			value, err := strconv.ParseUint(string(data[i+2:i+6]), 16, 8)
+			if err == nil && value < 128 {
+				decoded = append(decoded, byte(value))
+				i += 5
+				continue
+			}
+		}
+		decoded = append(decoded, data[i])
+	}
+	return decoded
+}
+
+var transcriptDependencyMarkers = map[parser.AgentType][][]byte{
+	parser.AgentCodex:  {[]byte(`"forked_from_id"`), []byte(`"parent_thread_id"`)},
+	parser.AgentPi:     {[]byte(`"parentSession"`), []byte(`"branchedFrom"`)},
+	parser.AgentClaude: {[]byte(`"sessionKind"`), []byte(`"derived-from"`), []byte(`persisted-output`), []byte(`persistedOutputPath`)},
+}
+
+var plainTranscripts = map[parser.AgentType][]string{
+	parser.AgentCodex:       {".jsonl"},
+	parser.AgentPi:          {".jsonl"},
+	parser.AgentClaude:      {".jsonl"},
+	parser.AgentPoolside:    {".ndjson"},
+	parser.AgentGemini:      {".json", ".jsonl"},
+	parser.AgentAmp:         {".json"},
+	parser.AgentDeepSeekTUI: {".json"},
+	parser.AgentQwenPaw:     {".json"},
+}
 
 // firstScopedDataVersion is the oldest version that may be declared. Released
 // binaries treated every earlier version as a full rebuild, and their retry
@@ -244,6 +364,10 @@ func (db *DB) CompleteScopedUpgrade(ctx context.Context) error {
 }
 
 func advanceDataVersion(ctx context.Context, tx *sql.Tx, target int) error {
+	return advanceDataVersionForArchive(ctx, tx, target, false)
+}
+
+func advanceDataVersionForArchive(ctx context.Context, tx *sql.Tx, target int, usageOnly bool) error {
 	current, _, err := readUserVersion(ctx, tx)
 	if err != nil {
 		return fmt.Errorf("reading data version: %w", err)
@@ -253,6 +377,9 @@ func advanceDataVersion(ctx context.Context, tx *sql.Tx, target int) error {
 	if len(providers) > 0 {
 		var allAgents, cacheAgents []parser.AgentType
 		for version := current + 1; version <= target; version++ {
+			if dataVersionUsageOnlyScopes[version] && !usageOnly {
+				continue
+			}
 			_, hasCondition := dataVersionSessionScopes[version]
 			conditioned = conditioned || hasCondition
 			for _, provider := range dataVersionScopes[version] {
@@ -263,24 +390,26 @@ func advanceDataVersion(ctx context.Context, tx *sql.Tx, target int) error {
 				}
 			}
 		}
-		if err := invalidateAgentParseCaches(ctx, tx, "source_failures", "cache_key", allAgents); err != nil {
-			return err
-		}
-		if len(cacheAgents) > 0 {
-			if err := invalidateAgentParseCaches(ctx, tx, "skipped_files", "file_path", cacheAgents); err != nil {
+		if len(allAgents) > 0 {
+			if err := invalidateAgentParseCaches(ctx, tx, "source_failures", "cache_key", allAgents); err != nil {
 				return err
 			}
-		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO stats(key, value) VALUES (?, ?)
-			 ON CONFLICT(key) DO UPDATE SET value = max(value, excluded.value)`,
-			scopedUpgradePendingKey, target,
-		); err != nil {
-			return fmt.Errorf("recording pending scoped upgrade: %w", err)
+			if len(cacheAgents) > 0 {
+				if err := invalidateAgentParseCaches(ctx, tx, "skipped_files", "file_path", cacheAgents); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO stats(key, value) VALUES (?, ?)
+				 ON CONFLICT(key) DO UPDATE SET value = max(value, excluded.value)`,
+				scopedUpgradePendingKey, target,
+			); err != nil {
+				return fmt.Errorf("recording pending scoped upgrade: %w", err)
+			}
 		}
 	}
 	if providers != nil {
-		if err := promoteUnaffectedSessions(ctx, tx, current, target); err != nil {
+		if err := promoteUnaffectedSessions(ctx, tx, current, target, usageOnly); err != nil {
 			return err
 		}
 		if conditioned {
@@ -325,7 +454,7 @@ func invalidateStaleSkippedFiles(ctx context.Context, tx *sql.Tx, target int) er
 // promoteUnaffectedSessions stamps complete unaffected session rows with the
 // target version. Rows below the archive version are retry markers and stay
 // stale.
-func promoteUnaffectedSessions(ctx context.Context, tx *sql.Tx, current, target int) error {
+func promoteUnaffectedSessions(ctx context.Context, tx *sql.Tx, current, target int, usageOnly bool) error {
 	args := []any{target, current, target}
 	var affected []string
 	for version := current + 1; version <= target; version++ {
@@ -337,6 +466,9 @@ func promoteUnaffectedSessions(ctx context.Context, tx *sql.Tx, current, target 
 			args = append(args, string(agent))
 		}
 		clause := "agent IN (" + strings.TrimSuffix(strings.Repeat("?,", len(agents)), ",") + ")"
+		if dataVersionUsageOnlyScopes[version] && !usageOnly {
+			clause += " AND 0"
+		}
 		if condition, ok := dataVersionSessionScopes[version]; ok {
 			clause += " AND COALESCE((" + condition + "), 0)"
 		}

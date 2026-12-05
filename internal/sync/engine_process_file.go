@@ -38,9 +38,9 @@ type sourceMissingMember struct {
 
 type processResult struct {
 	fullParseReason string
-	// sourceBytes is the physical source size used to acquire the retention
-	// lease and to account this result against the pending write batch byte
-	// cap. Zero on lease-free skips.
+	// sourceBytes is the byte estimate used for the retention lease and pending
+	// write batch cap. Appends use bytes parsed; full parses and split reparses
+	// use the source estimate. Skips use zero.
 	sourceBytes               int64
 	sqliteContainerResultPath string
 	results                   []parser.ParseResult
@@ -1377,6 +1377,7 @@ func (e *Engine) processProviderFile(
 		stagedSink.database = e.db
 		stagedSink.idPrefix = e.idPrefix
 		stagedSink.disableSignals = e.disableSignalRecompute
+		stagedSink.afterStageEvent = e.codexStagedEventHook
 		stagedGCRelease = beginStagedColdSync()
 	}
 	admission := &providerResultAdmission{
@@ -1419,7 +1420,7 @@ func (e *Engine) processProviderFile(
 			)
 		}
 		outcome, err = stagedCodexParseOutcome(
-			ctx, provider, machine, source, fingerprint, stagedSink,
+			ctx, provider, machine, source, stagedSink,
 		)
 		if err == nil {
 			outcome, err = admission.admitAll(outcome)

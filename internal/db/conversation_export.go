@@ -29,6 +29,7 @@ var (
 )
 
 type ConversationExportOptions struct {
+	Locality   bool
 	TextMode   string
 	Checkpoint string
 	Cursor     string
@@ -47,6 +48,7 @@ type ConversationSession struct {
 }
 
 type ConversationChange struct {
+	Locality  string                  `json:"locality,omitempty"`
 	Session   *ConversationSession    `json:"session,omitempty"`
 	Type      string                  `json:"type"`
 	SessionID string                  `json:"session_id"`
@@ -165,20 +167,8 @@ func (db *DB) ExportConversationChanges(ctx context.Context, opts ConversationEx
 			return result, fmt.Errorf("%w: invalid conversation position", ErrInvalidCursor)
 		}
 	}
-	// The first export pays for the projection instead of every sync write.
-	// Only writable handles (embedders and tests) build it here; the CLI reads
-	// read-only and builds through the writer owner on
-	// ErrConversationInitializationRequired.
-	if !db.readOnly {
-		active, err := db.ConversationExportActive(ctx)
-		if err != nil {
-			return result, err
-		}
-		if !active {
-			if _, err := db.EnsureConversationExportInitialized(ctx); err != nil {
-				return result, err
-			}
-		}
+	if err := db.prepareConversationExport(ctx, mode); err != nil {
+		return result, err
 	}
 	tx, err := db.getReader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -286,6 +276,19 @@ func (db *DB) ExportConversationChanges(ctx context.Context, opts ConversationEx
 	if err := attachConversationToolSummaries(ctx, tx, result.Changes, time.Now().UTC(), opts.Repositories); err != nil {
 		return result, err
 	}
+	if opts.Locality {
+		ids := make([]string, 0, len(result.Changes))
+		for _, change := range result.Changes {
+			ids = append(ids, change.SessionID)
+		}
+		values, err := conversationLocalities(ctx, tx, db, result.ArchiveID, ids)
+		if err != nil {
+			return result, err
+		}
+		for i := range result.Changes {
+			result.Changes[i].Locality = values[result.Changes[i].SessionID]
+		}
+	}
 	position.Kind = "checkpoint"
 	if more {
 		position.Kind = "cursor"
@@ -304,6 +307,48 @@ func (db *DB) ExportConversationChanges(ctx context.Context, opts ConversationEx
 		return result, err
 	}
 	return result, nil
+}
+
+// prepareConversationExport builds the index on demand and asks read-only
+// callers to initialize a pending visible projection through the writer owner.
+func (db *DB) prepareConversationExport(ctx context.Context, mode string) error {
+	if db.readOnly {
+		if mode != "visible" {
+			return nil
+		}
+		pending, err := conversationVisiblePending(ctx, db.getReader())
+		if err == nil && pending {
+			err = ErrConversationInitializationRequired
+		}
+		return err
+	}
+	if mode != "visible" {
+		active, err := db.ConversationExportActive(ctx)
+		if err != nil || active {
+			return err
+		}
+	}
+	_, err := db.EnsureConversationExportInitialized(ctx)
+	return err
+}
+
+func conversationLocalities(ctx context.Context, tx *sql.Tx, db *DB, archiveID string, sessionIDs []string) (map[string]string, error) {
+	identities, err := loadMachineIdentities(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	values := make(map[string]string, len(sessionIDs))
+	for _, id := range sessionIDs {
+		values[id] = "unknown"
+	}
+	err = queryChunked(sessionIDs, func(chunk []string) error {
+		return readChangeStreamSessionMachinesTx(ctx, tx, chunk, func(id, machine, agent string, live bool) {
+			if live {
+				values[id] = identities.locality(agent, machine, archiveID, db.reportingMachine)
+			}
+		})
+	})
+	return values, err
 }
 
 func conversationArchiveIdentity(ctx context.Context, tx *sql.Tx) (string, string, error) {
@@ -350,6 +395,11 @@ func (db *DB) GetConversationMessage(ctx context.Context, opts ConversationMessa
 	}
 	if opts.Offset < 0 || opts.MaxBytes < utf8.UTFMax {
 		return result, errors.New("offset must be nonnegative and max bytes must be at least 4")
+	}
+	if mode == "visible" {
+		if err := db.prepareConversationExport(ctx, mode); err != nil {
+			return result, err
+		}
 	}
 	tx, err := db.getReader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -549,6 +599,11 @@ func reconcileConversationMessagesTx(tx transactionQueries, sessionID string, ms
 // of only the rows at or after fromOrdinal; rows below it are kept as
 // stored. The whole-session reconciler is the same call with no lower bound.
 func reconcileConversationRangeTx(tx transactionQueries, sessionID string, msgs []Message, replace, usageOnly bool, fromOrdinal int) error {
+	if replace {
+		if err := fillPendingConversationUsageKeysTx(tx, sessionID, fromOrdinal); err != nil {
+			return err
+		}
+	}
 	if replace && usageOnly {
 		// Usage storage omits messages and text, so its projection cannot prove
 		// deletion or changed identity. Preserve existing IDs as policy gaps;

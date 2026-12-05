@@ -122,16 +122,18 @@ func (hs RemoteSync) recordOutcome(ctx context.Context, err error) {
 	if err != nil {
 		summary = FailureSummary(err)
 	}
-	// The pass can finish with a deadline; record its outcome after that deadline.
-	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if recordErr := hs.DB.RecordRemoteSyncOutcome(recordCtx, hs.Host, time.Now(), summary); recordErr != nil {
+	// The write turn bounds the lock wait after the pass ends.
+	if recordErr := serialize(context.WithoutCancel(ctx), func() error {
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return hs.DB.RecordRemoteSyncOutcome(writeCtx, hs.Host, time.Now(), summary)
+	}); recordErr != nil {
 		log.Printf("remote sync status for %s: %v", hs.Host, recordErr)
 	}
 }
 
 func (hs RemoteSync) importRoot(
-	ctx context.Context, targets TargetSet, root string,
+	ctx context.Context, targets TargetSet, root string, originMetadata syncpkg.OriginMetadataProvider,
 ) (SyncStats, error) {
 	stats, err := Importer{
 		Host:                    hs.Host,
@@ -141,6 +143,7 @@ func (hs RemoteSync) importRoot(
 		DB:                      hs.DB,
 		BlockedResultCategories: hs.BlockedResultCategories,
 		Progress:                hs.Progress,
+		OriginMetadata:          originMetadata,
 	}.ImportExtracted(ctx, targets, root)
 	stats.FullReason = hs.FullReason
 	if stats.FullReason == "" {

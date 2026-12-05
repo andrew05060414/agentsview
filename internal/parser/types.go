@@ -1061,6 +1061,7 @@ var Registry = []AgentDef{
 			"conversations",
 			"implicit",
 			"brain",
+			"annotations",
 		},
 		FileBased: true,
 	},
@@ -1305,6 +1306,17 @@ var Registry = []AgentDef{
 		IDPrefix:          "muse:",
 		FileBased:         true,
 	},
+}
+
+// SessionIDCandidates returns the exact ID followed by registered agent prefixes.
+func SessionIDCandidates(raw string) []string {
+	ids := []string{raw}
+	for _, def := range Registry {
+		if def.IDPrefix != "" {
+			ids = append(ids, def.IDPrefix+raw)
+		}
+	}
+	return ids
 }
 
 // AgentByType returns the AgentDef for the given type.

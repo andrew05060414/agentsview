@@ -41,6 +41,7 @@ func newConversationChangesCommand() *cobra.Command {
 		Long: "List changed messages without their text. " +
 			"Continue a partial walk with the returned cursor; after the walk finishes, retain its checkpoint for the next changes walk. " +
 			"--cursor and --checkpoint are mutually exclusive. " +
+			"If the reporting identity changes, discard the cursor or checkpoint and restart from the beginning to refresh locality. " +
 			"Keep the text mode consistent with later message retrieval, and preserve reconciliation errors when the archive generation changes.",
 		Example: "  agentsview export conversations changes --text-mode stored --limit 100\n" +
 			"  agentsview export conversations changes --text-mode stored --limit 100 --checkpoint <checkpoint>",
@@ -66,6 +67,7 @@ func newConversationChangesCommand() *cobra.Command {
 	command.Flags().StringVar(&options.Checkpoint, "checkpoint", "", "Resume after a completed changes walk")
 	command.Flags().StringVar(&options.Cursor, "cursor", "", "Continue an unfinished changes walk")
 	command.Flags().IntVar(&options.Limit, "limit", db.MaxSessionLimit, "Maximum changes in this page")
+	command.Flags().BoolVar(&options.Locality, "include-locality", false, "Include each session's locality")
 	command.Flags().BoolVar(&options.ToolSummaries, "tool-summaries", false, "Also list a tool_summary change per session: calls, errors and measured time by tool category, and skills by name")
 	command.Flags().BoolVar(&options.Repositories, "repositories", false, "Include repositories in first-touch order (requires --tool-summaries)")
 	return command
@@ -90,12 +92,7 @@ func newConversationMessageCommand() *cobra.Command {
 				return errors.New("--offset must be non-negative and --max-bytes must be at least 4")
 			}
 			options.SessionID, options.MessageID = args[0], args[1]
-			database, err := openConversationExportDB(command)
-			if err != nil {
-				return err
-			}
-			defer database.Close()
-			result, err := database.GetConversationMessage(command.Context(), options)
+			result, err := exportConversationMessage(command, options)
 			if err != nil {
 				return writeConversationExportError(command, err)
 			}
@@ -148,10 +145,32 @@ func newConversationSessionCommand() *cobra.Command {
 	}
 	command.Flags().StringVar(&options.TextMode, "text-mode", "stored", "Text selection: stored or visible prose")
 	command.Flags().IntVar(&options.MaxBytes, "max-bytes", 64*1024, "Maximum bytes of message text per chunk record")
+	command.Flags().BoolVar(&options.Locality, "include-locality", false, "Include each session's locality")
 	command.Flags().BoolVar(&options.ToolSummaries, "tool-summaries", false, "Include the session's tool_summary record")
 	command.Flags().BoolVar(&options.Repositories, "repositories", false, "Include repositories in first-touch order (requires --tool-summaries)")
 	command.Flags().BoolVar(&options.RevealSecrets, "reveal", false, "Show full secret values (unredacted)")
 	return command
+}
+
+func exportConversationMessage(command *cobra.Command, options db.ConversationMessageOptions) (db.ConversationMessage, error) {
+	database, err := openConversationExportDB(command)
+	if err != nil {
+		return db.ConversationMessage{}, err
+	}
+	result, err := database.GetConversationMessage(command.Context(), options)
+	database.Close()
+	if !errors.Is(err, db.ErrConversationInitializationRequired) {
+		return result, err
+	}
+	if err := initializeConversationExport(command); err != nil {
+		return db.ConversationMessage{}, fmt.Errorf("initializing conversation export: %w", err)
+	}
+	database, err = openConversationExportDB(command)
+	if err != nil {
+		return db.ConversationMessage{}, err
+	}
+	defer database.Close()
+	return database.GetConversationMessage(command.Context(), options)
 }
 
 // exportConversationSession writes one session from the read-only archive,
@@ -264,6 +283,7 @@ func openConversationExportDB(command *cobra.Command) (*db.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open local archive: %w", err)
 	}
+	database.SetReportingMachine(appConfig.LocalSessionMachine())
 	return database, nil
 }
 
@@ -275,7 +295,8 @@ func writeConversationExportError(command *cobra.Command, cause error) error {
 	}{}
 	switch {
 	case errors.Is(cause, db.ErrConversationInitializationRequired):
-		return fmt.Errorf("%w; run `agentsview export conversations changes` first to build the conversation index", cause)
+		mode, _ := command.Flags().GetString("text-mode")
+		return fmt.Errorf("%w; run `agentsview export conversations changes --text-mode %s` first to prepare conversation text", cause, mode)
 	case errors.Is(cause, db.ErrConversationReconciliationRequired):
 		code, result.Error = sessionExportCursorResetExitCode, "reconciliation_required"
 		result.Message = "conversation checkpoint belongs to another archive generation or predates pruned deletions; reconcile from a new changes walk"

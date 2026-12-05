@@ -32,12 +32,13 @@ func (im Importer) ImportExtracted(
 	}
 	config.ArchiveContent = im.DB.ArchiveContent()
 	config.CompleteSourceMirror = im.completeSourceMirror
+	config.OriginMetadata = im.OriginMetadata
 
 	engine := syncpkg.NewEngine(ctx, im.DB, config)
 	defer engine.Close()
 
 	if !im.Full {
-		if err := loadImportSkipCache(ctx, im.DB, im.Host, engine, layout); err != nil {
+		if err := serialize(ctx, func() error { return loadImportSkipCache(ctx, im.DB, im.Host, engine, layout) }); err != nil {
 			return stats, err
 		}
 	}
@@ -58,7 +59,7 @@ func (im Importer) ImportExtracted(
 	stats.Failed = engineStats.Failed
 	stats.Deferred = engineStats.Deferred
 	stats.incomplete = !engineStats.ProcessingComplete()
-	if err := saveEngineSkipCache(ctx, im.DB, engine, layout.paths); err != nil {
+	if err := serialize(ctx, func() error { return saveEngineSkipCache(ctx, im.DB, engine, layout.paths) }); err != nil {
 		return stats, err
 	}
 	if err := ctx.Err(); err != nil {

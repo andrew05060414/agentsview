@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -28,6 +27,7 @@ import (
 	"go.kenn.io/agentsview/internal/signals"
 	"go.kenn.io/agentsview/internal/stringutil"
 	syncpkg "go.kenn.io/agentsview/internal/sync"
+	"go.kenn.io/kit/consolewindow"
 )
 
 func (s *Server) registerSessionRoutes() {
@@ -187,8 +187,11 @@ type resolveSessionIDsInput struct {
 }
 
 type resolveSessionIDsResponse struct {
-	IDs       []string `json:"ids"`
-	RawSuffix bool     `json:"raw_suffix,omitempty"`
+	IDs []string `json:"ids"`
+	// RawSuffix acknowledges a completed suffix lookup.
+	RawSuffix bool `json:"raw_suffix,omitempty"`
+	// Trashed distinguishes an exact trashed ID from an ordinary miss.
+	Trashed *bool `json:"trashed,omitempty"`
 }
 
 func (in *sessionFilterInput) listFilter() (service.ListFilter, error) {
@@ -358,7 +361,8 @@ func (s *Server) humaResolveSessionIDs(
 	} else {
 		ids, err = s.sessions.FindSessionIDsByPartial(ctx, in.Partial, in.Limit)
 	}
-	if err != nil {
+	trashed := in.RawSuffix && errors.Is(err, db.ErrSessionTrashed)
+	if err != nil && !trashed {
 		if handled := handleHumaContextError(err); handled != nil {
 			return nil, handled
 		}
@@ -367,9 +371,11 @@ func (s *Server) humaResolveSessionIDs(
 		}
 		return nil, serverError(err)
 	}
-	return &jsonOutput[resolveSessionIDsResponse]{
-		Body: resolveSessionIDsResponse{IDs: ids, RawSuffix: in.RawSuffix},
-	}, nil
+	response := resolveSessionIDsResponse{IDs: ids, RawSuffix: in.RawSuffix}
+	if in.RawSuffix {
+		response.Trashed = new(trashed)
+	}
+	return &jsonOutput[resolveSessionIDsResponse]{Body: response}, nil
 }
 
 func (s *Server) humaGetSession(
@@ -807,7 +813,7 @@ func (s *Server) humaSessionUsage(
 		return nil, err
 	}
 	candidates, resolveErr := s.sessions.FindSessionIDsByRawSuffix(ctx, in.ID, 5)
-	if resolveErr != nil {
+	if resolveErr != nil && !errors.Is(resolveErr, db.ErrSessionTrashed) {
 		return nil, sessionUsageQueryError(resolveErr)
 	}
 	switch len(candidates) {
@@ -1899,7 +1905,7 @@ func (s *Server) humaResumeSession(
 			return nil, err
 		}
 		// A resumed terminal belongs to the user and outlives this request.
-		proc := exec.CommandContext(context.WithoutCancel(ctx), termBin, termArgs...)
+		proc := consolewindow.CommandContext(context.WithoutCancel(ctx), termBin, termArgs...)
 		proc.Stdout = nil
 		proc.Stderr = nil
 		proc.Stdin = nil
@@ -2028,7 +2034,7 @@ func (s *Server) humaResumeSession(
 		return nil, err
 	}
 	// A resumed terminal belongs to the user and outlives this request.
-	proc := exec.CommandContext(context.WithoutCancel(ctx), termBin, termArgs...)
+	proc := consolewindow.CommandContext(context.WithoutCancel(ctx), termBin, termArgs...)
 	proc.Stdout = nil
 	proc.Stderr = nil
 	proc.Stdin = nil

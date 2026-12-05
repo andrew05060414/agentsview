@@ -1949,7 +1949,7 @@ func (c *Config) migrateJSONToTOML() error {
 		if err := toml.NewEncoder(&buf).Encode(m); err != nil {
 			return fmt.Errorf("encoding config.toml: %w", err)
 		}
-		if err := os.WriteFile(tomlPath, buf.Bytes(), 0o600); err != nil {
+		if err := writeConfigFileAtomically(tomlPath, buf.Bytes()); err != nil {
 			return fmt.Errorf("writing config.toml: %w", err)
 		}
 		if err := atomicfile.Replace(jsonPath, jsonPath+".bak"); err != nil {
@@ -2801,10 +2801,18 @@ func (c *Config) writeConfigMap(m map[string]any) error {
 	if err := toml.NewEncoder(&buf).Encode(m); err != nil {
 		return fmt.Errorf("marshaling config: %w", err)
 	}
-	if err := os.WriteFile(c.configPath(), buf.Bytes(), 0o600); err != nil {
+	if err := writeConfigFileAtomically(c.configPath(), buf.Bytes()); err != nil {
 		return fmt.Errorf("writing config: %w", err)
 	}
 	return nil
+}
+
+// writeConfigFileAtomically replaces the config so a failed write leaves the
+// old file intact. It writes through a symlinked config and keeps the
+// existing file's mode. Callers hold the config lock.
+func writeConfigFileAtomically(path string, data []byte) error {
+	return atomicfile.WriteFile(path, data,
+		atomicfile.WithFollowLink(), atomicfile.WithPreserveMode())
 }
 
 func (c *Config) withConfigLock(fn func() error) error {
@@ -4664,8 +4672,9 @@ func (c *Config) VectorExplicitlyDisabled() (bool, error) {
 	return ok && !enabled, nil
 }
 
-// SharedVectorSetup returns an in-memory setup when the current settings permit it.
-func (c *Config) SharedVectorSetup() (Config, bool, error) {
+// SharedVectorSetup returns an in-memory setup when the current settings
+// permit it: the named server when one is given, else the built-in server.
+func (c *Config) SharedVectorSetup(named *embedlocal.Server) (Config, bool, error) {
 	var candidate Config
 	eligible := false
 	err := c.withConfigLock(func() error {
@@ -4707,6 +4716,17 @@ func (c *Config) SharedVectorSetup() (Config, bool, error) {
 			if target.Config.URL != "" && target.Config.PushVectorsEnabled() {
 				return nil
 			}
+		}
+		if named != nil {
+			_, candidate, err = c.vectorEmbeddingsServerCandidate(named.URL, named.Model, named.Dimensions, "", "", false)
+			if err != nil {
+				return err
+			}
+			// The recorded dimensions may be below the model's default.
+			candidate.Vector.Embeddings.RequestDimensions = true
+			candidate.Vector.DBPath = c.Vector.DBPath
+			eligible = true
+			return nil
 		}
 		_, candidate, err = c.vectorSetupCandidate(nil)
 		if err != nil {
