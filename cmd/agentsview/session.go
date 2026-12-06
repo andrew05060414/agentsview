@@ -60,6 +60,7 @@ func newSessionCommand() *cobra.Command {
 		"Read session data from configured PostgreSQL",
 	)
 
+	cmd.AddCommand(newSessionMaterializeCommand())
 	cmd.AddCommand(newSessionGetCommand())
 	cmd.AddCommand(newSessionUsageCommand())
 	cmd.AddCommand(newSessionUsageBatchCommand())
@@ -126,6 +127,9 @@ func resolveService(
 			}
 		}
 		return newPGReadService(cmd.Context(), cfg, pgCfg)
+	}
+	if cfg.HostedRawMode() {
+		fmt.Fprintln(cmd.ErrOrStderr(), hostedLocalHistoryWarning)
 	}
 	tr, err := ensureTransportContext(cmd.Context(), &cfg, transportIntentRead, 0)
 	if err != nil {
@@ -196,6 +200,9 @@ func resolveWritableServiceWithIntent(
 	cfg, err := config.LoadPFlagsFor(cmd.Flags(), config.ScopeLocal)
 	if err != nil {
 		return nil, nil, fmt.Errorf("loading config: %w", err)
+	}
+	if cfg.HostedRawMode() {
+		return nil, nil, config.ErrHostedRawMode
 	}
 	var tr transport
 	if fresh {
