@@ -119,7 +119,7 @@ func TestSyncBrowserAdjacentFailures(t *testing.T) {
 					}
 					return fetch(ctx, path)
 				}
-				stats, err := tt.platform.Sync(t.Context(), d, wrapped, BrowserSyncOptions{}, nil)
+				stats, err := tt.platform.Sync(t.Context(), d, withoutAccount(wrapped), BrowserSyncOptions{}, nil)
 				if allFail {
 					require.Error(t, err)
 					assert.Len(t, calls, browserFailureLimit)
@@ -133,7 +133,7 @@ func TestSyncBrowserAdjacentFailures(t *testing.T) {
 				assert.Equal(t, 1, stats.Imported)
 				assert.Equal(t, 2, stats.Errors)
 				assert.Len(t, stats.Refusals, 2)
-				_, err = tt.platform.Sync(t.Context(), d, wrapped, BrowserSyncOptions{}, nil)
+				_, err = tt.platform.Sync(t.Context(), d, withoutAccount(wrapped), BrowserSyncOptions{}, nil)
 				require.NoError(t, err)
 				assert.Equal(t, 2, calls[ids[0]])
 				assert.Equal(t, 2, calls[ids[1]])

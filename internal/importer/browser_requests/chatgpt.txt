@@ -1,3 +1,4 @@
 /backend-api/conversations?offset={offset}&limit=50&order=updated&is_archived={archived}
 /backend-api/conversation/{conversation}
 /backend-api/me
+/backend-api/gizmos/{project}/conversations?cursor={cursor}&limit=20

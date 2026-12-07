@@ -1,7 +1,9 @@
 import { allowedPath } from "./paths.js";
 import { platforms } from "./platforms.js";
 
-// Covers message encoding and request shapes; bump both peers together.
+// Covers message encoding and request fields; bump both peers together.
+// Unknown platforms reply unsupported; unknown path shapes return
+// "Unsupported browser fetch path", which the server maps to a reload prompt.
 const version = 3;
 
 async function loadedTab(id) {

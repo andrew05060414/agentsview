@@ -1354,6 +1354,13 @@ func (db *DB) searchContentFTS(
 		}
 		return ContentSearchPage{}, errFTSUnavailable
 	}
+	if f.SessionID == "" {
+		release, err := db.acquireFTSLane(ctx)
+		if err != nil {
+			return ContentSearchPage{}, err
+		}
+		defer release()
+	}
 	if _, q, words := routeContentWords(f); words {
 		return db.searchContentWords(ctx, f, q, false)
 	}
@@ -2020,6 +2027,13 @@ func (db *DB) searchContentHybrid(
 		}
 		return ContentSearchPage{}, errFTSUnavailable
 	}
+	if f.SessionID == "" {
+		release, err := db.acquireFTSLane(ctx)
+		if err != nil {
+			return ContentSearchPage{}, err
+		}
+		defer release()
+	}
 	ftsLeg, err := db.hybridFTSLeg(ctx, f, searcher, k)
 	if err != nil {
 		return ContentSearchPage{}, err
@@ -2042,7 +2056,7 @@ func (db *DB) hybridVectorLeg(
 	ctx context.Context, f ContentSearchFilter, searcher VectorSearcher, k int,
 ) (hybridLeg, error) {
 	leg := hybridLeg{display: make(map[string]hybridDisplay)}
-	hits, err := SelectSurvivingVectorHits(ctx, f, searcher, k, db.semanticAllowedSessionIDs)
+	hits, err := SelectSurvivingVectorHits(ctx, f, searcher, k, db.hybridAllowedSessionIDs)
 	if err != nil {
 		return hybridLeg{}, err
 	}
@@ -2059,6 +2073,17 @@ func (db *DB) hybridVectorLeg(
 		}
 	}
 	return leg, nil
+}
+
+func (db *DB) hybridAllowedSessionIDs(ctx context.Context, f ContentSearchFilter, ids []string) (map[string]bool, error) {
+	if f.SessionID == "" && len(ids) > 0 {
+		release, err := db.acquireFTSLane(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
+	return db.semanticAllowedSessionIDs(ctx, f, ids)
 }
 
 // maxHybridFTSBatches caps how many k-row FTS batches hybridFTSLeg fetches.

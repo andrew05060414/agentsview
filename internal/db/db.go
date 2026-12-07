@@ -756,9 +756,14 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // in place; source and session identities are unchanged.)
 // (207: preserve Cursor conversation keys when exporting usage.)
 // (208: prevent older binaries from writing archives with pushed sessions.)
+// (209: keep matching Codex token_count mirrors after foreground remote
+// compaction or legacy-session resume when thread_token_usage and
+// token_count.total_token_usage diverge. Re-parse Codex-format sessions whose
+// transcripts contain token_usage_record in place; source and session
+// identities are unchanged.)
 const (
 	codexUsageClassificationDataVersion = 204
-	dataVersion                         = SessionPushDataVersion
+	dataVersion                         = 209
 )
 
 const archiveOnlyVersionBase = 1 << 20
@@ -779,7 +784,10 @@ const (
 	sqliteCacheSizeKiB       = -8 * 1024
 	sqliteWriterCacheSizeKiB = -64 * 1024
 	readerMaxOpenConns       = 8
-	bulkReadSlots            = readerMaxOpenConns - 1 // Keep one reader connection for quick reads.
+	bulkReadSlots            = 3
+	quickReadReserve         = 2
+	ftsSearchSlots           = readerMaxOpenConns - bulkReadSlots - quickReadReserve
+	usageCacheReaderConns    = 4
 	readerConnMaxIdleTime    = 5 * time.Minute
 )
 
@@ -1117,13 +1125,8 @@ type DB struct {
 
 	cjkFTSUnavailableLog sync.Once
 
-	bulkReads struct {
-		once         sync.Once
-		slots        chan struct{}
-		waitMu       sync.Mutex
-		waitCount    int64
-		waitDuration time.Duration
-	}
+	bulkReads   readerLane
+	ftsSearches readerLane
 
 	// memberFreshnessPages counts ListVirtualContainerMemberFreshnessPage
 	// calls so tests can pin how many pages a sync pass reads. Serving readers
@@ -1569,39 +1572,61 @@ func (db *DB) waitForUsageRollups(ctx context.Context) error {
 	}
 }
 
-func (db *DB) tryAcquireBulkRead() (func(), bool) {
-	db.bulkReads.once.Do(func() {
-		db.bulkReads.slots = make(chan struct{}, bulkReadSlots)
+type readerLane struct {
+	once         sync.Once
+	slots        chan struct{}
+	waitMu       sync.Mutex
+	waitCount    int64
+	waitDuration time.Duration
+}
+
+func (lane *readerLane) tryAcquire(size int) (func(), bool) {
+	lane.once.Do(func() {
+		lane.slots = make(chan struct{}, size)
 	})
 	select {
-	case db.bulkReads.slots <- struct{}{}:
-		return func() { <-db.bulkReads.slots }, true
+	case lane.slots <- struct{}{}:
+		return func() { <-lane.slots }, true
 	default:
 		return nil, false
 	}
 }
 
-func (db *DB) acquireBulkRead(ctx context.Context) (func(), error) {
+func (lane *readerLane) acquire(ctx context.Context, size int, recordWait bool) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if release, ok := db.tryAcquireBulkRead(); ok {
+	if release, ok := lane.tryAcquire(size); ok {
 		return release, nil
 	}
-	started := time.Now()
-	defer func() {
-		waited := time.Since(started)
-		db.bulkReads.waitMu.Lock()
-		db.bulkReads.waitCount++
-		db.bulkReads.waitDuration += waited
-		db.bulkReads.waitMu.Unlock()
-	}()
+	if recordWait {
+		started := time.Now()
+		defer func() {
+			waited := time.Since(started)
+			lane.waitMu.Lock()
+			lane.waitCount++
+			lane.waitDuration += waited
+			lane.waitMu.Unlock()
+		}()
+	}
 	select {
-	case db.bulkReads.slots <- struct{}{}:
-		return func() { <-db.bulkReads.slots }, nil
+	case lane.slots <- struct{}{}:
+		return func() { <-lane.slots }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+func (db *DB) tryAcquireBulkRead() (func(), bool) {
+	return db.bulkReads.tryAcquire(bulkReadSlots)
+}
+
+func (db *DB) acquireBulkRead(ctx context.Context) (func(), error) {
+	return db.bulkReads.acquire(ctx, bulkReadSlots, true)
+}
+
+func (db *DB) acquireFTSLane(ctx context.Context) (func(), error) {
+	return db.ftsSearches.acquire(ctx, ftsSearchSlots, false)
 }
 
 // Open creates or opens a SQLite database at the given path.
