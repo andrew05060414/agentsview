@@ -1950,6 +1950,9 @@ func (s *Server) humaResumeSession(
 			return nil, internalError("resume identity", err)
 		}
 	}
+	if err := antigravityResumeError(session, host, rawID, req.CommandOnly && s.db.ReadOnly()); err != nil {
+		return nil, err
+	}
 	if s.db.ReadOnly() && !req.CommandOnly {
 		return nil, apiError(http.StatusNotImplemented,
 			"session launch not available in remote mode")
@@ -1990,6 +1993,8 @@ func (s *Server) humaResumeSession(
 	}
 	responseCmd := cmd
 	switch session.Agent {
+	case "antigravity-cli":
+		responseCmd = commandInWorkspace(cmd, launchDir)
 	case "claude", "kiro", "pi":
 		if host != "" {
 			responseCmd = commandWithDir(cmd, launchDir)
@@ -2007,7 +2012,7 @@ func (s *Server) humaResumeSession(
 		}, nil
 	}
 	if req.OpenerID != "" {
-		return s.humaResumeWithOpener(ctx, session, rawID, cmd, responseCmd, launchDir, req.OpenerID)
+		return s.humaResumeWithOpener(ctx, session, rawID, cmd, responseCmd, launchDir, req)
 	}
 	s.mu.RLock()
 	termCfg := s.cfg.Terminal
@@ -2072,14 +2077,35 @@ func (s *Server) humaResumeSession(
 	}, nil
 }
 
+func antigravityResumeError(session *db.Session, host, rawID string, mirrorCopy bool) error {
+	if session.Agent != "antigravity-cli" {
+		return nil
+	}
+	if parser.IsAntigravityCLIImplicitID(rawID) {
+		return apiError(http.StatusBadRequest, "implicit Antigravity CLI sessions do not support resume")
+	}
+	if session.Cwd == "" || (host == "" && !mirrorCopy && !isDir(session.Cwd)) {
+		return apiError(http.StatusConflict, "session workspace is unavailable")
+	}
+	if session.FilePath != nil && *session.FilePath != "" {
+		path := filepath.FromSlash(strings.ReplaceAll(*session.FilePath, `\`, "/"))
+		root, ok := parser.AntigravityCLISessionRoot(path)
+		if !ok || !strings.HasSuffix(filepath.ToSlash(root), "/.gemini/antigravity-cli") {
+			return apiError(http.StatusConflict, "resuming Antigravity CLI sessions from isolated profiles is unsupported")
+		}
+	}
+	return nil
+}
+
 func (s *Server) humaResumeWithOpener(ctx context.Context,
 	session *db.Session,
 	rawID string,
 	cmd string,
 	responseCmd string,
 	launchDir string,
-	openerID string,
+	req resumeRequest,
 ) (*jsonOutput[resumeResponse], error) {
+	openerID := req.OpenerID
 	openers := detectOpeners()
 	var opener *Opener
 	for i := range openers {
@@ -2128,7 +2154,31 @@ func (s *Server) humaResumeWithOpener(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	proc := launchResumeInOpener(context.WithoutCancel(ctx), *opener, cmd, openerCwd)
+	if opener.ID == rexOpenerID {
+		// The Rex server owns the window, so no process outlives this request.
+		err := resumeInRex(ctx, runCommand, opener.Bin,
+			resumeCLISessionID(session.Agent, rawID), cmd, openerCwd, req.ForkSession)
+		if err != nil {
+			log.Printf("resume: Rex launch failed: %v", err)
+			return &jsonOutput[resumeResponse]{
+				Body: resumeResponse{
+					Launched: false,
+					Command:  responseCmd,
+					Cwd:      launchDir,
+					Error:    "terminal_launch_failed",
+				},
+			}, nil
+		}
+		return &jsonOutput[resumeResponse]{
+			Body: resumeResponse{
+				Launched: true,
+				Terminal: opener.Name,
+				Command:  responseCmd,
+				Cwd:      launchDir,
+			},
+		}, nil
+	}
+	proc := launchResumeInOpener(context.WithoutCancel(ctx), *opener, session.Agent, cmd, openerCwd)
 	if proc == nil {
 		return &jsonOutput[resumeResponse]{
 			Body: resumeResponse{

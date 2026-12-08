@@ -481,10 +481,16 @@ func (s cursorSourceSet) DiscoverEach(ctx context.Context, yield func(SourceRef)
 						}
 						continue
 					}
+					name := sub.Name()
 					if sub.Type()&os.ModeSymlink != 0 {
+						if name == jsonlTarget || name == txtTarget {
+							candidatePath := filepath.Join(sessionDir, name)
+							if _, statErr := streamingRegularFileCandidate(candidatePath); statErr != nil {
+								return fmt.Errorf("stat cursor candidate %s: %w", candidatePath, statErr)
+							}
+						}
 						continue
 					}
-					name := sub.Name()
 					if name == jsonlTarget {
 						path = filepath.Join(sessionDir, name)
 					} else if name == txtTarget && path == "" {

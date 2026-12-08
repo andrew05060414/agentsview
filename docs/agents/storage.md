@@ -10,23 +10,24 @@ to handle a data-version change.
 
 Use non-destructive schema migrations such as `ALTER TABLE` and `UPDATE`.
 
-Dashboard analytics, report, and search scans, change stream reads, and other
-multi-second scans over message or usage rows, take the lane; the list and
-sidebar reads every page loads (session list, stats, project list) and reads
-scoped to one session stay outside. The lane uses `acquireBulkRead`, using at
-most three reader connections. Each holder uses one reader connection at a time.
-Validate input before acquiring a permit. Release it before waiting for another
-bulk reader or doing host git/GitHub lookups.
+Dashboard analytics and report scans, change stream reads, and other
+multi-second scans over message or usage rows use the bulk lane. Page-level
+reads such as session lists, stats, project lists, and sidebar reads stay
+outside it, as do reads scoped to one session. The lane uses `acquireBulkRead`
+and allows at most three reader connections. Each holder uses one reader
+connection at a time. Validate input before acquiring a permit. Release it
+before waiting for another bulk reader or doing host git/GitHub lookups.
 
-`DB.Search` and archive-wide content searches in FTS or hybrid mode share an
-FTS lane capped at three concurrent searches. The three FTS slots and three
-bulk-read slots leave two of the eight reader connections available for quick
-reads.
+`DB.Search` and archive-wide content searches in FTS or hybrid mode share an FTS
+lane capped at three concurrent searches. Archive-wide substring, terms, and
+regex content scans share a separate lane capped at three concurrent scans. The
+three FTS slots, three content-scan slots, and three bulk-read slots leave two
+of the eleven reader connections available for quick reads.
 
 The archive writer and its serving reader pool cache up to 64 prepared SQL
 statements per connection. This avoids compiling repeated import, project
 attribution, session, and transcript queries. The cache stays in memory and
-closes with its connection. The serving pool retains at most eight connections.
+closes with its connection. The serving pool retains at most eleven connections.
 Cold read-only opens and standalone schema probes use their existing uncached
 connections.
 
@@ -1478,7 +1479,9 @@ they hold only message IDs per three-character sequence, about a fifth of the
 indexed text. Each field gets its own table because a `detail='none'` table
 cannot filter by column; `detail='column'` measured nearly three times larger.
 
-The index only narrows candidates. A search intersects the listed IDs for the
+Candidate selection and body checks share one snapshot; each indexed branch
+looks up at most 16,385 IDs in a temporary table. The index only narrows
+candidates. A search intersects the listed IDs for the
 pattern's sequences, up to 32 of them. Substring search uses `LIKE` to check
 each row. Regex search intersects index lists for required literals and filters
 every source with NUL-safe `instr`; Go's regex engine decides the final match.

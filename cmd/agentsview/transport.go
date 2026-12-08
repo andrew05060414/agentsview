@@ -662,7 +662,7 @@ func appendDaemonCompatibilityHint(tr transport, err error) error {
 const defaultPGReadStatementTimeout = 5 * time.Second
 
 func newPGReadService(
-	ctx context.Context, cfg config.Config, pgCfg config.PGConfig,
+	ctx context.Context, cfg config.Config, pgCfg config.PGConfig, keepWarm bool,
 ) (service.SessionService, func(), error) {
 	if pgCfg.StatementTimeout == 0 {
 		pgCfg.StatementTimeout = defaultPGReadStatementTimeout
@@ -681,7 +681,14 @@ func newPGReadService(
 			priced.SetCustomPricing(cfg.CustomModelPricing)
 		}
 	}
-	wireReplicaReadVectorSearchFn(ctx, cfg, pgReplica{}, store)
+	var warmer *queryWarmer
+	if keepWarm {
+		warmCtx, cancel := context.WithCancel(ctx)
+		warmer = newQueryWarmer(warmCtx)
+		closeStore := cleanup
+		cleanup = func() { cancel(); warmer.wait(); closeStore() }
+	}
+	wireReplicaReadVectorSearchFn(ctx, cfg, pgReplica{}, store, warmer)
 	return service.NewReadOnlyBackend(
 		store, service.WithModelGroups(service.NewModelGroups(cfg.ModelAliases)),
 		service.WithConfiguredDocbank(cfg),
