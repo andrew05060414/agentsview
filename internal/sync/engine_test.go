@@ -4258,6 +4258,7 @@ func TestStartupReconciledCallbackReportsIncompleteDiscoveryOnce(t *testing.T) {
 
 	failed := engine.SyncAll(t.Context(), nil)
 	assert.Positive(t, failed.Failed)
+	assert.False(t, failed.ProcessingComplete())
 	var first callbackResult
 	select {
 	case first = <-reconciled:
@@ -9416,32 +9417,6 @@ func (p *lookupSourceProvider) Parse(
 	parser.ParseRequest,
 ) (parser.ParseOutcome, error) {
 	return parser.ParseOutcome{}, nil
-}
-
-func TestBlockedCategorySet(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name  string
-		input []string
-		check string
-		want  bool
-	}{
-		{"exact match", []string{"Read"}, "Read", true},
-		{"lowercase normalized", []string{"read"}, "Read", true},
-		{"uppercase normalized", []string{"GLOB"}, "Glob", true},
-		{"trimmed", []string{" Read "}, "Read", true},
-		{"empty entry skipped", []string{""}, "Read", false},
-		{"nil input", nil, "Read", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			m := blockedCategorySet(tt.input)
-			got := m[tt.check]
-			assert.Equal(t, tt.want, got,
-				"blockedCategorySet(%v)[%q]", tt.input, tt.check)
-		})
-	}
 }
 
 func TestOpenCodeLegacyArchiveLooksIncomplete(t *testing.T) {

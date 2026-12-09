@@ -161,6 +161,7 @@ type ProjectReference struct {
 	Worktree              WorktreeReference `json:"worktree"`
 	Checkout              CheckoutReference `json:"checkout"`
 	LocalAncestorRootKeys []string          `json:"local_ancestor_root_keys,omitempty"`
+	ReadOnly              bool              `json:"read_only,omitzero"`
 }
 
 type RemoteSelection struct {
@@ -215,6 +216,9 @@ type ProjectIdentityObservation struct {
 	// SourceRecorded marks a repository URL the session source recorded,
 	// which may repair a stored snapshot that lacks one. It is not stored.
 	SourceRecorded bool `json:"-"`
+	// OriginImported marks an authoritative per-session identity loaded from
+	// origin metadata, exempting it from local checkout freshness checks.
+	OriginImported bool `json:"-"`
 }
 
 type SessionExportCursor struct {

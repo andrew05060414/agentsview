@@ -2186,6 +2186,10 @@ func (c *Config) applyConfigTOML(data string) error {
 			return fmt.Errorf("unknown archive source setting %s", key.String())
 		case "worktree_mappings":
 			return fmt.Errorf("unknown worktree mapping setting %s", key.String())
+		case "recall":
+			if len(key) == 3 && key[1] == "extract" {
+				return fmt.Errorf("unknown recall extraction setting %s", key.String())
+			}
 		}
 	}
 	c.WorktreeMappings, err = normalizeWorktreeMappings(file.WorktreeMappings)
@@ -3787,6 +3791,14 @@ func isReservedPGTargetName(name string) bool {
 	return isReservedMirrorTargetName(name)
 }
 
+// ValidateProjectFilters rejects ambiguous include/exclude project lists.
+func ValidateProjectFilters(projects, excludeProjects []string) error {
+	if len(projects) > 0 && len(excludeProjects) > 0 {
+		return errors.New("projects and exclude_projects are mutually exclusive")
+	}
+	return nil
+}
+
 func parsePGConfigSection(value any) (PGConfig, map[string]PGConfig, error) {
 	return parseNamedTargetSection[PGConfig](
 		"pg", "PG", value, pgConfigKeys, isReservedPGTargetName,
@@ -4323,6 +4335,15 @@ func (c *Config) SaveSettings(patch map[string]any) error {
 	patch = maps.Clone(patch)
 	frictionEnabled, hasFriction := patch["friction_enabled"]
 	delete(patch, "friction_enabled")
+	if value, ok := patch["archive_content"]; ok {
+		policy, ok := value.(ArchiveContent)
+		if !ok {
+			return errors.New("archive_content must use the typed configuration value")
+		}
+		if _, err := ParseArchiveContent(string(policy)); err != nil {
+			return err
+		}
+	}
 	if value, ok := patch["tool_result_images"]; ok {
 		policy, ok := value.(ToolResultImages)
 		if !ok {
@@ -4471,6 +4492,15 @@ func (c *Config) SaveSettings(patch map[string]any) error {
 			if zoom, ok := v.(ZoomLevel); ok {
 				c.ZoomLevel = new(zoom)
 			}
+		}
+		if v, ok := patch["archive_content"].(ArchiveContent); ok {
+			c.ArchiveContent = v
+		}
+		if v, ok := patch["sync_include_cwd_prefixes"].([]string); ok {
+			c.SyncIncludeCwdPrefixes = slices.Clone(v)
+		}
+		if v, ok := patch["result_content_blocked_categories"].([]string); ok {
+			c.ResultContentBlockedCategories = slices.Clone(v)
 		}
 		if v, ok := patch["tool_result_images"]; ok {
 			if policy, ok := v.(ToolResultImages); ok {

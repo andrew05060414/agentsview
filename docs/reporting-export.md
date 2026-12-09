@@ -26,16 +26,22 @@ most 31 dates.
 By default, `hour`, `day`, and `digest` use schema version 3, and you can also
 pass `--schema-version 5` for joint cells or `--schema-version 6 --by-machine`
 for Cursor account usage, or `--schema-version 7 --by-machine` for Cursor event
-evidence. Use `--schema-version 8 --by-machine` to attribute Claude Code and
-Codex replies to repositories their tools touched. Versions 1, 2, and 4 are no
-longer available. Any unsupported schema version fails before the command opens
-the archive or writes output. If your integration is pinned to version 1 or 2,
-update it to version 3; if it is pinned to version 4, update it to version 5. In
-either case, refresh your saved digests.
+evidence. Use `--schema-version 8 --by-machine` to attribute Claude Code, Codex,
+and Antigravity CLI replies to repositories their tools touched. Versions 1, 2,
+and 4 are no longer available. Any unsupported schema version fails before the
+command opens the archive or writes output. If your integration is pinned to
+version 1 or 2, update it to version 3; if it is pinned to version 4, update it
+to version 5. In either case, refresh your saved digests.
 
 Schema 8 assigns each reply's tokens, cost, and inferred agent time to the last
-repository its tools touched. A reply without a known repository stays under the
-session's starting project.
+attributing repository its tools touched. For a session that already belongs to
+a resolved repository, read-only lookups (`Read`, `Grep`, `Glob`, and equivalent
+inspection calls) do not override that repository; edits, writes, and command
+working directories still reattribute cross-repo work. For a session without a
+resolved repository, any touched repository can attribute the reply, with
+non-read-only touches taking precedence over read-only lookups in the same
+reply. A reply without an attributing touch stays under the session's starting
+project.
 
 - A tool call's working directory counts before its file target, and a relative
   file target resolves against that working directory. A directory change in
@@ -45,8 +51,9 @@ session's starting project.
   checkout adopts its current remote, and a newly discovered nested checkout
   replaces its parent. A checkout deleted before sync first saw it cannot be
   identified.
-- The upgrade reparses Claude and Codex sessions in place. Sessions whose source
-  or checkout is gone stay under the starting repository.
+- The upgrade reparses affected Claude, Codex, and Antigravity CLI sessions in
+  place. Sessions whose source or checkout is gone stay under the starting
+  repository.
 - Each hour's project catalog includes repositories touched in that hour or by
   replies contributing to it, even when they have no charged cell.
 - Repositories without a configured remote, or with an ambiguous one, appear as
@@ -164,16 +171,24 @@ conversation IDs separately. Mirrors apply the same reconciliation rule, and
 `key` remains the fingerprint for every conversation. A later fetch fills a
 missing conversation ID.
 
-Schema 7 reports Codex Cloud chats under `codex-cloud-account:<key>`. These
-chats run on OpenAI's servers, and every computer that syncs the same ChatGPT
-login downloads the same chats. `<key>` is the 32-character hex account key that
-AgentsView derives from the login's workspace and user IDs, and it names the
-folder that holds the login's chats under `<data dir>/sources/codex-cloud/`.
-Every computer that syncs the login uses the same key, so a consumer that keeps
-one snapshot per origin and UTC hour counts each chat once. A chat imported
-through [artifact folder sync](artifact-sync.md) keeps the account key that the
-fetching computer recorded. A chat with no recorded key, and every Codex Cloud
-chat in schemas 5 and 6, stays under the machine that synced it.
+Schemas 7 and 8 report Codex Cloud chats under `codex-cloud-account:<key>`.
+These chats run on OpenAI's servers, and every computer that syncs the same
+ChatGPT login downloads the same chats. `<key>` is the 32-character hex account
+key that AgentsView derives from the login's workspace and user IDs, and it
+names the folder that holds the login's chats under
+`<data dir>/sources/codex-cloud/`. Every computer that syncs the login uses the
+same key, so a consumer that keeps one snapshot per origin and UTC hour counts
+each chat once. A chat imported through [artifact folder sync](artifact-sync.md)
+keeps the account key that the fetching computer recorded. A chat with no
+recorded key, and every Codex Cloud chat in schemas 5 and 6, stays under the
+machine that synced it.
+
+`--project-key` filters `codex-cloud-account:<key>` parts by the same selected
+project keys as machine parts. Because Codex Cloud thread metadata carries only
+working directories (such as `/workspace` or a local task folder) with no Git
+remote URL, chats without a matching local repository resolve by root path with
+`unknown` remote resolution. Repository-scoped exports omit those chats unless
+their project key is also selected or the export runs without `--project-key`.
 
 An archive can hold one chat more than once, such as its own copy and a copy
 imported from another computer. The account part then reports one copy's
@@ -422,6 +437,12 @@ resolved project identity. Missing snapshots or mismatched labels yield
 either case. A known repository never lends its identity to another session that
 lacks evidence. Resolution applies to the whole project key for that hour, even
 across different models or buckets.
+
+When a live checkout changes its configured remote on disk, AgentsView updates
+the stored sessions and repository touches that recorded the old remote on that
+checkout. Repository URLs that an agent wrote into its own transcript stay
+fixed, and version 8 reporting exports attribute untouched replies to the
+checkout's renamed remote when a tool call in the same session confirms it.
 
 Identities use the existing project identity fields: `key`, `kind`,
 `repository_key`, and, for `git_remote`, a credential-free `normalized_remote`.

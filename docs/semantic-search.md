@@ -587,13 +587,13 @@ Ollama model right away. If the observed retention is at least four minutes and
 50 seconds, AgentsView treats it as Ollama's default five minutes or longer and
 checks every four minutes after that. If an embedding finishes during a check,
 AgentsView keeps the previous classification and checks again later. If a check
-finds shorter retention, including `OLLAMA_KEEP_ALIVE=0s`, AgentsView leaves the setting
-unchanged and skips warm requests. While retention is classified as short, each
-later successful query triggers another check. At Ollama's default five minutes,
-AgentsView refreshes the loaded model before it expires without sending its own
-`keep_alive`, so the model unloads within five minutes
-after AgentsView exits. A longer setting stays in effect. After AgentsView
-restarts, another successful query starts the checks again.
+finds shorter retention, including `OLLAMA_KEEP_ALIVE=0s`, AgentsView leaves the
+setting unchanged and skips warm requests. While retention is classified as
+short, each later successful query triggers another check. At Ollama's default
+five minutes, AgentsView refreshes the loaded model before it expires without
+sending its own `keep_alive`, so the model unloads within five minutes after
+AgentsView exits. A longer setting stays in effect. After AgentsView restarts,
+another successful query starts the checks again.
 
 The encoder POSTs `{"model": ..., "input": [...]}` to `<endpoint>/embeddings`
 and expects `{"data": [{"index": 0, "embedding": [...]}]}` in response. That
@@ -1258,6 +1258,25 @@ construction: a session becomes semantically searchable only after the machine
 that owns it pushes its embeddings, so a freshly pushed session's text can match
 lexically through the hybrid keyword leg before its vectors arrive.
 
+When a push changes a document's text, its vectors in other generations are
+removed so searches cannot match old embeddings to the updated text. Unchanged
+documents stay searchable. Adding a document also clears other generations'
+session state so they can retry missing embeddings, while preserving their
+existing vectors for unchanged documents. An affected generation recovers on
+its next generation-wide push under its own configuration. For `pg push --watch --embed`,
+that is the [interval push](/docs/pg-sync/#automatic-push-watcher), not a
+change-triggered push.
+
+Documents already stale from earlier pushes with different configurations are
+not invalidated retroactively and can still return old matches. To repair them,
+run `pg push --full --embed` under each affected generation's configuration. A
+plain push skips sessions whose local aggregate matches the saved push state.
+
+Generations sharing a PostgreSQL database should use the same `agents` and
+`roles` settings. As before, different document sets can cause pushes to remove
+one another's documents and search coverage. Each affected generation recovers
+on its next generation-wide push.
+
 In memory status and search responses, PostgreSQL semantic coverage reports
 `ready` with `counts_unavailable`, omits `embedded` and `missing`, and cannot
 report `partial` because it cannot measure source sessions that have not been
@@ -1279,7 +1298,9 @@ Semantic search degrades cleanly when the extension is absent or too old.
 fails, for example on CockroachDB (which has no pgvector), on a database where
 the extension package is not installed, or with a role lacking `CREATE`
 privilege, schema setup logs a one-line notice, continues, and skips the vector
-phase. Semantic search needs pgvector 0.8.0 or newer. Because
+phase. Semantic search needs pgvector 0.8.0 or newer (managed PostgreSQL
+versions with extra numeric revision components such as `0.8.1.3` are accepted
+when their base version is 0.8.0 or later). Because
 `CREATE EXTENSION IF NOT EXISTS` never upgrades an existing extension object,
 when an older version is installed `pg push` attempts
 `ALTER EXTENSION vector UPDATE` (healing servers whose pgvector package was

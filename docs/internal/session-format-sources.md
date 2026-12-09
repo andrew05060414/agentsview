@@ -831,8 +831,32 @@ fixtures retain this field; missing identities remain source-local.
   catalog-prices them; no persisted USD total is consumed.
 - **Agentsview:** `internal/parser/cowork.go`,
   `internal/parser/cowork_paths.go`, and `internal/parser/cowork_provider.go`.
+- **Merge into Claude (checked 2026-12-07):** Anthropic merged Cowork into the
+  main Claude chat starting
+  [2026-09-16](https://claude.com/resources/articles/cowork-is-now-claude). On
+  macOS with Claude Desktop 18.35363.2, two agentic test chats in the merged
+  chat both ran in Anthropic's cloud: one with an attached Mac folder (reached
+  through a `mcp__remote-devices__device_bash` tool), one without. Neither
+  wrote a `local_<uuid>.json`, a transcript under `local-agent-mode-sessions`
+  or `claude-code-sessions`, or anything under `~/.claude`. Each became an
+  ordinary `claude.ai/chat/<uuid>` conversation, which the
+  [Claude.ai export](#claudeai-export-claude-ai) provider imports. This
+  provider still reads sessions created before the merge. A Windows
+  contributor on [#1324](https://github.com/kenn-io/agentsview/issues/1324)
+  reported a second on-disk layout,
+  `<org>/<ws>/<8-hex>/.claude/projects/session/<id>.jsonl`, that this provider
+  does not read; it was not present on the macOS machine checked.
 
 ## Codex (`codex`)
+
+- **Code-mode tool paths (checked 2026-12-08):** Local Codex code-mode rollouts
+  record `exec` `custom_tool_call` inputs as JavaScript scripts calling
+  `tools.exec_command({...})`, `tools.apply_patch(...)`, and
+  `tools.view_image({...})`, including literal `const` bindings passed to
+  those calls. Reporting sync extracts literal `workdir`/`cwd`, file-path, and
+  `apply_patch` file headers from those structured `tools.*` arguments without
+  inspecting `cmd`/`command` shell text. Data version 213 reparses Codex
+  sources in place.
 
 - **Imported Claude Code sessions (rechecked 2026-12-05 at
   `c0d47262f33fdb866e2012baad52cf6584e37c03`):** Codex imports sessions from
@@ -1548,6 +1572,16 @@ fixtures retain this field; missing identities remain source-local.
   markers; Agentsview maps those to `tool_calls.file_path` and emits one tool
   call per file. `custom_tool_call` items carry the same patch text under
   `input` instead of a JSON `patch` argument.
+
+- **apply_patch outcomes (rechecked 2026-12-08):** A Codex CLI
+  `0.174.0-alpha.17` rollout from synthetic local patch attempts recorded
+  `custom_tool_call_output` without `status` for both a verification failure
+  (`apply_patch verification failed: …`) and a write failure (`Exit code: 1`,
+  `Wall time: … seconds`, `Output:`). The recorded success shape reproduced in
+  the parser fixture has the same envelope with `Exit code: 0`. The Codex
+  parser defaults these events to `completed`. Friction reads the outcome from
+  the final event for Codex `apply_patch` only, so backfill can recover
+  failures without rewriting archived events or needing the original rollout.
 
 - **Tool working directories (rechecked 2026-11-29):** The Codex
   [`exec_command` schema](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/handlers/shell_spec.rs)
@@ -2674,6 +2708,53 @@ fixtures retain this field; missing identities remain source-local.
 
 ## OpenCode (`opencode`)
 
+**V2 cost check (2026-12-08, issue #3686):** Cloned upstream at `0afceeb6baa0a3fce32a61ab2f961b4351d5fd13`.
+Each v2 assistant row holds one model request. When the step ends, the
+[message updater](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/core/src/session/message-updater.ts#L276)
+copies the step's `cost` and `tokens` onto the row.
+[`SessionUsage.record`](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/core/src/session/usage.ts#L57)
+uses the endpoint's reported charge when there is one, a reported $0 included.
+GitHub Copilot's charge comes from its `total_nano_aiu`
+([billing](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/ai/src/protocols/shared.ts#L74)). Other endpoints
+get the catalog estimate. ChatGPT subscription models have no rates
+([chatgpt.ts](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/core/src/plugin/provider/chatgpt.ts#L344)), so
+they record $0. Completed and failed compaction rows store the summary
+request's `cost` and `tokens` in
+[`CompactionUsage`](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/schema/src/session-message.ts#L259).
+Completed ones also store its `model`
+([compaction.ts](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/core/src/session/compaction.ts#L976)).
+OpenCode adds compaction usage only to session totals, never to an assistant
+row.
+
+Older v2 rows can hold a placeholder `0`. Before v2.0.27, the dev branch
+publishes
+[`cost: 0`](https://github.com/anomalyco/opencode/blob/dff8fbc149fb7492e4f07b713ac31ea70d9a541c/packages/core/src/session/runner/llm.ts#L338)
+for every step. Builds from v2.0.27 (`5caf1f9f6f5f30e13fc50a788ad953d97ae3748f`,
+"promote v2 to dev") compute the catalog cost. Builds from v2.2.0
+(`4cba1b7f5ded9b9fb3a3336baa1510b1ed3378aa`) prefer the reported charge.
+Kilo's current v2 writer still
+[hardcodes 0](https://github.com/Kilo-Org/kilocode/blob/1f7d26fa15a776228f1e51668d606bae74b56790/packages/core/src/session/runner/llm.ts#L344).
+`time.streamed` separates the two kinds of row. The
+[updater](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/core/src/session/message-updater.ts#L268) stamps
+it when a step streams. It first appears at
+`91028a690be4ae763141878b6c3f57b43c585d80` on the v2 branch, where the step
+cost is
+[already calculated](https://github.com/anomalyco/opencode/blob/91028a690be4ae763141878b6c3f57b43c585d80/packages/core/src/session/runner/llm.ts#L397).
+Neither the hardcoding writers nor Kilo ever set it. Agentsview therefore keeps
+an assistant row's `cost` as a recorded cost when it is above zero, or when it
+is zero on a row with `time.streamed`. Rows the
+[v1 migration](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/core/src/database/v1-migration.bun.ts#L430)
+copied carry the legacy message cost and no `time.streamed`, so their positive
+costs are kept and their zeros are not. A completed compaction with a model
+becomes a hidden usage-only assistant row placed before its boundary, carrying
+that request's tokens and recorded cost. A failed compaction names no model,
+so its usage is left out. As for v1, a recorded cost prices a row only when the
+catalog has no rate. Data version 215 reparses the four OpenCode-family
+providers in place. `TestOpenCodeV2RecordedCost`,
+`TestOpenCodeV2CompactionUsage`, and `TestOpenCodeV2RecordedCostsReachUsage`
+cover parsing through pricing. The synthetic corpus input
+`opencode-v2-cost.db` guards the stored output.
+
 **Part rows check (2026-12-01):** OpenCode
 [v2.4.0](https://github.com/anomalyco/opencode/releases/tag/v2.4.0) saves each
 assistant text, reasoning, and tool item as its own `session_part` row and
@@ -2936,8 +3017,7 @@ preservation of archived messages for OpenCode, Kilo, MiMoCode, and Icodemate.
   costs as a recorded cost (data version 176), which prices the message only
   when the catalog has no rate for its model. The message `cost` is not used,
   because Kilo and MiMo Code add costs that belong to other requests to it.
-  The experimental `session_message` table always stores `cost: 0`, so the v2
-  path records none. Reverified 2026-09-07: the pinned `message-v2.ts`
+  The v2 path's recorded costs are described in the V2 cost check above. Reverified 2026-09-07: the pinned `message-v2.ts`
   hydrates message data independently of its part rows. Agentsview retains
   model identity even when no recognized token fields are available;
   usage-only resync guards check model loss before checking token counts.
@@ -3162,7 +3242,9 @@ preservation of archived messages for OpenCode, Kilo, MiMoCode, and Icodemate.
   [session.ts](https://github.com/Kilo-Org/kilocode/blob/938919ab72e3977d1512e0363417270e3337c7b1/packages/opencode/src/session/session.ts#L443)
   subtracts reasoning, and its v2 writer stores `visibleOutputTokens`. Kilo
   had no `session_message` writer before v7.2.6. The `opencode` entry's
-  reasoning rule applies.
+  reasoning rule applies. Kilo's v2 writer stores `cost: 0` and no
+  `time.streamed`, so its v2 rows record no cost (see the `opencode` V2 cost
+  check).
 - **Agentsview:** `internal/parser/kilo.go` uses the OpenCode family parser.
   Kilo migrations mean the pinned current source must be compared with legacy
   fixtures when changing compatibility.
@@ -4620,6 +4702,28 @@ schemas keep their existing ordering behavior.
   publish its complete JSON schema.
 - **Usage and cost:** The export contains conversation content and timestamps,
   not authoritative token, cache, reasoning, credit, or USD accounting.
+- **Tool blocks (2026-12-07):** Agentic chats, including Cowork work since the
+  merge into Claude, keep their tools inside the assistant message: `text`,
+  `tool_use` (`id`, `name`, `input`), `tool_result` (`tool_use_id`,
+  `is_error`, a `content` array of text blocks), then `text`. The `tool_use`
+  `id` is a `cblk_` block ID that the `tool_result` repeats. This shape comes
+  from Claude Desktop 18.35363.2's IndexedDB cache of two synthetic chats; the
+  conversation-detail API response was not captured, so its field names are
+  unverified. The parser turns each named `tool_use` into a tool call with its
+  rendering inlined at its position in the text, and records each
+  `tool_result` with a matching ID earlier in the same message as a result
+  event, `errored` when `is_error` is true. Unmatched results and unnamed
+  calls are dropped. The transcript view shows a message's tool calls after
+  its prose, as it does for every provider. Claude.ai keeps a whole agentic
+  turn in one message, so its calls appear after all of the turn's text.
+  `TestParseClaudeAIDetail_ToolBlocks` and `TestImportClaudeAIStoresToolCalls`
+  cover this. Sync freshness does not change, so already-synced chats gain
+  tool calls only after Resync or a re-imported export;
+  `TestSyncClaudeAIResyncAddsToolCalls` covers the Resync path. A fetched chat
+  counts as unchanged only when its text and each tool call's name, category,
+  input, and result match, so a result that arrives after its call is stored
+  even though the text is the same (`TestImportClaudeAIStoresLateToolResult`,
+  `TestSyncClaudeAIStoresLateToolResult`).
 - **Agentsview:** `internal/parser/claude_ai.go` parses exports;
   `internal/importer/claude_ai_sync.go` imports browser-fetched chats through
   the shared runner in `internal/importer/browser_sync.go`.
@@ -5826,7 +5930,9 @@ schemas keep their existing ordering behavior.
 
 - **Format:** Newer per-session SQLite databases or older encrypted protobuf
   files, with trajectory/history/brain sidecars when present.
+
 - **Evidence:** `no-public-source`.
+
 - **Upstream:** Google's Antigravity product documentation and public
   repositories were searched 2026-07-19; no CLI persistence source, encryption
   specification, or authoritative protobuf schema was found. The independent
@@ -5841,6 +5947,7 @@ schemas keep their existing ordering behavior.
   `third_party/jetski/codeium_common_pb/codeium_common.proto`. These compiled
   descriptors name the fields consumed below, but the persistence writer
   remains closed source, so the evidence class remains `no-public-source`.
+
 - **Usage and cost:** SQLite `gen_metadata` and trajectory sidecars can carry
   input, output, thinking-output, cache-read, and model fields; output already
   includes thinking. In CLI 1.1.5 SQLite,
@@ -5865,6 +5972,7 @@ schemas keep their existing ordering behavior.
   (such as `gemini-2.0-flash-exp`). Data version 186 reparses existing
   `antigravity` and `antigravity-cli` sources in place. Agentsview avoids
   double counting and catalog-prices usage. No provider USD cost is consumed.
+
 - **Prompt envelope (checked 2026-11-01):** The brain transcript reported in
   [agentsview#2548](https://github.com/kenn-io/agentsview/issues/2548) wraps
   CLI prompts in `<USER_REQUEST>` alongside injected `<ADDITIONAL_METADATA>`
@@ -5877,6 +5985,19 @@ schemas keep their existing ordering behavior.
   rows, literal tags, incomplete envelopes, and empty requests retain their
   text. Evidence remains `no-public-source`. Ordinary sync repairs existing
   CLI messages and titles in place, even when source files are unchanged.
+
+- **Headless no-tool-call nudge (checked 2026-12-05):** Antigravity CLI 1.5.22
+  reported in
+  [agentsview#3625](https://github.com/kenn-io/agentsview/issues/3625) injects
+  a fixed `step_type` 14 user step (`You did not call any tools. ...`) when a
+  headless model turn answers without calling a tool. Agentsview marks a
+  normalized match as a system row with no visible dialogue unless it matches
+  a `history.jsonl` entry for the conversation (by `conversationId`, or for
+  untagged CLI 1.4.7 rows by text, workspace, and 60-second timestamp
+  proximity), so injected nudges do not raise `user_message_count` or bypass
+  automated-session classification. Evidence remains `no-public-source`. Data
+  version 214 reparses existing `antigravity-cli` sources in place.
+
 - **Agentsview:** `internal/parser/antigravity_cli.go`,
   `internal/parser/antigravity_crypto.go`,
   `internal/parser/antigravity_brain_transcript.go`, and
@@ -5905,6 +6026,7 @@ schemas keep their existing ordering behavior.
   when the value is missing or relative. The exact absolute workspace remains
   the CWD. The project label is derived from the path text without probing the
   recorded folder when filesystem discovery is disabled.
+
 - **Brain transcript tool outputs (checked 2026-12-01):** Antigravity CLI 1.5.15
   brain transcripts written under T3 Code ACP profiles and
   `~/.gemini/antigravity-cli/` log each tool call's output as its own
@@ -5925,6 +6047,7 @@ schemas keep their existing ordering behavior.
   steps, such as quota errors, and names no call IDs, so with a database it
   supplies only the content of cleared steps, as described under the
   `antigravity` entry.
+
 - **Change detection (checked 2026-10-20):** SQLite's
   [WAL-index format](https://sqlite.org/walformat.html#the_wal_index_or_shm_file)
   describes `-shm` as a transient index rather than database content.
@@ -5933,6 +6056,17 @@ schemas keep their existing ordering behavior.
   Main-database and WAL changes still resolve to their conversation. These are
   import-routing rules; the closed producer format and its evidence
   classification are unchanged.
+
+- **Tool paths (checked 2026-12-08):** Local Antigravity CLI tool calls record
+  file and directory paths in structured JSON arguments (`Path` on
+  `read_file`, `edit_file`, and `write_file`; `TargetFile` on `write_to_file`,
+  `replace_file_content`, and `multi_replace_file_content`; `AbsolutePath` /
+  `AbsolutePathURI` on `view_file`; `DirectoryPath` / `DirectoryPathURI` on
+  `list_dir`; `SearchPath` / `SearchPathURI` on `grep_search`; and `Cwd` when
+  a working directory is specified). Reporting sync extracts these structured
+  paths for repository touch observation. Data version 213 reparses
+  Antigravity CLI sources in place.
+
 - **Meta-harness ACP isolation (checked 2026-11-23):** Verified on Linux and
   macOS against T3 Code 0.1.11 launching `agy acp` (`cli-1.5.13`) with
   `--gemini-dir <stateDir>/providers/antigravity/<sha256(instanceId)>` and

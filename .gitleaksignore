@@ -1,0 +1,5 @@
+# Verified false positives from upstream kenn-io/agentsview (2026-12-09)
+# 1. Test hex constant accountKey in machine_origins_test.go
+internal/db/machine_origins_test.go:generic-api-key:260
+# 2. Boolean query parameter "antigravity_key=1" in engine_skip_cache.go
+internal/sync/engine_skip_cache.go:generic-api-key:47
