@@ -613,6 +613,14 @@ func (a searcherAdapter) SemanticReadiness(
 func (a searcherAdapter) PrepareSemanticSearch(
 	ctx context.Context, query string,
 ) (db.VectorSearchPage, int, error) {
+	return a.prepareSemanticSearch(ctx, query, false)
+}
+
+func (a searcherAdapter) PrepareProjectConceptSearch(ctx context.Context, query string) (db.VectorSearchPage, int, error) {
+	return a.prepareSemanticSearch(ctx, query, true)
+}
+
+func (a searcherAdapter) prepareSemanticSearch(ctx context.Context, query string, keepWindow bool) (db.VectorSearchPage, int, error) {
 	stale, err := a.ix.StaleActive(ctx, a.space, "")
 	if err != nil {
 		// StaleActive shares Search's error taxonomy (notably
@@ -628,7 +636,7 @@ func (a searcherAdapter) PrepareSemanticSearch(
 				"'agentsview index embeddings build --full-rebuild'")
 	}
 
-	search, err := a.ix.PrepareSearch(ctx, a.enc, query)
+	search, err := a.ix.PrepareSearch(ctx, a.enc, query, keepWindow)
 	if err != nil {
 		return nil, 0, translateSearchError(err)
 	}
@@ -821,7 +829,7 @@ func setupVectorServing(
 		return vectorServing{}, err
 	}
 
-	backstop, err := time.ParseDuration(cfg.Vector.Embed.BackstopInterval)
+	backstop, err := config.ParseBackstopInterval(cfg.Vector.Embed.BackstopInterval)
 	if err != nil {
 		recallIX.Close()
 		ix.Close()

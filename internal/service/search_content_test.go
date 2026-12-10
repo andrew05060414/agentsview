@@ -2,8 +2,10 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -76,6 +78,7 @@ func TestDirectSearchContentFTSSourceGuard(t *testing.T) {
 // Store method comes from the embedded nil interface and would panic if a
 // test path reached it (none of these tests exercise anything else).
 type fakeContentStore struct {
+	mu sync.Mutex
 	db.Store
 	page           db.ContentSearchPage
 	pagesByPattern map[string]db.ContentSearchPage
@@ -95,6 +98,8 @@ func contextWindowKey(sessionID string, anchor int) string {
 func (f *fakeContentStore) SearchContent(
 	_ context.Context, filter db.ContentSearchFilter,
 ) (db.ContentSearchPage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.lastFilter = filter
 	f.filters = append(f.filters, filter)
 	// The fake's pages are complete result sets.
@@ -153,8 +158,7 @@ func TestDirectSearchContentConceptsIntersectAndRankSessions(t *testing.T) {
 	assert.InDelta(t, 0.7, *res.Matches[1].Score, 0.0001)
 
 	require.Len(t, store.filters, 2)
-	assert.Equal(t, "auth model", store.filters[0].Pattern)
-	assert.Equal(t, "retry policy", store.filters[1].Pattern)
+	assert.ElementsMatch(t, []string{"auth model", "retry policy"}, []string{store.filters[0].Pattern, store.filters[1].Pattern})
 	for _, filter := range store.filters {
 		assert.Equal(t, "semantic", filter.Mode)
 		assert.Equal(t, "agentsview", filter.Project)
@@ -252,6 +256,7 @@ func TestDirectSearchContentConceptsBoundCandidatesAndReportTruncation(t *testin
 // conceptVectorSearcher returns a fixed ranking for each concept and records
 // every candidate count it was asked for.
 type conceptVectorSearcher struct {
+	mu   sync.Mutex
 	hits map[string][]db.VectorHit
 	ks   map[string][]int
 }
@@ -260,6 +265,8 @@ func (s *conceptVectorSearcher) PrepareSemanticSearch(
 	_ context.Context, query string,
 ) (db.VectorSearchPage, int, error) {
 	return func(_ context.Context, k int) ([]db.VectorHit, bool, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.ks[query] = append(s.ks[query], k)
 		hits := s.hits[query]
 		return hits[:min(k, len(hits))], len(hits) < k, nil
@@ -630,4 +637,36 @@ func TestDefaultExcludeProjects_SQLBeforeLimitAndOverride(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, explicitProj.Matches, 1)
 	assert.Equal(t, "noise-1", explicitProj.Matches[0].SessionID)
+}
+
+type cancelConceptStore struct {
+	db.Store
+	started     chan struct{}
+	canceledErr error
+}
+
+func (s *cancelConceptStore) HasSemantic() bool { return true }
+func (s *cancelConceptStore) ReadOnly() bool    { return true }
+func (s *cancelConceptStore) SearchContent(ctx context.Context, f db.ContentSearchFilter) (db.ContentSearchPage, error) {
+	if f.Pattern == "fail" {
+		select {
+		case <-s.started:
+			return db.ContentSearchPage{}, errors.New("concept failed")
+		case <-ctx.Done():
+			return db.ContentSearchPage{}, ctx.Err()
+		}
+	}
+	close(s.started)
+	<-ctx.Done()
+	s.canceledErr = ctx.Err()
+	return db.ContentSearchPage{}, ctx.Err()
+}
+
+func TestDirectSearchContentConceptsCancelsOtherLeg(t *testing.T) {
+	store := &cancelConceptStore{started: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, err := service.NewReadOnlyBackend(store).SearchContent(ctx, service.ContentSearchRequest{Concepts: []string{"fail", "blocked"}})
+	require.ErrorContains(t, err, "concept failed")
+	assert.ErrorIs(t, store.canceledErr, context.Canceled)
 }

@@ -2595,6 +2595,38 @@ their startup output prints phase and completion lines. While the daemon holds
 the start lock, `agentsview daemon status` shows the starting PID, elapsed time,
 current phase, progress detail, and log path.
 
+### Sync diagnostics
+
+On `main` (not yet released), `debug.log` includes `sync operation:` records
+for watcher batches, provider reconciliation, full syncs, rebuilds, startup
+fallbacks, sync-and-push coordination, and context-aware exclusive work. Only
+slow operations are logged: an operation writes a heartbeat every 30 seconds
+while it remains active, and one `finished` record with its totals if it took
+30 seconds or longer. Quicker operations, such as routine watcher batches,
+write nothing. These records use the existing logger and require no tracing
+service or extra configuration.
+
+Use `pid` and `operation` together to correlate records. Operation IDs are local
+to one process and restart from the beginning when that process restarts.
+
+| Field | Meaning |
+| --- | --- |
+| `kind`, `agent`, `roots`, `paths` | Operation type, requested provider and counts of explicitly requested roots and paths. `agent=all` means the request does not select one provider. |
+| `lost_events`, `full` | Whether the request reports lost events or explicitly requests full coverage. |
+| `phase` | The current stage, such as waiting, discovery, processing, persistence or finalization. |
+| `elapsed`, `lock_wait`, `running` | Total elapsed time, time spent waiting for the engine lock, and time holding it. A grouped pass that yields between groups counts each wait to reacquire as lock_wait; running accumulates only the time the lock was held, and includes any post-sync work within the same lock interval. |
+| `active_operation`, `active_kind`, `active_running` | The engine-lock owner observed while this operation waits: its operation ID, kind and time since it acquired the lock. Maintenance without its own records reports its Go function name as the kind, except acquisitions through a context-aware helper goroutine, which report `engine_lock` because that goroutine cannot name its caller. A pass running queued watcher work in place still reports as the pass. `active_operation=0 active_kind=none` means no owner was observed at that instant; the lock can be free or passing between owners. |
+| `pass`, `pages`, `sources_done`, `sources_total` | Cumulative reconciliation counts within the operation. Source progress does not reset at each processing page. Collected sources are not necessarily committed sessions. |
+| `total_known` | Whether the latest reconciliation pass obtained a source count from its discovery spool. During discovery, or if that diagnostic query fails, the total is unknown. Grouped operations add each pass's total as discovery completes. |
+| `updated`, `unchanged`, `errors`, `deferred` | Session outcomes from completed work. Reconciliation outcomes update after each page and include final pass errors when the pass returns. |
+| `canceled`, `error` | Whether the context ended or the operation returned an error. `state=finished` alone does not mean the operation succeeded. |
+
+The diagnostics do not log source paths, session IDs, prompts or transcript
+contents. They do not change recovery, retry or cancellation decisions. Some
+maintenance and legacy entry points write no records of their own, but still
+appear as the lock owner to waiting operations. Detailed source counters cover reconciliation; other
+operation types can report `total_known=false` throughout.
+
 ### Friction Log
 
 The Friction Log records moments where a session went wrong: corrections, failed
@@ -3043,8 +3075,21 @@ and search modes.
 
 ## Hosted raw capture mode
 
-After verifying raw uploads and hosted server reads, set `hosted = true` in
-`[raw_sync]` to stop local derivation. The `AGENTSVIEW_RAW_SYNC_HOSTED`
-environment variable overrides the setting. See
-[Hosted raw sync](hosted-raw-sync.md) for the read-only behavior, blocked
-commands, and recovery steps.
+Set `[raw_sync]` in `config.toml` to let the writable daemon upload raw session
+sources to a hosted server without a separate background job, and optionally
+disable local derivation with `hosted = true`:
+
+```toml
+[raw_sync]
+upload = true
+hosted = true
+server = "https://agents.example.com"
+device_id = "device-id"
+credential_file = "~/.agentsview/raw-sync.credential"
+```
+
+`credential_file` must be an owner-only (`0600`) file; `AGENTSVIEW_RAW_SYNC_CREDENTIAL`
+overrides it when set. `AGENTSVIEW_RAW_SYNC_HOSTED` overrides `hosted`. Set
+`allow_insecure_http = true` only for a loopback test server. See
+[Hosted raw sync](hosted-raw-sync.md) for daemon health reporting, read-only
+behavior, blocked commands, and recovery steps.

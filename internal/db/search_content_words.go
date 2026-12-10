@@ -1964,11 +1964,6 @@ func hydrateContentWordPage(
 	targets := wordSnippetTargets(q)
 	out := make([]ContentMatch, 0, len(picked))
 	var ftsSnippetStmt *sql.Stmt
-	defer func() {
-		if ftsSnippetStmt != nil {
-			_ = ftsSnippetStmt.Close()
-		}
-	}()
 	for _, c := range picked {
 		fr, ok := byID[c.id]
 		if !ok {
@@ -1976,6 +1971,10 @@ func hydrateContentWordPage(
 		}
 		m := fr.match
 		m.MatchedWords = c.n
+		if f.Mode == "hybrid" {
+			out = append(out, m)
+			continue
+		}
 		if start, end, found := wordSnippetSpan(fr.body, f.Pattern, targets); found {
 			m.Snippet = f.BuildSnippet(fr.body, start, end)
 		} else {
@@ -1987,6 +1986,7 @@ func hydrateContentWordPage(
 				if err != nil {
 					return nil, fmt.Errorf("preparing word snippet: %w", err)
 				}
+				defer ftsSnippetStmt.Close()
 			}
 			var fragment string
 			_ = ftsSnippetStmt.QueryRowContext(ctx, c.id, q.snippetTerm()).Scan(&fragment)
@@ -1995,6 +1995,13 @@ func hydrateContentWordPage(
 		out = append(out, m)
 	}
 	return out, nil
+}
+
+func wordPreview(f ContentSearchFilter, body string, targets []string, fallback func() string) string {
+	if start, end, found := wordSnippetSpan(body, f.Pattern, targets); found {
+		return f.BuildSnippet(body, start, end)
+	}
+	return f.SemanticSnippet(body, fallback())
 }
 
 // lexicalMessageFilter is the scope, system, and anchor filter the substring
@@ -2077,7 +2084,7 @@ func exactContentRows(
 	var out []ContentMatch
 	total := 0
 	want := f.Cursor + f.Limit + 1
-	err := walkContentSessions(ctx, tx, f, func(scope string, scopeArgs []any) (bool, error) {
+	err := walkContentSessions(candidates.sessions, func(scope string, scopeArgs []any) (bool, error) {
 		union, args := substringUnion(f, scope, scopeArgs, candidates)
 		if union == "" {
 			return true, nil

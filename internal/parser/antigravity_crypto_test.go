@@ -5,27 +5,16 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/base64"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// setAntigravityKey installs key as ANTIGRAVITY_KEY and resets the cached
-// lookup so loadAntigravityKey re-reads the environment. The cache is
-// process-global (sync.Once), so these tests cannot run in parallel.
+// setAntigravityKey installs key as ANTIGRAVITY_KEY for the test.
 func setAntigravityKey(t *testing.T, key []byte) {
 	t.Helper()
 	t.Setenv("ANTIGRAVITY_KEY", base64.StdEncoding.EncodeToString(key))
-	agKeyOnce = sync.Once{}
-	agKeyVal = nil
-	errAGKey = nil
-	t.Cleanup(func() {
-		agKeyOnce = sync.Once{}
-		agKeyVal = nil
-		errAGKey = nil
-	})
 }
 
 // agTestProto is a small protobuf payload with the long text the
@@ -188,9 +177,6 @@ func TestDecryptAntigravityWrongKey(t *testing.T) {
 		}
 		t.Setenv("ANTIGRAVITY_KEY",
 			base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{byte(v)}, 32)))
-		agKeyOnce = sync.Once{}
-		agKeyVal = nil
-		errAGKey = nil
 		got, err := decryptAntigravity(data)
 		require.NoError(t, err)
 		assert.Nil(t, got, "wrong key 0x%02x returned %d bytes", v, len(got))

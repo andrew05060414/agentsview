@@ -889,6 +889,21 @@ fixtures retain this field; missing identities remain source-local.
   `TestParseCodexSession_SlashCommandEnvelopes`, and
   `TestCodexForkReviewPreviewSkipsSlashCommand` cover this behavior.
 
+- Codex writes a separate rolling `logs_2.sqlite` store. The installed Codex CLI
+  bundle contains the `core/src/responses_retry.rs` tracing event metadata;
+  the live SQLite `logs` schema provides `id`, `ts`, `ts_nanos`, `thread_id`,
+  `level`, `target` and `feedback_log_body`. For the `WARN` retry event
+  described in [#3656](https://github.com/kenn-io/agentsview/issues/3656), the
+  codex-cli 0.173.0 binary declares the event at `responses_retry.rs:188` with
+  fields `retries`, `max_retries` and `sampling_error`; the wait appears only
+  in the message, `retrying sampling request (N/M in <Duration Debug>)...`, so
+  the body reads
+  `...(1/5 in 183ms)... retries=1 max_retries=5 sampling_error=...`. The
+  owning thread comes from the SQLite column and the turn, when present, comes
+  from the tracing span. This input is not part of the rollout parser or its
+  data-version digest, and adding it needed no data version. See
+  `TestReadCodexRetryLogWAL` for the synthetic replay fixture.
+
 - **Launched runs (rechecked 2026-11-30):** The pinned
   [exec event schema](https://github.com/openai/codex/blob/87b7bdbf2efb9cb6fb15d821ef535061012c0138/codex-rs/exec/src/exec_events.rs)
   defines `thread.started` and its `thread_id`, and the
@@ -1518,8 +1533,9 @@ fixtures retain this field; missing identities remain source-local.
   only for the title index, so its Codex provider classifies every other
   direct child as non-data, except a transcript root. `history.jsonl` is
   non-data for the watch because the live-activity poller reads it on its own
-  schedule. Observational evidence from one installation, not a pinned-source
-  guarantee.
+  schedule, and the daemon reads `logs_2.sqlite` for retry diagnostics on a
+  one-minute timer. Observational evidence from one installation, not a
+  pinned-source guarantee.
 
 - **Roborev run homes (verified 2026-11-23):**
   [Roborev's Codex sandbox](https://github.com/kenn-io/roborev/pull/1845)
@@ -5014,6 +5030,45 @@ schemas keep their existing ordering behavior.
   (`TestSyncChatGPTArchiveUpdatesAppendedTurns`,
   `TestSyncChatGPTUpdatesRetainedModelAndCachesFreshness`,
   `TestSyncChatGPTUsageArchiveFillsModelWithUnchangedTimestamp`).
+- **Answer markup:** Assistant text parts carry rich-content markup in two
+  forms: private-use markers (U+E200 kind, U+E202-separated fields, U+E201)
+  for citations, entities, links, and widgets, and, since ChatGPT shipped
+  Intelligent UI on 2026-10-07
+  ([MacRumors](https://www.macrumors.com/2026/10/07/chatgpt-intelligent-ui/),
+  checked 2026-12-08), JSX-like components such as `<Cite/>`, `<Entity/>`,
+  `<Link/>`, `<CodeBlock>`, and layout widgets (`<box>`, `<grid>`, `<text>`).
+  The parser converts both to markdown (`internal/parser/chatgpt_markup.go`).
+  A private-use citation resolves through the message's `content_references`
+  `grouped_webpages` entry whose `items[].refs` list the same result types and
+  indices (the text's turn number differs from the metadata's `turn_index`);
+  its `alt` is the markdown link. `<Cite>` tags had no matching entries in the
+  exports examined, so they are dropped. Visuals without text in the export
+  are dropped, widgets keep their text, tag and attribute names match without
+  regard to case, a tag is component markup only when it has a known component
+  name or a JSX `{...}` attribute value (other tags, such as HTML, stay),
+  `<col>` (also an HTML void element, with no closing tag) is a widget only
+  with a JSX attribute value or inside another widget, `<Link>` is the
+  component only with a `url` attribute or a JSX value (HTML `<link>` has an
+  `href`), markdown code (fenced and indented blocks and inline code, as
+  goldmark parses the answer without HTML blocks) is untouched, consecutive
+  text parts are converted together, and user text is not converted
+  (`TestCleanChatGPTMarkup`, `TestAssembleTextPartsCleansAcrossParts`). The
+  parser reports unconverted text as `PriorContent`. A re-import can update a
+  non-empty row whose text matches that source or is a strict prefix of it.
+  The update keeps the row's ID and pins
+  (`TestImportChatGPTReimportConvertsOlderParse`).
+- **Empty replies:** Thinking-model turns in Sync details examined on 2026-12-08
+  carried, before each answer, a `reasoning_recap` node and often a `thoughts`
+  node with no thought text; both assembled to empty assistant rows in nearly
+  every synced chat. The parser drops assistant rows with no text and no
+  attached tool after attaching tool nodes, then renumbers the rest. Empty
+  user turns (attachment-only prompts) stay. Re-imports and Sync keep archived
+  rows that match omitted replies at the same position, including rows with no
+  timestamp. A matching archived markup-only reply is converted in place.
+  Usage-only Sync matches the metadata that survives storage at each retained
+  ordinal. These updates preserve row IDs and pins as the conversation grows
+  (`TestParseChatGPTConversation_DropsEmptyReplies`,
+  `TestImportChatGPTReimportKeepsLegacyEmptyReplies`).
 - **Images and start time:** Browser details carry no asset identity, so images
   show as `[image unavailable]`. Sync keeps a ZIP-imported upload on a user
   turn whose position, role, timestamp, sanitized surrounding text, and saved
