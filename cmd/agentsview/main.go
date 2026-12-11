@@ -643,7 +643,10 @@ func runServe(ctx context.Context, cfg config.Config, opts serveOptions, restart
 	if !database.ReadOnly() {
 		jobs = append(jobs, conversationPruneJob(database, idleTracker), launchParentJob(cfg.DataDir, database, emitter, idleTracker))
 		if engine != nil && ingestion != nil && !cfg.NoSync && !archiveOnly {
-			jobs = append(jobs, codexRetryLogJob(engine, idleTracker, ingestion.Active))
+			jobs = append(jobs,
+				codexRetryLogJob(engine, idleTracker, ingestion.Active),
+				t3DelegationsJob(config.T3StateDBPath(), cfg.DataDir, database, emitter, idleTracker, ingestion.Active),
+			)
 		}
 	}
 	scheduler := poller.Start(ctx, jobs...)
@@ -2238,6 +2241,17 @@ func openWriteDBWith(
 		if err := launchParentJob(cfg.DataDir, database, nil, nil).Run(ctx); err != nil {
 			log.Printf("replay launcher links: %v", err)
 		}
+		// Same gate as runServe: no_sync and archive-only archives never
+		// read T3 state.
+		if archiveOnly, err := database.IsArchiveOnly(ctx); err != nil {
+			log.Printf("read archive mode for T3 links: %v", err)
+		} else if !cfg.NoSync && !archiveOnly {
+			if err := t3DelegationsJob(
+				config.T3StateDBPath(), cfg.DataDir, database, nil, nil, nil,
+			).Run(ctx); err != nil {
+				log.Printf("link T3 delegated runs: %v", err)
+			}
+		}
 	}
 	return database, lock, nil
 }
@@ -2888,6 +2902,9 @@ type fileWatcher struct {
 	unwatchedDirs []string
 }
 
+// newFileWatcher is replaced by tests that check the watcher's settings.
+var newFileWatcher = sync.NewWatcherWithCallback
+
 // startFileWatcher watches cfg's session roots and delivers change batches
 // whose starts are at least minInterval apart.
 func startFileWatcher(
@@ -2902,7 +2919,7 @@ func startFileWatcher(
 	if engine != nil && options.OnNativeEventsLost == nil {
 		options.OnNativeEventsLost = engine.InvalidateEventDependentTrust
 	}
-	watcher, err := sync.NewWatcherWithCallback(
+	watcher, err := newFileWatcher(
 		watcherBatchDelay,
 		minInterval,
 		onChange,
@@ -4086,8 +4103,12 @@ type remoteSyncRunner func(
 	bool,
 ) (remotesync.SyncStats, error)
 
-// remoteHostSyncFunc owns the HTTP cleanup registry and supplies the archive
-// write turn to the transport without acquiring the registry recursively.
+const scheduledRemoteSyncTimeout = time.Hour
+
+// remoteHostSyncFunc owns the HTTP cleanup registry, bounds each scheduled
+// pull to scheduledRemoteSyncTimeout after registry admission, and supplies
+// the archive write turn to the transport without acquiring the registry
+// recursively.
 func remoteHostSyncFunc(
 	ctx context.Context,
 	cfg config.Config,
@@ -4095,26 +4116,28 @@ func remoteHostSyncFunc(
 	runner remoteSyncExclusiveRunner,
 	rh config.RemoteHost,
 	runRemote remoteSyncRunner,
-) func() (int, error) {
-	return func() (int, error) {
+) func() (bool, error) {
+	return func() (bool, error) {
 		if runner == nil {
-			return 0, errors.New("scheduled remote sync missing exclusive runner")
+			return false, errors.New("scheduled remote sync missing exclusive runner")
 		}
-		stats, err := httpRemoteCleanupRegistry.Run(func() (remotesync.SyncStats, error) {
-			return runRemote(sync.WithWriteTurn(ctx, runner.HoldExclusiveCtx), cfg, database, rh, false)
+		stats, err := httpRemoteCleanupRegistry.RunCtx(ctx, func() (remotesync.SyncStats, error) {
+			attemptCtx, cancel := context.WithTimeout(ctx, scheduledRemoteSyncTimeout)
+			defer cancel()
+			return runRemote(sync.WithWriteTurn(attemptCtx, runner.HoldExclusiveCtx), cfg, database, rh, false)
 		})
-		return stats.SessionsSynced, err
+		return stats.ChangedArchive(), err
 	}
 }
 
-// runRemoteHostSyncLoop drives the per-host sync ticker. syncFn returns
-// the number of sessions synced so we only emit when data changed.
+// runRemoteHostSyncLoop drives the per-host sync ticker. syncFn reports
+// whether the archive changed so we only emit when data changed.
 // When done is non-nil, closing it stops the loop.
 func runRemoteHostSyncLoop(
 	ctx context.Context,
 	host string,
 	interval time.Duration,
-	syncFn func() (int, error),
+	syncFn func() (bool, error),
 	emitter sync.Emitter,
 	idleTracker *server.IdleTracker,
 	done <-chan struct{},
@@ -4135,17 +4158,17 @@ func runRemoteHostSyncLoop(
 			log.Printf("scheduled remote sync %s skipped: daemon is shutting down", host)
 			continue
 		}
-		var synced int
+		var changed bool
 		var err error
 		func() {
 			defer finishWork()
-			synced, err = syncFn()
+			changed, err = syncFn()
 		}()
 		if err != nil {
 			log.Printf("scheduled remote sync %s: %v", host, err)
 			continue
 		}
-		if synced > 0 && emitter != nil {
+		if changed && emitter != nil {
 			emitter.Emit("sessions")
 		}
 	}

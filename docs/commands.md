@@ -970,6 +970,10 @@ remote directly. Unknown host names are rejected, and ad hoc remotes are not
 supported. `--host` runs an entry with `transport = "ssh"` the same way as an
 HTTP entry; see [SSH Remote Sync](/docs/remote-access/#ssh-remote-sync).
 
+An archive-owning `agentsview replica pg push --watch` also collects hosts with
+a positive `interval` at startup and on schedule. Hosts with no interval stay
+manual. See [the push watcher](/docs/pg-sync/#automatic-push-watcher).
+
 Local sync can also read Claude, Codex, and Cursor roots from S3-compatible
 object storage. Add `s3://` entries to `agents.claude.dirs`,
 `agents.codex.dirs`, or `agents.cursor.dirs` in `~/.agentsview/config.toml`,
@@ -1480,7 +1484,10 @@ Report token usage and estimated cost grouped by local-time day, covering the
 last 30 days by default. For full reporting behavior and agent coverage, see
 [Token Usage & Costs](/docs/token-usage/).
 
-This report reads committed archive data. If it starts the daemon, session sync
+This report reads the configured [default remote](/docs/configuration/#default-remote-reads),
+or the local archive when no remote is configured. Pass `--local`, `--server`,
+or `--server-token-file` to select a target. `--offline` uses the local
+archive unless a remote target is explicit. If it starts the local daemon, session sync
 runs in the background; to include fresh source changes right away, run
 `agentsview source sync` first. When an older archive needs reparsing, the
 daemon upgrades it before serving and prints startup progress in your terminal.
@@ -1503,18 +1510,21 @@ upgrade, run `agentsview daemon restart` and wait before retrying.
 agentsview report usage daily [flags]
 ```
 
-| Flag          | Default       | Description                                                              |
-| ------------- | ------------- | ------------------------------------------------------------------------ |
-| `--format`    | `human`       | Output format: `human` or `json`                                         |
-| `--json`      | `false`       | Alias for `--format json`                                                |
-| `--since`     | `30 days ago` | Start of window, a duration like `28d` or a `YYYY-MM-DD` date, inclusive |
-| `--until`     |               | End of window, a duration like `28d` or a `YYYY-MM-DD` date, inclusive   |
-| `--all`       | `false`       | Scan all history; overrides the default 30-day window                    |
-| `--agent`     |               | Filter by agent name                                                     |
-| `--breakdown` | `false`       | Show per-model rows and populate detailed JSON breakdown arrays          |
-| `--offline`   | `false`       | Read the archive directly without sync or pricing fetches                |
-| `--no-sync`   | `false`       | Skip source refresh; daemon may collect in the background                |
-| `--timezone`  | system        | IANA timezone name for date bucketing                                    |
+| Flag                  | Default       | Description                                                              |
+| --------------------- | ------------- | ------------------------------------------------------------------------ |
+| `--format`            | `human`       | Output format: `human` or `json`                                         |
+| `--json`              | `false`       | Alias for `--format json`                                                |
+| `--since`             | `30 days ago` | Start of window, a duration like `28d` or a `YYYY-MM-DD` date, inclusive |
+| `--until`             |               | End of window, a duration like `28d` or a `YYYY-MM-DD` date, inclusive   |
+| `--all`               | `false`       | Scan all history; overrides the default 30-day window                    |
+| `--agent`             |               | Filter by agent name                                                     |
+| `--breakdown`         | `false`       | Show per-model rows and populate detailed JSON breakdown arrays          |
+| `--offline`           | `false`       | Read the local archive without sync or pricing fetches                   |
+| `--no-sync`           | `false`       | Skip source refresh; daemon may collect in the background                |
+| `--timezone`          | system        | IANA timezone name for date bucketing                                    |
+| `--local`             | `false`       | Read the local archive instead of the saved remote                       |
+| `--server`            |               | Remote daemon URL                                                        |
+| `--server-token-file` |               | File containing bearer token for explicit `--server` requests            |
 
 When the window includes Codex Cloud sessions that have only plan usage, the
 report leaves them out of the totals and prints "note: N sessions billed as plan
@@ -1631,21 +1641,24 @@ a resolved date range, using the same report model as the web UI's
 agentsview report activity [flags]
 ```
 
-| Flag         | Default   | Description                                           |
-| ------------ | --------- | ----------------------------------------------------- |
-| `--preset`   |           | Range preset: `day`, `week`, `month`, or `custom`     |
-| `--date`     | today     | Anchor date for day/week/month presets (`YYYY-MM-DD`) |
-| `--from`     |           | Start instant for custom range (RFC3339)              |
-| `--to`       |           | End instant for custom range (RFC3339)                |
-| `--timezone` | system    | IANA timezone for range bucketing                     |
-| `--bucket`   | automatic | Bucket size: `5m`, `15m`, `1h`, `1d`, or `1w`         |
-| `--project`  |           | Filter by project                                     |
-| `--agent`    |           | Filter by agent name                                  |
-| `--machine`  |           | ID, alias, ID/alias list, or unique display name      |
-| `--format`   | `human`   | Output format: `human` or `json`                      |
-| `--json`     | `false`   | Alias for `--format json`                             |
-| `--no-sync`  | `false`   | Skip on-demand sync before querying                   |
-| `--offline`  | `false`   | Use fallback pricing only                             |
+| Flag                  | Default   | Description                                                   |
+| --------------------- | --------- | ------------------------------------------------------------- |
+| `--preset`            |           | Range preset: `day`, `week`, `month`, or `custom`             |
+| `--date`              | today     | Anchor date for day/week/month presets (`YYYY-MM-DD`)         |
+| `--from`              |           | Start instant for custom range (RFC3339)                      |
+| `--to`                |           | End instant for custom range (RFC3339)                        |
+| `--timezone`          | system    | IANA timezone for range bucketing                             |
+| `--bucket`            | automatic | Bucket size: `5m`, `15m`, `1h`, `1d`, or `1w`                 |
+| `--project`           |           | Filter by project                                             |
+| `--agent`             |           | Filter by agent name                                          |
+| `--machine`           |           | ID, alias, ID/alias list, or unique display name              |
+| `--format`            | `human`   | Output format: `human` or `json`                              |
+| `--json`              | `false`   | Alias for `--format json`                                     |
+| `--no-sync`           | `false`   | Skip on-demand sync before querying                           |
+| `--offline`           | `false`   | Read the local archive with fallback pricing                  |
+| `--local`             | `false`   | Read the local archive instead of the saved remote            |
+| `--server`            |           | Remote daemon URL                                             |
+| `--server-token-file` |           | File containing bearer token for explicit `--server` requests |
 
 **Examples:**
 
@@ -1954,16 +1967,20 @@ ______________________________________________________________________
 
 ### `agentsview project list`
 
-List all projects in the local database with their session counts.
+List all projects in the selected archive with their session counts. Without a
+target flag, the command follows the configured default remote.
 
 ```bash
 agentsview project list [flags]
 ```
 
-| Flag       | Default | Description                      |
-| ---------- | ------- | -------------------------------- |
-| `--format` | `human` | Output format: `human` or `json` |
-| `--json`   | `false` | Alias for `--format json`        |
+| Flag                  | Default | Description                                                   |
+| --------------------- | ------- | ------------------------------------------------------------- |
+| `--format`            | `human` | Output format: `human` or `json`                              |
+| `--json`              | `false` | Alias for `--format json`                                     |
+| `--local`             | `false` | Read the local archive instead of the saved remote            |
+| `--server`            |         | Remote daemon URL                                             |
+| `--server-token-file` |         | File containing bearer token for explicit `--server` requests |
 
 **Examples:**
 
@@ -2007,11 +2024,14 @@ model.
 agentsview session health [session-id] [flags]
 ```
 
-| Flag       | Default | Description                                            |
-| ---------- | ------- | ------------------------------------------------------ |
-| `--format` | `human` | Output format: `human` or `json`                       |
-| `--json`   | `false` | Alias for `--format json`                              |
-| `--limit`  | `20`    | Number of sessions to list when no session ID is given |
+| Flag                  | Default | Description                                                   |
+| --------------------- | ------- | ------------------------------------------------------------- |
+| `--format`            | `human` | Output format: `human` or `json`                              |
+| `--json`              | `false` | Alias for `--format json`                                     |
+| `--limit`             | `20`    | Number of sessions to list when no session ID is given        |
+| `--local`             | `false` | Read the local archive instead of the saved remote            |
+| `--server`            |         | Remote daemon URL                                             |
+| `--server-token-file` |         | File containing bearer token for explicit `--server` requests |
 
 **Examples:**
 
@@ -2033,22 +2053,27 @@ ______________________________________________________________________
 ### `agentsview report stats`
 
 View experimental, window-scoped workspace analytics across sessions and git
-activity. For the full write-up, see [Stats](/docs/stats/).
+activity. It follows the configured default remote; use `--local`, `--server`,
+or `--server-token-file` to select a target. Servers without session stats
+cannot serve this report. For details, see [Stats](/docs/stats/).
 
 ```bash
 agentsview report stats [flags]
 ```
 
-| Flag                | Default | Description                                                           |
-| ------------------- | ------- | --------------------------------------------------------------------- |
-| `--format`          | `human` | Output format: `human` or `json`                                      |
-| `--json`            | `false` | Alias for `--format json`                                             |
-| `--since`           | `28d`   | Start of window, either `YYYY-MM-DD` or a compact duration like `28d` |
-| `--until`           |         | End of window as `YYYY-MM-DD`                                         |
-| `--agent`           | `all`   | Restrict to one agent or use `all`                                    |
-| `--include-project` |         | Repeatable project allowlist                                          |
-| `--exclude-project` |         | Repeatable project blocklist                                          |
-| `--timezone`        | local   | Timezone used for temporal reporting                                  |
+| Flag                  | Default | Description                                                           |
+| --------------------- | ------- | --------------------------------------------------------------------- |
+| `--format`            | `human` | Output format: `human` or `json`                                      |
+| `--json`              | `false` | Alias for `--format json`                                             |
+| `--since`             | `28d`   | Start of window, either `YYYY-MM-DD` or a compact duration like `28d` |
+| `--until`             |         | End of window as `YYYY-MM-DD`                                         |
+| `--agent`             | `all`   | Restrict to one agent or use `all`                                    |
+| `--include-project`   |         | Repeatable project allowlist                                          |
+| `--exclude-project`   |         | Repeatable project blocklist                                          |
+| `--timezone`          | local   | Timezone used for temporal reporting                                  |
+| `--local`             | `false` | Read the local archive instead of the saved remote                    |
+| `--server`            |         | Remote daemon URL                                                     |
+| `--server-token-file` |         | File containing bearer token for explicit `--server` requests         |
 
 **Examples:**
 
@@ -2385,6 +2410,9 @@ Access session data programmatically from scripts, automation agents, and CI
 jobs. For full documentation, including stability guarantees, transport
 auto-detection, and every subcommand, see [Session API](/docs/session-api/).
 
+A configured [default remote](/docs/configuration/#default-remote-reads)
+serves ordinary reads. Use `--local` to select the workstation archive.
+
 Machine filters accept exact IDs, aliases, comma-separated ID or alias lists,
 or a unique whole display label. A valid 32-hex installation ID takes
 precedence even when it has no stored sessions, while unknown or ambiguous
@@ -2418,26 +2446,43 @@ agentsview session parent <id> <parent>  # record the launching session
 `session export` can locate the source through saved rows during a scoped
 parser upgrade. It reads the current source file.
 
-`session materialize <id> --cwd <path>` installs the original Claude Code or Pi
-transcript, and Claude's native companions, for an existing local checkout,
-then prints a resume command. It reads the local archive without starting a
-daemon and finds originals in configured local roots, remote mirrors,
-configured S3 roots, or, for Claude, configured archive snapshots
-(`[[archive_sources]]` with `snapshot` and `repository`). For a
-snapshot-backed Claude session, it installs the transcript and companions kept
-by that snapshot without changing the archive or keeping an on-disk cache, and
-refuses when the snapshot is unconfigured, missing, or busy, or when saved
-records are ambiguous. Directory captures cannot materialize native sessions,
-Pi sessions are not installed from snapshots, and Codex is not yet supported.
-Archive-only Claude fork sessions cannot be installed; select a
-session with a native Claude UUID. The transcript and companions together are
-limited to 512 MiB. `--server`, `--server-token-file`, and `--pg` are
-unavailable. Use `--json` for the source, installed paths, checkout, command,
-and installed or unchanged status. Claude's native home and supported
-environment overrides determine the destination, independently of discovery
-roots. Local companions must resolve inside the configured root when the
-transcript is inside it; an externally linked project is confined to that
-project. Remote mirror files must remain inside the mirror root.
+`session materialize <id> --cwd <path>` installs an original Claude Code
+transcript with its native companions, a Pi transcript, or a Codex thread with
+its history for an existing local checkout, then prints a resume command. It
+reads the local archive without starting a daemon and finds originals in
+configured local roots, remote mirrors, or configured S3 roots. Claude and
+Codex also support configured archive snapshots (`[[archive_sources]]` with
+`snapshot` and `repository`), the local retained archive, and configured
+directory attachments that own the session; Pi has no retained captures and
+uses none of these archive sources. For local sessions, configured originals
+are tried first; a retained original is used when the configured source is
+unavailable. A seeded local session can use a uniquely matching recorded source
+without reparsing. If an owning snapshot is unavailable before selection, an
+equivalent configured directory attachment can be used. Recovery installs the
+saved files without changing the archive or keeping an on-disk cache. It
+refuses ambiguous saved records or a busy owning snapshot.
+
+Retained and directory recovery needs an idle, prepared raw vault. Stop the
+owner and retry if the vault is busy; an unprepared vault or an uncheckpointed
+directory database requires its owner to prepare it first. Directory recovery
+takes the existing application lock in shared read-only mode; attach the
+directory or start its owner once to create the lock before using recovery.
+Reconstruction requires temporary scratch space. Snapshot recovery also needs
+scratch space for a saved archive database of up to 16 GiB and holds a
+snapshot repository lease; if the repository is busy, retry after the other
+operation finishes.
+
+Archive-only Claude fork sessions cannot be installed; select a session with a
+native Claude UUID. The transcript and companions together are limited to 512
+MiB and are buffered in memory. `--server`, `--server-token-file`, and `--pg`
+are unavailable. Use `--json` for the source, installed paths, checkout,
+command, and installed or unchanged status. Archive recovery reports
+`snapshot:<id>`, `directory:<archive-id>`, or `retained:<archive-id>` as its
+source. Claude's native home and supported environment overrides determine the
+destination, independently of discovery roots. Local companions must resolve
+inside the configured root when the transcript is inside it; an externally
+linked project is confined to that project. Remote mirror files must remain
+inside the mirror root.
 An explicitly set `CLAUDE_CONFIG_DIR` must be an absolute path; the printed
 command preserves its spelling so Claude uses the same credentials.
 
@@ -2466,6 +2511,19 @@ Materialize after Claude and any S3 uploader finish; S3 files can otherwise
 reflect different upload moments.
 If the destination is a configured Claude source root, a later sync may also
 discover the installed copy as a separate local session.
+
+For Codex, the command installs the newest available page of the thread and its
+complete `history_base` chain under the Codex sessions directory, keeping their
+original names and bytes, including compressed files. It prefers live over
+archived originals and plain over compressed copies, and refuses two
+equal-ranked copies of one page. Different bytes already installed for the same
+rollout are refused before anything is written; when the newest page already
+holds this session with appended turns, the error includes its resume command.
+The printed `codex resume <thread> -C <checkout>` command resumes the thread in
+the requested checkout; when `CODEX_HOME` is set, the command sets it to the
+absolute Codex home the thread was installed in. Codex may still pick an
+already-running thread, a path from its own index, or a newer rollout of the
+thread before the installed files; materialization does not update its index.
 
 In `session compactions`, `--limit` counts sessions per page rather than
 response bytes, and `--limit 0` uses the default of 20. Keep the same

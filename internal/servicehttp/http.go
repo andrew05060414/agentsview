@@ -106,9 +106,10 @@ const recallNonRecordingAPIVersion = 4
 // HTTPServerCapabilities is the subset of version metadata needed to expose
 // client features safely for an explicitly selected daemon.
 type HTTPServerCapabilities struct {
-	ReadOnly           bool `json:"read_only"`
-	APIVersion         int  `json:"api_version"`
-	NonRecordingRecall bool
+	SessionStatsAvailable bool
+	ReadOnly              bool `json:"read_only"`
+	APIVersion            int  `json:"api_version"`
+	NonRecordingRecall    bool
 	// FrictionReadable is set when the server's store serves friction reads.
 	FrictionReadable bool
 	DocbankEnabled   bool `json:"docbank_enabled"`
@@ -192,7 +193,7 @@ func probeHTTPServerCapabilities(ctx context.Context, api *apiclient.Client) (HT
 		return HTTPServerCapabilities{},
 			fmt.Errorf("probing server capabilities: %w", err)
 	}
-	return HTTPServerCapabilities{DocbankEnabled: response.JSON200.DocbankEnabled != nil && *response.JSON200.DocbankEnabled, ReadOnly: response.JSON200.ReadOnly != nil && *response.JSON200.ReadOnly, APIVersion: int(response.JSON200.APIVersion), NonRecordingRecall: response.HTTPResponse.Header.Get("X-Agentsview-Recall-Queries") == "non-recording", FrictionReadable: response.JSON200.FrictionReadable != nil && *response.JSON200.FrictionReadable}, nil
+	return HTTPServerCapabilities{SessionStatsAvailable: response.JSON200.SessionStatsAvailable, DocbankEnabled: response.JSON200.DocbankEnabled != nil && *response.JSON200.DocbankEnabled, ReadOnly: response.JSON200.ReadOnly != nil && *response.JSON200.ReadOnly, APIVersion: int(response.JSON200.APIVersion), NonRecordingRecall: response.HTTPResponse.Header.Get("X-Agentsview-Recall-Queries") == "non-recording", FrictionReadable: response.JSON200.FrictionReadable != nil && *response.JSON200.FrictionReadable}, nil
 }
 
 func (b *httpBackend) SupportsRecallQueries() bool { return b.recallQueries }
@@ -370,7 +371,13 @@ func (b *httpBackend) requireRawLookup(ctx context.Context) error {
 func (b *httpBackend) List(
 	ctx context.Context, f service.ListFilter,
 ) (*service.SessionList, error) {
-	if len(f.Labels) > 0 || f.PR != "" {
+	// An older server would ignore the model filter and return every session.
+	// The model API also includes annotations, so a combined filter probes once.
+	if f.Model != "" {
+		if err := b.requireAPIVersion(ctx, service.SessionModelFilterAPIVersion, "the session model filter"); err != nil {
+			return nil, err
+		}
+	} else if len(f.Labels) > 0 || f.PR != "" {
 		if err := b.requireAPIVersion(ctx, service.SessionAnnotationsAPIVersion, "session labels, parent links, or their filters"); err != nil {
 			return nil, err
 		}
@@ -382,7 +389,7 @@ func (b *httpBackend) List(
 	if f.IDs != nil && len(f.IDs) == 0 {
 		// Empty IDs selects no sessions at the service layer. Keep it local so
 		// the HTTP endpoint's non-empty CSV validation remains unchanged.
-		return &service.SessionList{Sessions: []db.Session{}}, nil
+		return &service.SessionList{Sessions: []db.Session{}, ModelsAvailable: true}, nil
 	}
 	api, err := b.apiClient(b.client)
 	if err != nil {
@@ -509,6 +516,9 @@ func filterToQuery(f service.ListFilter) (*apiclient.GetAPIV1SessionsQuery, erro
 	}
 	if len(f.Labels) > 0 {
 		q.Label = f.Labels
+	}
+	if f.Model != "" {
+		q.Model = new(f.Model)
 	}
 	if f.PR != "" {
 		q.Pr = new(f.PR)

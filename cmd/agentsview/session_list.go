@@ -40,7 +40,7 @@ func newSessionListCommand() *cobra.Command {
 		minToolFailures                                  int
 		hasSecret                                        bool
 		labels                                           []string
-		pr                                               string
+		pr, model                                        string
 		cursor                                           string
 		limit                                            int
 		sort                                             string
@@ -90,6 +90,7 @@ func newSessionListCommand() *cobra.Command {
 				HealthGrade:        healthGrade,
 				HasSecret:          hasSecret,
 				Labels:             labels,
+				Model:              model,
 				PR:                 pr,
 				Cursor:             cursor,
 				Limit:              limit,
@@ -133,7 +134,7 @@ func newSessionListCommand() *cobra.Command {
 			}
 			f.OrderBy = db.FormatSortSpec(keys)
 
-			svc, cleanup, err := resolveService(cmd)
+			svc, cleanup, err := resolveSavedReadService(cmd)
 			if err != nil {
 				return err
 			}
@@ -220,6 +221,8 @@ func newSessionListCommand() *cobra.Command {
 		"Minimum tool-failure signal count (0 is a valid filter)")
 	flags.BoolVar(&hasSecret, "has-secret", false,
 		"Only sessions with detected secret leaks")
+	flags.StringVar(&model, "model", "",
+		"Only sessions with a message or usage event recorded under this exact model name (any time in the session; date filters select by session activity)")
 	flags.StringArrayVar(&labels, "label", nil,
 		"Only sessions carrying this exact label (repeat to require several)")
 	flags.StringVar(&pr, "pr", "",
@@ -334,7 +337,7 @@ func printSessionListHuman(
 	}
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 	hasAccount := slices.ContainsFunc(list.Sessions, func(s db.Session) bool { return s.Account != "" })
-	fmt.Fprint(tw, "\tID\tAGE\tAGENT\tPROJECT\tBRANCH\tMSGS\tNAME\tCWD")
+	fmt.Fprint(tw, "\tID\tAGE\tAGENT\tPROJECT\tBRANCH\tMSGS\tMODELS\tNAME\tCWD")
 	if hasAccount {
 		fmt.Fprint(tw, "\tACCOUNT")
 	}
@@ -345,7 +348,7 @@ func printSessionListHuman(
 			marker = activeMarker
 		}
 		name := truncName(sessionDisplayName(s), sessionNameWidth)
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s",
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s",
 			marker,
 			sanitizeTerminal(s.ID),
 			humanizeSessionAge(s, now),
@@ -353,6 +356,7 @@ func printSessionListHuman(
 			sanitizeTerminal(orEmDash(s.Project)),
 			sanitizeTerminal(orEmDash(s.GitBranch)),
 			s.MessageCount,
+			sanitizeTerminal(sessionModelsCell(s.Models, !list.ModelsAvailable)),
 			sanitizeTerminal(name),
 			sanitizeTerminal(collapseHome(s.Cwd, home)),
 		)

@@ -1,5 +1,5 @@
 ---
-last_edited: 2026-12-01
+last_edited: 2026-12-09
 ---
 
 # Session Format Source Inventory
@@ -706,11 +706,18 @@ fixtures retain this field; missing identities remain source-local.
   in a version 1 record before the first chain entry as the parent, unless a
   later `clear` entry started unrelated work, finds its transcript in the
   fork's project directory or another one under the same root, and skips the
-  sibling election. Reverified 2026-08-09 by fork-resuming a transcript
-  containing a uuid-less `queued_command` attachment: only uuid-bearing chain
-  entries are replayed into the fork; uuid-less records (queued commands,
-  queue-operations, ai-title, mode) never appear in the replay region, so
-  every uuid-less line in a fork transcript is the fork's own. Reverified
+  sibling election. A fork whose own entries carry `forkedFrom.sessionId`
+  needs none of that: the leading run of marked entries, up to the first
+  unmarked entry, is copied history, and the last marker in it names the
+  parent when no record does. The trim drops that run, so copied rows reach no
+  table, and re-roots the first own entry. A version 1 `subprocess` entry
+  whose `started` field names the current session identifies its launcher;
+  entries inherited from an earlier session do not. Reverified 2026-08-09 by
+  fork-resuming a transcript containing a uuid-less `queued_command`
+  attachment: only uuid-bearing chain entries are replayed into the fork;
+  uuid-less records (queued commands, queue-operations, ai-title, mode) never
+  appear in the replay region, so every uuid-less line in a fork transcript is
+  the fork's own. Reverified
   2026-08-09 by forking a fully bg-marked transcript with a plain non-bg
   `--fork-session` process: every replayed line in the new transcript carries
   no `sessionKind` — the writer re-stamps the current process's kind on each
@@ -857,6 +864,29 @@ fixtures retain this field; missing identities remain source-local.
   `apply_patch` file headers from those structured `tools.*` arguments without
   inspecting `cmd`/`command` shell text. Data version 213 reparses Codex
   sources in place.
+
+- **Native resume materialization (checked 2026-11-12 at
+  `6b9826e3aa83b1a5947db50f4332cb9c65f1b340`):** The
+  [resolver](https://github.com/openai/codex/blob/6b9826e3aa83b1a5947db50f4332cb9c65f1b340/codex-rs/thread-store/src/local/thread_rollout_resolver.rs)
+  selects native rollout paths, including paths already known to a running
+  writer or the state database. The
+  [lineage reader](https://github.com/openai/codex/blob/6b9826e3aa83b1a5947db50f4332cb9c65f1b340/codex-rs/thread-store/src/local/rollout_lineage.rs)
+  follows `history_base` across rollout IDs and checks cutoff bounds. The
+  [rollout list](https://github.com/openai/codex/blob/6b9826e3aa83b1a5947db50f4332cb9c65f1b340/codex-rs/rollout/src/list.rs)
+  supplies the dated filename layout, selects the newest thread rollout by
+  timestamp and ID, and searches live before archived rollouts. Its filesystem
+  traversal follows an explicitly linked native root, but skips linked
+  descendant directories and files. The
+  [compression reader](https://github.com/openai/codex/blob/6b9826e3aa83b1a5947db50f4332cb9c65f1b340/codex-rs/rollout/src/compression.rs)
+  chooses a plain file before its compressed sibling. The
+  [prefix reader](https://github.com/openai/codex/blob/6b9826e3aa83b1a5947db50f4332cb9c65f1b340/codex-rs/rollout/src/seekable_reader.rs)
+  checks the cutoff against decoded bytes. Materialization preserves the
+  original bytes and installs the newest available page and its ancestors
+  without modifying Codex state or launching Codex. The pinned
+  [CLI resume arguments](https://github.com/openai/codex/blob/6b9826e3aa83b1a5947db50f4332cb9c65f1b340/codex-rs/cli/src/cli_main.rs#L348-L370)
+  and
+  [resume test](https://github.com/openai/codex/blob/6b9826e3aa83b1a5947db50f4332cb9c65f1b340/codex-rs/cli/src/cli_main.rs#L4222-L4261)
+  establish the session ID and `-C` checkout arguments.
 
 - **Imported Claude Code sessions (rechecked 2026-12-05 at
   `c0d47262f33fdb866e2012baad52cf6584e37c03`):** Codex imports sessions from
@@ -2724,8 +2754,9 @@ fixtures retain this field; missing identities remain source-local.
 
 ## OpenCode (`opencode`)
 
-**V2 cost check (2026-12-08, issue #3686):** Cloned upstream at `0afceeb6baa0a3fce32a61ab2f961b4351d5fd13`.
-Each v2 assistant row holds one model request. When the step ends, the
+**V2 cost check (2026-12-08, issue #3686):** Cloned upstream at
+`0afceeb6baa0a3fce32a61ab2f961b4351d5fd13`. Each v2 assistant row holds one
+model request. When the step ends, the
 [message updater](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/core/src/session/message-updater.ts#L276)
 copies the step's `cost` and `tokens` onto the row.
 [`SessionUsage.record`](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/core/src/session/usage.ts#L57)
@@ -2734,8 +2765,8 @@ GitHub Copilot's charge comes from its `total_nano_aiu`
 ([billing](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/ai/src/protocols/shared.ts#L74)). Other endpoints
 get the catalog estimate. ChatGPT subscription models have no rates
 ([chatgpt.ts](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/core/src/plugin/provider/chatgpt.ts#L344)), so
-they record $0. Completed and failed compaction rows store the summary
-request's `cost` and `tokens` in
+they record $0. Completed and failed compaction rows store the summary request's
+`cost` and `tokens` in
 [`CompactionUsage`](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/schema/src/session-message.ts#L259).
 Completed ones also store its `model`
 ([compaction.ts](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/core/src/session/compaction.ts#L976)).
@@ -2747,14 +2778,14 @@ publishes
 [`cost: 0`](https://github.com/anomalyco/opencode/blob/dff8fbc149fb7492e4f07b713ac31ea70d9a541c/packages/core/src/session/runner/llm.ts#L338)
 for every step. Builds from v2.0.27 (`5caf1f9f6f5f30e13fc50a788ad953d97ae3748f`,
 "promote v2 to dev") compute the catalog cost. Builds from v2.2.0
-(`4cba1b7f5ded9b9fb3a3336baa1510b1ed3378aa`) prefer the reported charge.
-Kilo's current v2 writer still
+(`4cba1b7f5ded9b9fb3a3336baa1510b1ed3378aa`) prefer the reported charge. Kilo's
+current v2 writer still
 [hardcodes 0](https://github.com/Kilo-Org/kilocode/blob/1f7d26fa15a776228f1e51668d606bae74b56790/packages/core/src/session/runner/llm.ts#L344).
 `time.streamed` separates the two kinds of row. The
-[updater](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/core/src/session/message-updater.ts#L268) stamps
-it when a step streams. It first appears at
-`91028a690be4ae763141878b6c3f57b43c585d80` on the v2 branch, where the step
-cost is
+[updater](https://github.com/anomalyco/opencode/blob/0afceeb6baa0a3fce32a61ab2f961b4351d5fd13/packages/core/src/session/message-updater.ts#L268)
+stamps it when a step streams. It first appears at
+`91028a690be4ae763141878b6c3f57b43c585d80` on the v2 branch, where the step cost
+is
 [already calculated](https://github.com/anomalyco/opencode/blob/91028a690be4ae763141878b6c3f57b43c585d80/packages/core/src/session/runner/llm.ts#L397).
 Neither the hardcoding writers nor Kilo ever set it. Agentsview therefore keeps
 an assistant row's `cost` as a recorded cost when it is above zero, or when it
@@ -2763,13 +2794,13 @@ is zero on a row with `time.streamed`. Rows the
 copied carry the legacy message cost and no `time.streamed`, so their positive
 costs are kept and their zeros are not. A completed compaction with a model
 becomes a hidden usage-only assistant row placed before its boundary, carrying
-that request's tokens and recorded cost. A failed compaction names no model,
-so its usage is left out. As for v1, a recorded cost prices a row only when the
+that request's tokens and recorded cost. A failed compaction names no model, so
+its usage is left out. As for v1, a recorded cost prices a row only when the
 catalog has no rate. Data version 215 reparses the four OpenCode-family
 providers in place. `TestOpenCodeV2RecordedCost`,
 `TestOpenCodeV2CompactionUsage`, and `TestOpenCodeV2RecordedCostsReachUsage`
-cover parsing through pricing. The synthetic corpus input
-`opencode-v2-cost.db` guards the stored output.
+cover parsing through pricing. The synthetic corpus input `opencode-v2-cost.db`
+guards the stored output.
 
 **Part rows check (2026-12-01):** OpenCode
 [v2.4.0](https://github.com/anomalyco/opencode/releases/tag/v2.4.0) saves each
@@ -3033,10 +3064,11 @@ preservation of archived messages for OpenCode, Kilo, MiMoCode, and Icodemate.
   costs as a recorded cost (data version 176), which prices the message only
   when the catalog has no rate for its model. The message `cost` is not used,
   because Kilo and MiMo Code add costs that belong to other requests to it.
-  The v2 path's recorded costs are described in the V2 cost check above. Reverified 2026-09-07: the pinned `message-v2.ts`
-  hydrates message data independently of its part rows. Agentsview retains
-  model identity even when no recognized token fields are available;
-  usage-only resync guards check model loss before checking token counts.
+  The v2 path's recorded costs are described in the V2 cost check above.
+  Reverified 2026-09-07: the pinned `message-v2.ts` hydrates message data
+  independently of its part rows. Agentsview retains model identity even when
+  no recognized token fields are available; usage-only resync guards check
+  model loss before checking token counts.
 
 - **Usage-only records (checked 2026-11-11 at `v1.19.5`, the last release that
   writes the v1 tables):** On every `step-finish`,
@@ -3855,6 +3887,21 @@ schemas keep their existing ordering behavior.
   retain emitted members and mark removed members source-missing, missing
   whole containers preserve archived members, and unsupported encrypted
   layouts remain non-authoritative for archive reconciliation.
+- **Sessions without messages (2026-12-10):** Legacy stores list title-only
+  drafts (`sessionId`, `title`, `createdAt`, `updatedAt`, `messages: []`) next
+  to real sessions; issue #3813 found one or more in each of 35 legacy
+  workspace stores. A draft holds no transcript, so the parser omits it and
+  still reports a complete store, and a store that lists only drafts is a
+  valid empty store. The encrypted layout leaves stubs of the same shape
+  (`isCurrent`, `sessionId`, `messages: []`, per issue #1210) and keeps their
+  transcripts in an encrypted `ModularData/ai-agent/database.db` beside the
+  profile. When that file is present, whatever the profile directories are
+  named, a stub keeps its store incomplete, so it never lets sync mark an
+  archived chat missing, and a store that lists only stubs under a default
+  profile root stays the unsupported layout. Coverage:
+  `TestTraeLegacyDraftsKeepContainerComplete`,
+  `TestTraeEncryptedStubKeepsArchivedMemberPresent`, and
+  `TestSyncTraeLegacyDraftsDoNotFailPasses`.
 
 ## Visual Studio Copilot (`visualstudio-copilot`)
 
@@ -3878,6 +3925,20 @@ schemas keep their existing ordering behavior.
 
 ## Pi (`pi`)
 
+- **Raw capture (2026-12-09):** Reverified against the pinned upstream sources
+  and synthetic capture, upload, and hosted replay fixtures across Pi, Oh My
+  Pi, OMO, StepCode, and Prime Agent. Raw plans preserve primary physical
+  JSONL bytes (including malformed files) and include valid in-root parent
+  transcripts consulted for fork or subagent lineage, omitting non-session,
+  unreadable, out-of-root, unsafe symlink, and case-colliding dependencies.
+  Hosted replay confines parent header reads via `os.Root` and derives project
+  and skill metadata lexically without touching worker filesystems. Coverage:
+  `TestPiRawCaptureFamily`, `TestPiRawCaptureDiscoveryErrorsAndSymlinkCycles`,
+  `TestPiRawCaptureParentSafetyAndValidation`,
+  `TestProviderParserHostedPiFamilyParents`,
+  `TestProviderParserHostedStoredParentReference`,
+  `TestLocalReparseKeepsPiParentLinks`, `TestImporterKeepsPiParentLinks`, and
+  `TestPiRawSyncCaptureUploadDeriveLifecycle`.
 - **Dialogue projection:** Reverified 2026-10-17 against Pi block-order and
   ingest fixtures. Text blocks retain quoted markers, thinking blocks populate
   `thinking_text`, and tool calls retain their separate inputs and results.
@@ -4028,6 +4089,12 @@ schemas keep their existing ordering behavior.
 
 ## Prime Agent (`prime-agent`)
 
+- **Raw capture (2026-12-09):** Reverified for flat session roots and
+  path-valued fork parents using the shared Pi-family raw capture planner
+  (`internal/parser/pi_raw_capture.go`). Coverage: `TestPiRawCaptureFamily`,
+  `TestProviderParserHostedPiFamilyParents`, and
+  `TestPiRawSyncCaptureUploadDeriveLifecycle`.
+
 - **Format:** Pi-family, tree-structured JSONL with current saved sessions
   stored directly under a flat session directory.
 
@@ -4073,6 +4140,12 @@ schemas keep their existing ordering behavior.
 
 ## OMO (`omo`)
 
+- **Raw capture (2026-12-09):** Reverified for recursive sessions, structural
+  subagent parents, and Pi-compatible fork headers using the shared Pi-family
+  raw capture planner. Coverage: `TestPiRawCaptureFamily`,
+  `TestProviderParserHostedPiFamilyParents`, and
+  `TestPiRawSyncCaptureUploadDeriveLifecycle`.
+
 - **Format:** Pi-family, tree-structured JSONL, one file per session under an
   encoded working-directory folder below `~/.omo/agent/sessions/`.
 
@@ -4106,6 +4179,13 @@ schemas keep their existing ordering behavior.
   that pointed at `~/.omo` keep their `pi:` rows.
 
 ## Oh My Pi (`omp`)
+
+- **Raw capture (2026-12-09):** Reverified for project sessions, nested
+  structural subagent parents, leading title slots, and explicit path-valued
+  parents using the shared Pi-family raw capture planner. Coverage:
+  `TestPiRawCaptureFamily`, `TestProviderParserHostedPiFamilyParents`,
+  `TestProviderParserHostedStoredParentReference`, and
+  `TestPiRawSyncCaptureUploadDeriveLifecycle`.
 
 - **Format:** Pi-family JSONL with Oh My Pi session entry and persistence
   extensions.
@@ -4160,6 +4240,12 @@ schemas keep their existing ordering behavior.
   the URI in the Pi-family read path and decodes the name before storing it.
 
 ## StepCode (`stepcode`)
+
+- **Raw capture (2026-12-09):** Reverified for recursive project sessions and
+  Pi-compatible parent headers using the shared Pi-family raw capture planner.
+  Coverage: `TestPiRawCaptureFamily`,
+  `TestProviderParserHostedPiFamilyParents`, and
+  `TestPiRawSyncCaptureUploadDeriveLifecycle`.
 
 - **Format:** Pi-family JSONL. StepCode distributes the Pi coding-agent harness
   as a product, so it reuses Pi's session file, entry types, and tree
@@ -6142,6 +6228,21 @@ schemas keep their existing ordering behavior.
   into `session_name` on parse and native-title reconciliation (excluding
   `implicit/` sessions) with precedence `conversation_summaries.title`, then
   `annotations/<uuid>.pbtxt`. Evidence remains `no-public-source`.
+
+- **T3 Code delegation links (checked 2026-12-10):** Verified against T3 Code
+  0.1.14 and a local `~/.t3/userdata/statev2.sqlite`. Its delegate tool writes
+  `orchestration_v2_projection_subagents` rows (`origin = 'app_owned'`,
+  `run_id`, `child_thread_id`, `started_at`), whose run and thread resolve
+  through `orchestration_v2_projection_runs` and
+  `orchestration_v2_projection_provider_threads.payload_json`
+  (`nativeThreadRef.driver` and `nativeId`). Observed drivers on disk are
+  `claudeAgent`, `codex`, and `antigravity`. The 0.1.14 binary also names
+  `kiro`, `cursor`, `grok`, `muse`, `opencode`, `pi`, `acpRegistry`,
+  `openaiCompatible`, `fx`, and `remote` drivers;
+  `parser.T3SessionID` maps every driver that has an AgentsView agent and
+  leaves `acpRegistry`, `openaiCompatible`, `fx`, and `remote` runs top-level. The native ID shape
+  of the `kiro`, `cursor`, `grok`, `muse`, `opencode`, and `pi` drivers is
+  unverified against recorded data. Evidence remains `no-public-source`.
 
 ## iFlow CLI (`iflow`)
 

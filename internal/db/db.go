@@ -785,9 +785,15 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // (217: populate thinking_text on OpenCode v1 and v2 reasoning parts while
 // keeping inline [Thinking] markers unchanged. Re-parse OpenCode-family
 // sources in place; source and session identities are unchanged.)
+// (218: resolve stored parent paths through StoredPathResolver in Pi-family
+// parsers so legacy remote imports link cross-directory parents by header ID.
+// Re-parse Pi, OMP, OMO, StepCode, and Prime Agent sources in place; source
+// and session identities are unchanged.)
+// (219: drop a marked Claude fork's copied lead-in and link subprocess
+// launchers; reparse Claude in place.)
 const (
 	codexUsageClassificationDataVersion = 204
-	dataVersion                         = 217
+	dataVersion                         = 219
 )
 
 const archiveOnlyVersionBase = 1 << 20
@@ -1188,6 +1194,12 @@ type Reader interface {
 	QueryRowContext(
 		ctx context.Context, query string, args ...any,
 	) *sql.Row
+}
+
+// BeginReadTx borrows a guarded reader connection for a coherent read.
+// The caller must close the transaction before the database is reopened.
+func (db *DB) BeginReadTx(ctx context.Context) (*sql.Tx, error) {
+	return db.getReader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 }
 
 type readerHandle struct {
