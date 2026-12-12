@@ -119,6 +119,14 @@ func init() {
 			{file: "poolside/simple.ndjson", want: "Hello, can you help me?"},
 		},
 	})
+	registerProviderFuzzTarget(providerFuzzTarget{
+		agent: AgentAlma,
+		place: placeAlmaFuzzInput,
+		seeds: []providerFuzzSeed{
+			{file: "alma/user_parts.json", want: "Add an Alma session parser"},
+			{file: "alma/assistant_tools.json", want: "Listing the workspace files now."},
+		},
+	})
 }
 
 func FuzzProviderGoose(f *testing.F) { fuzzProvider(f, AgentGoose) }
@@ -144,6 +152,8 @@ func FuzzProviderKiro(f *testing.F) { fuzzProvider(f, AgentKiro) }
 func FuzzProviderKiroIDE(f *testing.F) { fuzzProvider(f, AgentKiroIDE) }
 
 func FuzzProviderPoolside(f *testing.F) { fuzzProvider(f, AgentPoolside) }
+
+func FuzzProviderAlma(f *testing.F) { fuzzProvider(f, AgentAlma) }
 
 // openProviderFuzzDB creates a SQLite database at path with schema applied.
 // The caller closes it before the provider reads the file.
@@ -309,6 +319,23 @@ func placeShelleyFuzzInput(t *testing.T, root string, data []byte) {
 	seedShelleyMessage(t, db, "cFUZZ1", 1, 1, "user", string(data), "", "", "2026-06-15T10:00:00Z")
 	seedShelleyMessage(t, db, "cFUZZ1", 2, 1, "agent", string(data), "", "", "2026-06-15T10:00:05Z")
 	seedShelleyMessage(t, db, "cFUZZ1", 3, 1, "tool", string(data), "", "", "2026-06-15T10:00:06Z")
+	require.NoError(t, db.Close())
+}
+
+// placeAlmaFuzzInput stores the input as chat_messages.message alongside a
+// valid non-incognito user turn so the session retains non-empty content even
+// when arbitrary fuzz bytes corrupt the second row.
+func placeAlmaFuzzInput(t *testing.T, root string, data []byte) {
+	t.Helper()
+	db := openProviderFuzzDB(t, filepath.Join(root, AlmaDBName), almaTestSchema)
+	seedAlmaWorkspace(t, db, "wsFUZZ", "/home/user/code/app", "app")
+	seedAlmaThread(t, db, "tFUZZ1", "Fuzz Alma", "openai:gpt-5", "wsFUZZ", "", 0, "",
+		"2026-12-08T00:00:00Z", "2026-12-08T00:01:00Z")
+	seedAlmaMessage(t, db, "tFUZZ1--anchor", "tFUZZ1", 0,
+		`{"id":"tFUZZ1--anchor","role":"user","parts":[{"type":"text","text":"anchor prompt"}]}`,
+		"2026-12-08T00:00:00Z", "", "")
+	seedAlmaMessage(t, db, "tFUZZ1--fuzz", "tFUZZ1", 1, string(data),
+		"2026-12-08T00:01:00Z", "", "")
 	require.NoError(t, db.Close())
 }
 

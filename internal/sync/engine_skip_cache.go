@@ -292,6 +292,14 @@ func (e *Engine) shouldCacheSkip(
 			return false
 		}
 	}
+	if file.Agent == parser.AgentAlma {
+		if filepath.Base(file.Path) == parser.AlmaDBName || filepath.Base(file.Path) == parser.AlmaDBName+"-wal" {
+			return false
+		}
+		if _, _, ok := parser.ParseVirtualSourcePathForBase(file.Path, parser.AlmaDBName); ok {
+			return false
+		}
+	}
 	if file.Agent == parser.AgentTrae {
 		if filepath.Base(file.Path) == "state.vscdb" {
 			return false

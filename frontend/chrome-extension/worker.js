@@ -43,16 +43,17 @@ const owned = new Map(); // platform -> { tab: Promise<Tab>, users: number }
 // race Chrome and pick the same closing or discarded tab again.
 const deadTabs = new Set();
 
-async function acquireTab(platform, config) {
+async function acquireTab(platform, config, skipTabId) {
   const share = (entry) => {
     entry.users++;
     return { entry, tab: entry.tab };
   };
   const entry = owned.get(platform);
   if (entry) return share(entry);
-  const [existing] = (
+  const candidates = (
     await chrome.tabs.query({ url: `${config.origin}/*`, discarded: false })
-  ).filter((tab) => !deadTabs.has(tab.id));
+  ).filter((tab) => tab.id !== skipTabId && !deadTabs.has(tab.id));
+  const existing = candidates.find((tab) => tab.status === "complete") ?? candidates[0];
   if (existing) return { entry: undefined, tab: Promise.resolve(existing) };
   // Another request may have started opening the tab while we were querying.
   const raced = owned.get(platform);
@@ -95,8 +96,9 @@ function tabGone(error) {
 async function fetchOnTab({ id, platform, path }, config) {
   // A tab Chrome killed between requests leaves no reason to fail the run:
   // drop it and retry once on a fresh one.
+  let skipTabId;
   for (let attempt = 0; ; attempt++) {
-    const claim = await acquireTab(platform, config);
+    const claim = await acquireTab(platform, config, skipTabId);
     let tabId;
     try {
       const tab = await claim.tab;
@@ -115,8 +117,11 @@ async function fetchOnTab({ id, platform, path }, config) {
         throw new Error("The page changed during Sync; try Sync again");
       return { ...reply.result, id, version };
     } catch (error) {
-      if (attempt === 0 && tabGone(error)) {
-        if (tabId !== undefined) deadTabs.add(tabId);
+      const stalled = error instanceof Error && error.message === "Browser tab did not load";
+      if (attempt === 0 && (stalled || tabGone(error))) {
+        // A slow user tab may finish later. Skip it only for this retry.
+        if (stalled) skipTabId = tabId;
+        else if (tabId !== undefined) deadTabs.add(tabId);
         if (claim.entry && owned.get(platform) === claim.entry) owned.delete(platform);
         continue;
       }

@@ -156,6 +156,7 @@ func TestStoredSourceHintCapabilitiesMatchConsumers(t *testing.T) {
 		AgentKiro:      true,
 		AgentPiebald:   true,
 		AgentShelley:   true,
+		AgentAlma:      true,
 		AgentTrae:      true,
 		AgentVSCopilot: true,
 		AgentWarp:      true,

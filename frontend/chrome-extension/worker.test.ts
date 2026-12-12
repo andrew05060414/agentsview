@@ -200,6 +200,45 @@ describe("Chrome native host worker", () => {
     expect(chrome.tabs.remove).toHaveBeenCalledWith(9);
   });
 
+  it("prefers a complete tab over a still loading user tab", async () => {
+    chrome.tabs.query.mockResolvedValue([
+      { id: 7, status: "loading" },
+      { id: 9, status: "complete" },
+    ]);
+    expect(await request()).toMatchObject({ status: 200 });
+    expect(chrome.tabs.get).toHaveBeenCalledExactlyOnceWith(9);
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+  });
+
+  it("recovers from a stalled user tab without closing or blacklisting it", async () => {
+    vi.useFakeTimers();
+    chrome.tabs.get.mockResolvedValueOnce({ id: 7, status: "loading" });
+    message({ id: "a", platform: "claude-ai", path: "/api/organizations", version: 3 });
+    await vi.advanceTimersByTimeAsync(45001);
+    expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({ status: 200 }));
+    expect(chrome.tabs.create).toHaveBeenCalledOnce();
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(8);
+    message({ id: "b", platform: "claude-ai", path: "/api/organizations", version: 3 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(chrome.tabs.get).toHaveBeenLastCalledWith(7);
+    expect(chrome.tabs.create).toHaveBeenCalledOnce();
+  });
+
+  it("bounds retries and cleans up both owned tabs if the site stays stalled", async () => {
+    vi.useFakeTimers();
+    chrome.tabs.query.mockResolvedValue([]);
+    chrome.tabs.create.mockResolvedValueOnce({ id: 8 }).mockResolvedValueOnce({ id: 9 });
+    chrome.tabs.get.mockImplementation(async (id: number) => ({ id, status: "loading" }));
+    message({ id: "a", platform: "claude-ai", path: "/api/organizations", version: 3 });
+    await vi.advanceTimersByTimeAsync(95000);
+    expect(port.postMessage).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ status: 0, error: "Browser tab did not load" }),
+    );
+    expect(chrome.tabs.create).toHaveBeenCalledTimes(2);
+    expect(chrome.tabs.remove.mock.calls).toEqual([[8], [9]]);
+  });
+
   it("retries once on a fresh tab when the tab dies mid-request", async () => {
     chrome.tabs.query.mockResolvedValue([]);
     chrome.tabs.create.mockResolvedValueOnce({ id: 8 }).mockResolvedValueOnce({ id: 9 });

@@ -189,6 +189,9 @@ type multiSessionConfig struct {
 	// parseMember parses a single member; a nil result is a clean no-session.
 	parseMember        func(src multiSessionSource, req ParseRequest) (*ParseResult, error)
 	parseMemberContext func(context.Context, multiSessionSource, ParseRequest) (*ParseResult, error)
+	// parseMemberOutcome optionally builds the full member outcome directly,
+	// for providers that need ExcludedSessionIDs or explicit skip semantics.
+	parseMemberOutcome func(ctx context.Context, src multiSessionSource, req ParseRequest) (ParseOutcome, error)
 	// memberPresent reports whether a source still exists for RequireFreshSource
 	// lookups. Optional; the default treats every source as present.
 	memberPresent func(ctx context.Context, src multiSessionSource) bool
@@ -334,6 +337,12 @@ func WithContextMemberParse(
 	return func(c *multiSessionConfig) { c.parseMemberContext = fn }
 }
 
+func WithMemberParseOutcome(
+	fn func(ctx context.Context, src multiSessionSource, req ParseRequest) (ParseOutcome, error),
+) MultiSessionOption {
+	return func(c *multiSessionConfig) { c.parseMemberOutcome = fn }
+}
+
 func WithMemberPresence(fn func(ctx context.Context, src multiSessionSource) bool) MultiSessionOption {
 	return func(c *multiSessionConfig) { c.memberPresent = fn }
 }
@@ -386,8 +395,8 @@ func NewMultiSessionContainerSourceSet(
 		panic("multi-session container: missing WithFingerprint")
 	case cfg.parseContainer == nil && cfg.parseContainerContext == nil && cfg.parseContainerEach == nil && cfg.parseContainerOutcome == nil:
 		panic("multi-session container: missing WithContainerParse, WithContextContainerParseEach, or WithContainerParseOutcome")
-	case cfg.parseMember == nil && cfg.parseMemberContext == nil:
-		panic("multi-session container: missing WithMemberParse")
+	case cfg.parseMember == nil && cfg.parseMemberContext == nil && cfg.parseMemberOutcome == nil:
+		panic("multi-session container: missing WithMemberParse or WithMemberParseOutcome")
 	case (cfg.memberTokens == nil) != (cfg.storedMemberToken == nil):
 		panic("multi-session container: WithMemberChangeTokens needs both callbacks")
 	}
@@ -909,6 +918,22 @@ func (s multiSessionContainerSourceSet) parseInto(
 ) (ParseOutcome, error) {
 	fingerprintHash := req.Fingerprint.Hash
 	if src.MemberID != "" {
+		if s.cfg.parseMemberOutcome != nil {
+			outcome, err := s.cfg.parseMemberOutcome(ctx, src, req)
+			if err != nil {
+				return ParseOutcome{}, err
+			}
+			for i := range outcome.Results {
+				if outcome.Results[i].Result.Session.File.Hash == "" && fingerprintHash != "" {
+					outcome.Results[i].Result.Session.File.Hash = fingerprintHash
+				}
+				if err := yield(outcome.Results[i]); err != nil {
+					return ParseOutcome{}, err
+				}
+			}
+			outcome.Results = nil
+			return outcome, nil
+		}
 		var result *ParseResult
 		var err error
 		if s.cfg.parseMemberContext != nil {
