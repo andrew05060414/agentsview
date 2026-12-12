@@ -2743,6 +2743,8 @@ func providerDeletedPhysicalSQLiteSource(
 		return filepath.Base(path) == parser.GooseDBName
 	case parser.AgentShelley:
 		return filepath.Base(path) == shelleyDBFile
+	case parser.AgentAlma:
+		return filepath.Base(path) == parser.AlmaDBName
 	default:
 		return false
 	}
@@ -7658,6 +7660,9 @@ func discoveredFileMtime(ctx context.Context,
 			dbPath = p
 		}
 		return shelleyDBCompositeMtime(dbPath)
+	}
+	if file.Agent == parser.AgentAlma {
+		return parser.AlmaSourceMtime(ctx, file.Path)
 	}
 	if file.Agent == parser.AgentVSCopilot {
 		// Sessions are stored under a <traceFile>#<conversationID> virtual
@@ -14132,6 +14137,15 @@ func (e *Engine) SourceMtime(ctx context.Context, sessionID string) int64 {
 	if def.Type == parser.AgentShelley {
 		if _, _, ok := parser.ParseVirtualSourcePathForBase(path, shelleyDBFile); ok {
 			mtime, err := parser.ShelleySourceMtime(ctx, path)
+			if err != nil {
+				return 0
+			}
+			return mtime
+		}
+	}
+	if def.Type == parser.AgentAlma {
+		if _, _, ok := parser.ParseVirtualSourcePathForBase(path, parser.AlmaDBName); ok {
+			mtime, err := parser.AlmaSourceMtime(ctx, path)
 			if err != nil {
 				return 0
 			}

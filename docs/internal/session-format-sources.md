@@ -7085,6 +7085,36 @@ schemas keep their existing ordering behavior.
   defers parsing and makes discovery nonauthoritative until the rewrite
   completes.
 
+  discovers, watches and parses only `chat_threads.db` containers while
+  excluding the database from remote sync until a transcript-only export exists.
+
+## Alma (`alma`)
+
+- **Format:** SQLite database `chat_threads.db` (alongside `-wal`/`-shm` WAL
+  journals) under the OS-native Alma user-data directory (`%APPDATA%/alma` on
+  Windows, `~/Library/Application Support/alma` on macOS,
+  `~/.local/share/alma` on Linux). Conversations live in `chat_threads` joined
+  with `workspaces` (`path` for session `cwd` and project extraction) and
+  `chat_messages`, whose `message` JSON stores `role` and Vercel AI-style
+  `parts` (`text`, `reasoning`, `file`, `step-start`, `tool-*`, `dynamic-tool`)
+  and whose `metadata` JSON stores per-turn `usage` and compaction markers.
+  Threads with `is_incognito != 0` are excluded.
+- **Evidence:** `no-public-source`.
+- **Upstream:** Vendor repository was searched and checked 2026-12-07 against
+  local installation (`alma-server 0.4.1898`, `chat_threads.db` schema and
+  runtime database inspection).
+- **Usage and cost:** Per-message `metadata.usage` carries cumulative
+  prompt-side `inputTokens` (inclusive of `cachedInputTokens`), `outputTokens`,
+  and `reasoningTokens`; AgentsView records uncached input (`inputTokens -
+  cachedInputTokens`), cache reads, and output tokens per assistant turn and
+  aggregates session totals from messages.
+- **Agentsview:** `internal/parser/alma.go` and
+  `internal/parser/alma_provider.go` parse active `metadata.activePath`
+  messages (falling back to linear non-subagent rows in `depth`/`created_at`
+  order when absent), redact base64 file URLs to inert file placeholders, and
+  keep `chat_threads.db` excluded from remote raw/file sync (`RemoteSyncExcluded`)
+  because it co-locates provider API credentials and OAuth tokens.
+
 [evener-source-1]: https://github.com/prime-radiant-inc/evener/blob/da7c06396c9848abfae362dcffce3861a6a0c95a/agent/transcript/transcript.go
 [evener-source-2]: https://github.com/prime-radiant-inc/evener/blob/da7c06396c9848abfae362dcffce3861a6a0c95a/agent/schema/turn.go
 [evener-source-3]: https://github.com/prime-radiant-inc/evener/blob/da7c06396c9848abfae362dcffce3861a6a0c95a/llm/types.go

@@ -130,6 +130,7 @@ export const KNOWN_AGENTS: readonly AgentMeta[] = [
   },
   { name: "muse", color: "var(--accent-sky)", label: "Muse Code" },
   { name: "muse-personal", color: "var(--accent-teal)", label: "Muse Personal" },
+  { name: "alma", color: "var(--accent-indigo)", label: "Alma" },
 ];
 
 const agentColorMap = new Map(KNOWN_AGENTS.map((a) => [a.name, a.color]));

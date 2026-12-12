@@ -126,6 +126,9 @@ func TestProviderSyncSemanticsDeclarations(t *testing.T) {
 		AgentShelley: {
 			UnchangedResults: UnchangedResultMTimeAndHash,
 		},
+		AgentAlma: {
+			UnchangedResults: UnchangedResultMTimeAndHash,
+		},
 		// The OpenCode family shares one physical container per root, so
 		// freshness consults the per-session child digest: it is the only
 		// signal that sees a deleted message or part, which a MAX over

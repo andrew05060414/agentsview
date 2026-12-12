@@ -82,6 +82,7 @@ var providerMigrationModes = map[AgentType]ProviderMigrationMode{
 	AgentGptme:          ProviderMigrationProviderAuthoritative,
 	AgentQoder:          ProviderMigrationProviderAuthoritative,
 	AgentShelley:        ProviderMigrationProviderAuthoritative,
+	AgentAlma:           ProviderMigrationProviderAuthoritative,
 	AgentAider:          ProviderMigrationProviderAuthoritative,
 	AgentOMP:            ProviderMigrationProviderAuthoritative,
 	AgentStepCode:       ProviderMigrationProviderAuthoritative,

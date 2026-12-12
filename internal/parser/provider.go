@@ -1424,6 +1424,8 @@ func providerFactoryForDef(def AgentDef) ProviderFactory {
 		return newOmnigentProviderFactory(def)
 	case AgentShelley:
 		return newShelleyProviderFactory(def)
+	case AgentAlma:
+		return newAlmaProviderFactory(def)
 	case AgentVSCopilot:
 		return newVisualStudioCopilotProviderFactory(def)
 	case AgentVSCodeCopilot:

@@ -1,0 +1,10 @@
+{
+  "id": "t1--user-1",
+  "role": "user",
+  "parts": [
+    {
+      "type": "text",
+      "text": "Add an Alma session parser"
+    }
+  ]
+}
