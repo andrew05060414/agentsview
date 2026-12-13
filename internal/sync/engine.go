@@ -5225,6 +5225,7 @@ func (e *Engine) reconcileWatchRootsStreamedLocked(
 		}
 		incomplete := &incompleteReconciliationError{
 			failures:    failures,
+			interrupted: yielded,
 			deferred:    stats.Deferred,
 			roots:       retryRoots,
 			paths:       append([]string(nil), stats.deferredRetryPaths...),
@@ -5911,14 +5912,15 @@ type reconciliationProviderScope struct {
 }
 
 type incompleteReconciliationError struct {
-	failures  int
-	deferred  int
-	roots     []string
-	paths     []string
-	overflow  bool
-	completed []reconciliationProviderScope
-	cause     error
-	deferOnly bool
+	interrupted bool
+	failures    int
+	deferred    int
+	roots       []string
+	paths       []string
+	overflow    bool
+	completed   []reconciliationProviderScope
+	cause       error
+	deferOnly   bool
 	// retryCauses is a bounded sample of why results need retry.
 	retryCauses string
 }

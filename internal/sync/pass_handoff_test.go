@@ -275,6 +275,78 @@ func TestReconcileSkipsTombstonesAfterLiveHandoff(t *testing.T) {
 	assert.NotNil(t, session.SourceMissingAt)
 }
 
+func TestWatcherInterruptedMissingCheckFinishesWithLiveWrites(t *testing.T) {
+	archive := openTestDB(t)
+	root := t.TempDir()
+	factory, ok := parser.ProviderFactoryByType(parser.AgentClaude)
+	require.True(t, ok)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var parked atomic.Bool
+	hook := hookedProviderFactory{ProviderFactory: factory, parse: func(ctx context.Context, req parser.ParseRequest) {
+		if strings.HasPrefix(filepath.Base(req.Source.DisplayPath), "page-") && parked.CompareAndSwap(false, true) {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	}}
+	engine := NewEngine(t.Context(), archive, EngineConfig{
+		AgentDirs: map[parser.AgentType][]string{parser.AgentClaude: {root}},
+		Machine:   "local", ProviderFactories: []parser.ProviderFactory{hook},
+	})
+	engine.workerCountOverride = 1
+	t.Cleanup(engine.Close)
+	t.Cleanup(func() { close(release) })
+	writeGroupedClaudeFixture(t, root, "missing")
+	batch := WatchBatch{ReconcileRoots: []string{root}}
+	_, err := engine.SyncWatchBatchThenRun(t.Context(), batch, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(root, "project", "missing.jsonl")))
+	sink := newWatchEventSink(256, 1<<20)
+	for turn := range 2 {
+		parked.Store(false)
+		for i := range 5 {
+			writeGroupedClaudeFixture(t, root, fmt.Sprintf("page-%d-%d", turn, i))
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := engine.SyncWatchBatchThenRun(t.Context(), batch, nil, nil)
+			done <- err
+		}()
+		requireReceiveWithin(t, started, 10*time.Second)
+		name := fmt.Sprintf("live-%d", turn)
+		writeGroupedClaudeFixture(t, root, name)
+		path := filepath.Join(root, "project", name+".jsonl")
+		live := make(chan error, 1)
+		go func() { live <- engine.SyncPathsContext(t.Context(), []string{path}) }()
+		require.Eventually(t, engine.syncMu.liveWaiting, 10*time.Second, time.Millisecond)
+		release <- struct{}{}
+		err := requireReceiveWithin(t, done, 10*time.Second)
+		require.NoError(t, requireReceiveWithin(t, live, 10*time.Second))
+		if turn == 0 {
+			require.Error(t, err)
+			retry, ok := callbackRetryBatch(err)
+			require.True(t, ok)
+			sink.RetainRetry(retry)
+			batch, ok = sink.Take(nil)
+			require.True(t, ok)
+			require.True(t, batch.finishMissingCheck)
+		} else {
+			require.NoError(t, err)
+		}
+		missing, err := archive.GetSessionFull(t.Context(), "missing")
+		require.NoError(t, err)
+		require.NotNil(t, missing)
+		require.Equal(t, turn == 1, missing.SourceMissingAt != nil)
+		session, err := archive.GetSessionFull(t.Context(), name)
+		require.NoError(t, err)
+		require.NotNil(t, session)
+		require.Nil(t, session.SourceMissingAt)
+	}
+}
+
 func TestHandoffKeepsPreferredKiroSession(t *testing.T) {
 	preferred, older := t.TempDir(), t.TempDir()
 	openSource := func(root string) (*sql.DB, string) {
