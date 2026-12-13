@@ -276,6 +276,15 @@ func TestReconcileSkipsTombstonesAfterLiveHandoff(t *testing.T) {
 }
 
 func TestWatcherInterruptedMissingCheckFinishesWithLiveWrites(t *testing.T) {
+	for _, freshLoss := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fresh_loss_%t", freshLoss), func(t *testing.T) {
+			checkInterruptedMissingRetry(t, freshLoss)
+		})
+	}
+}
+
+func checkInterruptedMissingRetry(t *testing.T, freshLoss bool) {
+	t.Helper()
 	archive := openTestDB(t)
 	root := t.TempDir()
 	factory, ok := parser.ProviderFactoryByType(parser.AgentClaude)
@@ -283,7 +292,15 @@ func TestWatcherInterruptedMissingCheckFinishesWithLiveWrites(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var parked atomic.Bool
+	var originalParses atomic.Int32
+	var forcedNewParses atomic.Int32
 	hook := hookedProviderFactory{ProviderFactory: factory, parse: func(ctx context.Context, req parser.ParseRequest) {
+		if strings.HasPrefix(filepath.Base(req.Source.DisplayPath), "page-0-") {
+			originalParses.Add(1)
+		}
+		if strings.HasPrefix(filepath.Base(req.Source.DisplayPath), "page-1-") && req.ForceParse {
+			forcedNewParses.Add(1)
+		}
 		if strings.HasPrefix(filepath.Base(req.Source.DisplayPath), "page-") && parked.CompareAndSwap(false, true) {
 			started <- struct{}{}
 			select {
@@ -305,6 +322,8 @@ func TestWatcherInterruptedMissingCheckFinishesWithLiveWrites(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.Remove(filepath.Join(root, "project", "missing.jsonl")))
 	sink := newWatchEventSink(256, 1<<20)
+	batch.LostEvents = true
+	batch.Reasons = watchReasonBackendEventLoss
 	for turn := range 2 {
 		parked.Store(false)
 		for i := range 5 {
@@ -329,12 +348,34 @@ func TestWatcherInterruptedMissingCheckFinishesWithLiveWrites(t *testing.T) {
 			require.Error(t, err)
 			retry, ok := callbackRetryBatch(err)
 			require.True(t, ok)
+			assert.False(t, retry.LostEvents)
+			assert.False(t, callbackErrorDeferOnly(err))
+			assert.Equal(t, int32(5), originalParses.Load())
+			engine.InjectSkipCache(map[string]int64{"unrelated": 1})
 			sink.RetainRetry(retry)
+			if freshLoss {
+				sink.Add(backendEvent{
+					Path: root, Root: root, Op: backendOpReconcileRootChange,
+					Reasons: watchReasonBackendEventLoss,
+				})
+			}
 			batch, ok = sink.Take(nil)
 			require.True(t, ok)
 			require.True(t, batch.finishMissingCheck)
+			assert.Equal(t, freshLoss, batch.LostEvents)
 		} else {
 			require.NoError(t, err)
+			_, retained := engine.SnapshotSkipCache()["unrelated"]
+			assert.Equal(t, !freshLoss, retained)
+			if freshLoss {
+				assert.Equal(t, int32(5), forcedNewParses.Load())
+			} else {
+				assert.Zero(t, forcedNewParses.Load())
+				assert.Equal(t, int32(5), originalParses.Load())
+			}
+			added, err := archive.GetSessionFull(t.Context(), "page-1-0")
+			require.NoError(t, err)
+			require.NotNil(t, added)
 		}
 		missing, err := archive.GetSessionFull(t.Context(), "missing")
 		require.NoError(t, err)
@@ -344,6 +385,33 @@ func TestWatcherInterruptedMissingCheckFinishesWithLiveWrites(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, session)
 		require.Nil(t, session.SourceMissingAt)
+	}
+}
+
+func TestOnlyMissingCheckInterrupted(t *testing.T) {
+	clean := &incompleteReconciliationError{
+		interrupted: true, completed: []reconciliationProviderScope{{roots: []string{"root"}}},
+	}
+	require.True(t, onlyMissingCheckInterrupted(clean, &SyncStats{}))
+	failure := errors.New("another failure")
+	assert.False(t, onlyMissingCheckInterrupted(errors.Join(clean, failure), &SyncStats{}))
+	for _, stats := range []SyncStats{
+		{Failed: 1}, {Aborted: true}, {Deferred: 1}, {providerFailures: 1}, {Warnings: []string{"permission denied"}},
+	} {
+		assert.False(t, onlyMissingCheckInterrupted(clean, &stats))
+	}
+	for _, edit := range []func(*incompleteReconciliationError){
+		func(reason *incompleteReconciliationError) { reason.cause = failure },
+		func(reason *incompleteReconciliationError) { reason.failures = 1 },
+		func(reason *incompleteReconciliationError) { reason.deferred = 1 },
+		func(reason *incompleteReconciliationError) { reason.overflow = true },
+		func(reason *incompleteReconciliationError) { reason.paths = []string{"pending"} },
+		func(reason *incompleteReconciliationError) { reason.completed = nil },
+		func(reason *incompleteReconciliationError) { reason.interrupted = false },
+	} {
+		reason := *clean
+		edit(&reason)
+		assert.False(t, onlyMissingCheckInterrupted(&reason, &SyncStats{}))
 	}
 }
 

@@ -237,6 +237,14 @@ func watchBatchReconciliationError(
 	return &watchBatchApplyError{cause: cause, retry: retry, deferOnly: deferOnly}
 }
 
+func onlyMissingCheckInterrupted(err error, stats *SyncStats) bool {
+	incomplete, ok := err.(*incompleteReconciliationError)
+	return ok && incomplete.interrupted && incomplete.failures == 0 && incomplete.deferred == 0 &&
+		incomplete.cause == nil && !incomplete.overflow && len(incomplete.paths) == 0 &&
+		len(incomplete.completed) > 0 && stats.ProcessingComplete() &&
+		len(stats.vanishedSources) == 0 && len(stats.Warnings) == 0
+}
+
 func composeWatchBatchErrors(phases ...error) error {
 	var present []error
 	for _, phase := range phases {
@@ -594,6 +602,10 @@ func (e *Engine) applyWatchBatchLocked(
 			if incomplete, ok := errors.AsType[*incompleteReconciliationError](reconcileErr); ok && incomplete.interrupted {
 				if retry, ok := errors.AsType[*watchBatchApplyError](reconcilePhaseErr); ok {
 					retry.retry.finishMissingCheck = true
+					if pathPhaseErr == nil && len(titleRetry.Paths) == 0 && ctx.Err() == nil &&
+						stats.ProcessingComplete() && onlyMissingCheckInterrupted(reconcileErr, &reconcileStats) {
+						retry.retry.LostEvents = false
+					}
 				}
 			}
 			_, localised := parser.IncompleteDiscoveryScopes(reconcileErr)
