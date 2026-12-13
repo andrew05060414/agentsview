@@ -85,6 +85,7 @@ func newSessionSearchCommand() *cobra.Command {
 				KeywordFallback:   mode == "hybrid",
 				Sources:           sources,
 				ExcludeSystem:     excludeSystem,
+				DialogueOnly:      pgReadRequested(cmd) && searchDialogueOnly(mode, sources, excludeSystem),
 				FailedOnly:        failed,
 				Tool:              tool,
 				Reveal:            reveal,
@@ -148,7 +149,7 @@ func newSessionSearchCommand() *cobra.Command {
 	flags.StringVar(&in, "in", "",
 		"Comma-separated sources: messages,thinking,tool_input,tool_result (default all; thinking: SQLite, PostgreSQL, and ClickHouse substring/regex only)")
 	flags.BoolVar(&excludeSystem, "exclude-system", false,
-		"Exclude system messages (included by default)")
+		"Exclude system messages (included by default). On --pg, --fts and substring --in messages searches then match only user and assistant dialogue")
 	flags.BoolVar(&failed, "failed", false,
 		"Search only tool results recorded as failed (substring or regex; implies --in tool_result)")
 	flags.StringVar(&tool, "tool", "",
@@ -193,6 +194,23 @@ func validateScopeFlag(scope string, useSemantic, useHybrid bool) error {
 		return nil
 	}
 	return cliValidationError(fmt.Errorf("--scope must be top, all, or subordinate (got %q)", scope), "use --scope top, all, or subordinate with --semantic or --hybrid")
+}
+
+// Match the dialogue partial index for explicit message searches. Do not
+// narrow all-source searches or requests that include tools or thinking.
+func searchDialogueOnly(mode string, sources []string, excludeSystem bool) bool {
+	if !excludeSystem || (mode != "fts" && mode != "substring") {
+		return false
+	}
+	if len(sources) == 0 {
+		return mode == "fts"
+	}
+	for _, source := range sources {
+		if source != "messages" {
+			return false
+		}
+	}
+	return true
 }
 
 // resolveContentSearchMode picks the search mode from the mutually exclusive

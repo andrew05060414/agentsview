@@ -22,6 +22,29 @@ import (
 	"go.kenn.io/agentsview/internal/service"
 )
 
+func TestSessionSearchDialogueOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		mode          string
+		sources       []string
+		excludeSystem bool
+		want          bool
+	}{
+		{"fts", "fts", nil, true, true},
+		{"explicit messages", "substring", []string{"messages"}, true, true},
+		{"raw messages", "substring", []string{"messages"}, false, false},
+		{"raw fts", "fts", nil, false, false},
+		{"all sources", "substring", nil, true, false},
+		{"tool evidence", "substring", []string{"messages", "tool_result"}, true, false},
+		{"thinking", "substring", []string{"thinking"}, true, false},
+		{"regex", "regex", []string{"messages"}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, searchDialogueOnly(tc.mode, tc.sources, tc.excludeSystem))
+		})
+	}
+}
+
 func TestSessionSearchFlagValidation(t *testing.T) {
 	cmd := newSessionSearchCommand()
 	cmd.SetArgs([]string{"needle", "--regex", "--fts"})
