@@ -62,6 +62,14 @@ type BrowserSyncOptions struct {
 	ChatGPTProjects []config.ChatGPTProject
 	// ChatGPTIncludeRegular also scans the ordinary chat lists when Projects are selected.
 	ChatGPTIncludeRegular bool
+	// ChatGPTConversationID limits a refresh to one UUID that is present in the
+	// signed-in account's configured conversation lists.
+	ChatGPTConversationID string
+	// GeminiAccount limits browser Sync to one SHA-256 account fingerprint.
+	// Gemini refuses to scan a browser profile until this scope is selected.
+	GeminiAccount string
+	// GeminiAccountSlot selects the one /u/N slot to verify before reading chats.
+	GeminiAccountSlot int
 	// Now reads the current time; nil means time.Now. Only tests set it.
 	Now func() time.Time
 }
@@ -324,12 +332,24 @@ type browserConversation struct {
 	// pending, when set, reports a reply still being written. The result is
 	// written but freshness is not recorded, so the next Sync fetches it again.
 	pending func([]byte) bool
+	// force bypasses the provider freshness marker for an explicit targeted refresh.
+	force bool
+	// validate rechecks source identity after fetching and before entering the archive write.
+	validate func(context.Context) error
 }
 
 // stops reports errors that end the run instead of one conversation.
 func stops(err error) bool {
 	httpErr, _ := errors.AsType[*browserHTTPError](err)
 	return errors.Is(err, ErrBrowserAuthRequired) || httpErr != nil && httpErr.rateLimited
+}
+
+func (s *browserSync) stops(err error) bool {
+	if stops(err) {
+		return true
+	}
+	httpErr, _ := errors.AsType[*browserHTTPError](err)
+	return s.agent == parser.AgentGeminiApps && httpErr != nil && httpErr.status == 403
 }
 
 func (s *browserSync) conversation(ctx context.Context, id string, chat browserConversation) (retErr error) {
@@ -352,7 +372,7 @@ func (s *browserSync) conversation(ctx context.Context, id string, chat browserC
 	if err != nil {
 		return err
 	}
-	if fresh && storedHash == chat.freshness(before) {
+	if !chat.force && fresh && storedHash == chat.freshness(before) {
 		s.failures = 0
 		s.stats.record(id, importSkipped, nil)
 		return nil
@@ -362,7 +382,7 @@ func (s *browserSync) conversation(ctx context.Context, id string, chat browserC
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if stops(err) {
+		if s.stops(err) {
 			if httpErr, ok := errors.AsType[*browserHTTPError](err); ok && httpErr.rateLimited {
 				s.stats.record(id, importSkipped, err)
 			}
@@ -382,6 +402,12 @@ func (s *browserSync) conversation(ctx context.Context, id string, chat browserC
 			return nil
 		}
 		return s.failure(err)
+	}
+	if chat.validate != nil {
+		if err := chat.validate(ctx); err != nil {
+			s.stats.record(id, importSkipped, err)
+			return err
+		}
 	}
 	pending := chat.pending != nil && chat.pending(detail)
 	var detailErr error
@@ -460,7 +486,7 @@ func (s *browserSync) conversation(ctx context.Context, id string, chat browserC
 		return err
 	}
 	if detailErr != nil {
-		if stops(detailErr) {
+		if s.stops(detailErr) {
 			return detailErr
 		}
 		return s.failure(detailErr)

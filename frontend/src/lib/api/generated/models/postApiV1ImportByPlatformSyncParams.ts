@@ -8,4 +8,18 @@ export type PostApiV1ImportByPlatformSyncParams = {
    * Fetch through the Chrome extension. Required except for claude-ai, which a client can relay
    */
   browser?: PostApiV1ImportByPlatformSyncBrowser;
+  /**
+   * Refresh exactly this saved ChatGPT conversation UUID
+   */
+  conversation_id?: string;
+  /**
+   * Refresh only the Gemini account with this 12-character SHA-256 fingerprint
+   * @pattern ^[0-9a-f]{12}$
+   */
+  gemini_account?: string;
+  /**
+   * The one Gemini /u/N account slot to verify and read
+   * @pattern ^[0-9]$
+   */
+  gemini_slot?: string;
 };

@@ -4,7 +4,7 @@ import { platforms } from "./platforms.js";
 // Covers message encoding and request fields; bump both peers together.
 // Unknown platforms reply unsupported; unknown path shapes return
 // "Unsupported browser fetch path", which the server maps to a reload prompt.
-const version = 3;
+const version = 4;
 
 async function loadedTab(id, platform) {
   await new Promise((resolve, reject) => {
@@ -178,6 +178,61 @@ async function request({ id, platform, path }, port) {
 }
 
 let connection;
+const notified = new Map();
+
+async function installChatGPTWatcher(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.incognito || !tab.url || !tab.url.startsWith(`${platforms.chatgpt.origin}/`)) return;
+    await chrome.scripting.executeScript({ target: { tabId }, files: ["chatgpt_watch.js"], world: "ISOLATED" });
+  } catch {
+    // The tab may close or navigate before injection; a later update retries.
+  }
+}
+
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (change.status === "complete" || change.url) void installChatGPTWatcher(tabId);
+  if (change.url && tab && !tab.incognito) {
+    const match = /^https:\/\/chatgpt\.com\/(?:c|g\/[^/]+\/c)\/([0-9a-f-]{36})(?:[?#]|$)/i.exec(change.url);
+    if (match) sendConversationChanged(match[1]);
+  }
+});
+
+function sendConversationChanged(id) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return;
+  const now = Date.now();
+  // A final streaming mutation arrives at least 1.8s after navigation.
+  // Never suppress it behind the earlier URL change.
+  if (notified.has(id) && now - notified.get(id) < 1000) return;
+  notified.set(id, now);
+  if (notified.size > 256) notified.delete(notified.keys().next().value);
+  if (connection) {
+    try {
+      connection.postMessage({ version, kind: "conversation_changed", platform: "chatgpt", id });
+    } catch {
+      // A disconnected native host is retried by connect(); the scheduled
+      // import remains the fallback when an event could not be delivered.
+    }
+  }
+}
+
+chrome.runtime.onMessage.addListener((message, sender) => {
+  if (message?.type !== "chatgpt-conversation-changed" || !sender.tab || sender.tab.incognito || sender.frameId > 0) return;
+  const source = /^https:\/\/chatgpt\.com\/(?:c|g\/[^/]+\/c)\/([0-9a-f-]{36})(?:[?#]|$)/i.exec(sender.tab.url ?? "");
+  if (!source || source[1] !== message.id) return;
+  if (typeof message.id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(message.id))
+    sendConversationChanged(message.id);
+});
+
+async function installExistingChatGPTWatchers() {
+  try {
+    const tabs = await chrome.tabs.query({ url: `${platforms.chatgpt.origin}/*`, discarded: false });
+    for (const tab of tabs) if (tab.id !== undefined && !tab.incognito) void installChatGPTWatcher(tab.id);
+  } catch {
+    // Browser startup may race tab initialization.
+  }
+}
+
 function connect() {
   if (connection) return;
   const port = chrome.runtime.connectNative("io.kenn.agentsview");
@@ -191,6 +246,6 @@ function connect() {
     setTimeout(connect, 5000);
   });
 }
-chrome.runtime.onStartup.addListener(connect);
-chrome.runtime.onInstalled.addListener(connect);
+chrome.runtime.onStartup.addListener(() => { connect(); void installExistingChatGPTWatchers(); });
+chrome.runtime.onInstalled.addListener(() => { connect(); void installExistingChatGPTWatchers(); });
 connect();

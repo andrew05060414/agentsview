@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"go.kenn.io/agentsview/internal/apiclient"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/importer"
@@ -15,6 +17,10 @@ import (
 
 // syncChrome runs platform's Sync in the server through the Chrome extension.
 func syncChrome(ctx context.Context, platform importer.BrowserPlatform) error {
+	return syncChromeWithOptions(ctx, platform, "", "", -1)
+}
+
+func syncChromeWithOptions(ctx context.Context, platform importer.BrowserPlatform, conversationID, geminiAccount string, geminiSlot int) error {
 	cfg, err := config.LoadMinimalFor(config.ScopeLocal)
 	if err != nil {
 		return err
@@ -34,9 +40,31 @@ func syncChrome(ctx context.Context, platform importer.BrowserPlatform) error {
 		return err
 	}
 	browser := apiclient.Chrome
+	var conversationIDParam *uuid.UUID
+	if conversationID != "" {
+		parsed, parseErr := uuid.Parse(conversationID)
+		if parseErr != nil {
+			return fmt.Errorf("invalid ChatGPT conversation ID: %w", parseErr)
+		}
+		conversationIDParam = &parsed
+	}
+	var geminiAccountParam *string
+	if geminiAccount != "" {
+		geminiAccountParam = &geminiAccount
+	}
+	var geminiSlotParam *string
+	if geminiSlot >= 0 {
+		slot := strconv.Itoa(geminiSlot)
+		geminiSlotParam = &slot
+	}
 	response, err := api.PostAPIV1ImportPlatformSyncStreamWithResponse(ctx, &apiclient.PostAPIV1ImportPlatformSyncRequestOptions{
 		PathParams: &apiclient.PostAPIV1ImportPlatformSyncPath{Platform: string(platform.Agent)},
-		Query:      &apiclient.PostAPIV1ImportPlatformSyncQuery{Browser: &browser},
+		Query: &apiclient.PostAPIV1ImportPlatformSyncQuery{
+			Browser:        &browser,
+			ConversationID: conversationIDParam,
+			GeminiAccount:  geminiAccountParam,
+			GeminiSlot:     geminiSlotParam,
+		},
 	})
 	if err != nil && (response == nil || response.StatusCode == http.StatusOK) {
 		return err

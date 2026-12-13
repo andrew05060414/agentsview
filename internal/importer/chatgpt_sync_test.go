@@ -26,6 +26,89 @@ import (
 
 const chatGPTSyncID = "22222222-2222-4222-8222-222222222222"
 
+func TestSyncChatGPTTargetedRefreshChecksScopeAndAccount(t *testing.T) {
+	t.Run("refreshes only the listed ID even when freshness is unchanged", func(t *testing.T) {
+		d := testDB(t)
+		detailCalls := 0
+		fetch := func(_ context.Context, path string) (BrowserResponse, error) {
+			switch path {
+			case browserRequest(chatGPTRequests, chatGPTAccountRequest):
+				return accountReply("0123456789ab"), nil
+			case chatGPTRequest(chatGPTListRequest, "", 0, false):
+				return BrowserResponse{Status: 200, Body: []byte(fmt.Sprintf(`{"items":[{"id":%q,"update_time":1},{"id":%q,"update_time":2}],"total":2}`, chatGPTSyncID, "33333333-3333-4333-8333-333333333333"))}, nil
+			case chatGPTRequest(chatGPTListRequest, "", 0, true):
+				return BrowserResponse{Status: 200, Body: []byte(`{"items":[],"total":0}`)}, nil
+			case chatGPTRequest(chatGPTDetailRequest, chatGPTSyncID, 0, false):
+				detailCalls++
+				return BrowserResponse{Status: 200, Body: []byte(chatGPTSyncDetail(1, false, "Question"))}, nil
+			default:
+				require.Failf(t, "unexpected request", "%s", path)
+				return BrowserResponse{}, nil
+			}
+		}
+		opts := BrowserSyncOptions{ChatGPTConversationID: chatGPTSyncID}
+		for range 2 {
+			stats, err := syncChatGPT(t.Context(), d, fetch, opts, nil)
+			require.NoError(t, err)
+			assert.Zero(t, stats.Errors)
+		}
+		assert.Equal(t, 2, detailCalls, "explicit notifications fetch detail despite a fresh marker")
+		messages, err := d.GetAllMessages(t.Context(), "chatgpt:"+chatGPTSyncID)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"Question", "Answer"}, messageContents(messages))
+	})
+
+	t.Run("refuses an ID outside the saved account list", func(t *testing.T) {
+		d := testDB(t)
+		detailCalls := 0
+		fetch := func(_ context.Context, path string) (BrowserResponse, error) {
+			switch path {
+			case browserRequest(chatGPTRequests, chatGPTAccountRequest):
+				return accountReply("0123456789ab"), nil
+			case chatGPTRequest(chatGPTListRequest, "", 0, false), chatGPTRequest(chatGPTListRequest, "", 0, true):
+				return BrowserResponse{Status: 200, Body: []byte(`{"items":[],"total":0}`)}, nil
+			default:
+				detailCalls++
+				return BrowserResponse{Status: 200, Body: []byte(chatGPTSyncDetail(1, false, "Question"))}, nil
+			}
+		}
+		_, err := syncChatGPT(t.Context(), d, fetch, BrowserSyncOptions{ChatGPTConversationID: chatGPTSyncID}, nil)
+		require.ErrorContains(t, err, "outside the configured account scope")
+		assert.Zero(t, detailCalls)
+	})
+
+	t.Run("account change after detail does not write", func(t *testing.T) {
+		d := testDB(t)
+		accountReads, detailCalls := 0, 0
+		fetch := func(_ context.Context, path string) (BrowserResponse, error) {
+			switch path {
+			case browserRequest(chatGPTRequests, chatGPTAccountRequest):
+				accountReads++
+				if accountReads > 1 {
+					return accountReply("ba9876543210"), nil
+				}
+				return accountReply("0123456789ab"), nil
+			case chatGPTRequest(chatGPTListRequest, "", 0, false):
+				return BrowserResponse{Status: 200, Body: []byte(fmt.Sprintf(`{"items":[{"id":%q,"update_time":1}],"total":1}`, chatGPTSyncID))}, nil
+			case chatGPTRequest(chatGPTListRequest, "", 0, true):
+				return BrowserResponse{Status: 200, Body: []byte(`{"items":[],"total":0}`)}, nil
+			case chatGPTRequest(chatGPTDetailRequest, chatGPTSyncID, 0, false):
+				detailCalls++
+				return BrowserResponse{Status: 200, Body: []byte(chatGPTSyncDetail(1, false, "Question"))}, nil
+			default:
+				require.Failf(t, "unexpected request", "%s", path)
+				return BrowserResponse{}, nil
+			}
+		}
+		_, err := syncChatGPT(t.Context(), d, fetch, BrowserSyncOptions{ChatGPTConversationID: chatGPTSyncID}, nil)
+		require.ErrorContains(t, err, "account changed")
+		assert.Equal(t, 1, detailCalls)
+		session, err := d.GetSessionFull(t.Context(), "chatgpt:"+chatGPTSyncID)
+		require.NoError(t, err)
+		assert.Nil(t, session)
+	})
+}
+
 func init() {
 	// Tests use fake fetches; the real pacing would only slow them down.
 	chatGPTDetailGap = 0

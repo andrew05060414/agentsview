@@ -4402,7 +4402,9 @@ func (c *Client) PostAPIV1ImportPlatformSyncStreamWithResponse(ctx context.Conte
 	var err error
 
 	queryEncoding := map[string]runtime.QueryEncoding{
-		"browser": {Style: "form", Explode: &[]bool{false}[0]},
+		"browser":         {Style: "form", Explode: &[]bool{false}[0]},
+		"conversation_id": {Style: "form", Explode: &[]bool{false}[0]},
+		"gemini_account":  {Style: "form", Explode: &[]bool{false}[0]},
 	}
 	reqParams := runtime.RequestOptionsParameters{
 		RequestURL:    c.apiClient.GetBaseURL() + "/api/v1/import/{platform}/sync",
@@ -25891,6 +25893,14 @@ type GetAPIV1FrictionPatternsQuery struct {
 type PostAPIV1ImportPlatformSyncQuery struct {
 	// Browser Fetch through the Chrome extension. Required except for claude-ai, which a client can relay
 	Browser *PostAPIV1ImportPlatformSyncQueryBrowser `json:"browser,omitempty"`
+
+	// ConversationID Refresh exactly this saved ChatGPT conversation UUID
+	ConversationID *uuid.UUID `json:"conversation_id,omitempty"`
+
+	// GeminiAccount Refresh only the Gemini account with this 12-character SHA-256 fingerprint
+	GeminiAccount *string `json:"gemini_account,omitempty"`
+	// GeminiSlot The one Gemini /u/N account slot to verify and read
+	GeminiSlot *string `json:"gemini_slot,omitempty"`
 }
 
 func (p PostAPIV1ImportPlatformSyncQuery) Validate() error {
@@ -25901,6 +25911,19 @@ func (p PostAPIV1ImportPlatformSyncQuery) Validate() error {
 				errors = errors.Append("Browser", err)
 			}
 		}
+	}
+	if p.ConversationID != nil {
+		if v, ok := any(p.ConversationID).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("ConversationID", err)
+			}
+		}
+	}
+	if err := runtime.ValidatePattern(p.GeminiAccount, `^[0-9a-f]{12}$`); err != nil {
+		errors = errors.Append("GeminiAccount", err)
+	}
+	if err := runtime.ValidatePattern(p.GeminiSlot, `^[0-9]$`); err != nil {
+		errors = errors.Append("GeminiSlot", err)
 	}
 	if len(errors) == 0 {
 		return nil
@@ -26041,7 +26064,6 @@ func (g GetAPIV1SearchQuery) Validate() error {
 }
 
 type GetAPIV1SearchContentQuery struct {
-	Account *string `json:"account,omitempty"`
 	// Pattern Pattern to search for; mutually exclusive with concepts
 	Pattern *string `json:"pattern,omitempty"`
 
@@ -26077,6 +26099,9 @@ type GetAPIV1SearchContentQuery struct {
 
 	// ExcludeProject Exclude a project
 	ExcludeProject *string `json:"exclude_project,omitempty"`
+
+	// Account Web account ID or alias
+	Account *string `json:"account,omitempty"`
 
 	// Machine Exact machine ID or alias, comma-separated IDs or aliases, or a unique whole display label (case-sensitive). Blank means all machines; unknown or ambiguous values return HTTP 400.
 	Machine *string `json:"machine,omitempty"`
@@ -26119,6 +26144,12 @@ type GetAPIV1SearchContentQuery struct {
 
 	// IncludeOneShot Include one-shot sessions
 	IncludeOneShot *bool `json:"include_one_shot,omitempty"`
+
+	// UniqueSessions Deduplicate matches to at most one per session
+	UniqueSessions *bool `json:"unique_sessions,omitempty"`
+
+	// IncludeNoise Include projects excluded by default_exclude_projects
+	IncludeNoise *bool `json:"include_noise,omitempty"`
 
 	// ExcludeSession Session IDs to exclude; repeatable
 	ExcludeSession []string `json:"exclude_session,omitempty"`
@@ -26340,7 +26371,6 @@ type GetAPIV1SessionsQuery struct {
 	// Flat Match child sessions individually when include_children is true
 	Flat *bool `json:"flat,omitempty"`
 
-	Account *string `json:"account,omitempty"`
 	// ExclusionCounts Include default-exclusion counts; true also samples hidden children, false counts only one-shot and automated sessions. First page only.
 	ExclusionCounts *bool `json:"exclusion_counts,omitempty"`
 
@@ -26349,6 +26379,9 @@ type GetAPIV1SessionsQuery struct {
 
 	// ExcludeProject Exclude a project
 	ExcludeProject *string `json:"exclude_project,omitempty"`
+
+	// Account Web account ID or alias
+	Account *string `json:"account,omitempty"`
 
 	// Machine Exact machine ID or alias, comma-separated IDs or aliases, or a unique whole display label (case-sensitive). Blank means all machines; unknown or ambiguous values return HTTP 400.
 	Machine *string `json:"machine,omitempty"`
@@ -31207,6 +31240,8 @@ func (d DBConceptEvidence) Validate() error {
 }
 
 type DBContentMatch struct {
+	Account         *string             `json:"account,omitempty"`
+	AccountAlias    *string             `json:"account_alias,omitempty"`
 	Agent           string              `json:"agent" validate:"required"`
 	ConceptEvidence []DBConceptEvidence `json:"concept_evidence,omitempty"`
 	ContextAfter    []DBMessage         `json:"context_after,omitempty"`

@@ -566,6 +566,9 @@ func newImportCommand() *cobra.Command {
 	var importType string
 	var replace []string
 	var syncBrowser bool
+	var conversationID string
+	var geminiAccount string
+	var geminiSlot int
 	cmd := &cobra.Command{
 		Use:   "import --type <type> <path> | import --type <platform> --sync",
 		Short: "Import conversations",
@@ -577,6 +580,15 @@ func newImportCommand() *cobra.Command {
 			if syncBrowser {
 				if _, ok := importer.LookupBrowserPlatform(importType); !ok || len(replace) > 0 {
 					return fmt.Errorf("--sync requires --type %s and cannot use --replace", browserSyncNames())
+				}
+				if conversationID != "" && importType != "chatgpt" {
+					return errors.New("--conversation-id is supported only for ChatGPT")
+				}
+				if importType == "gemini-apps" && (len(geminiAccount) != 12 || geminiSlot < 0 || geminiSlot > 9) {
+					return errors.New("--sync --type gemini-apps requires --gemini-account and --gemini-slot to select one account")
+				}
+				if importType != "gemini-apps" && (geminiAccount != "" || geminiSlot >= 0) {
+					return errors.New("--gemini-account and --gemini-slot are supported only for Gemini")
 				}
 				return cobra.NoArgs(cmd, args)
 			}
@@ -590,12 +602,15 @@ func newImportCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if syncBrowser {
 				platform, _ := importer.LookupBrowserPlatform(importType)
-				return syncChrome(cmd.Context(), platform)
+				return syncChromeWithOptions(cmd.Context(), platform, conversationID, geminiAccount, geminiSlot)
 			}
 			return importSessions(cmd.Context(), ImportConfig{Type: importType, Path: args[0], Replace: replace})
 		},
 	}
 	cmd.Flags().BoolVar(&syncBrowser, "sync", false, "Sync conversations through Chrome ("+browserSyncNames()+")")
+	cmd.Flags().StringVar(&conversationID, "conversation-id", "", "Refresh exactly one saved ChatGPT conversation UUID")
+	cmd.Flags().StringVar(&geminiAccount, "gemini-account", "", "Expected 12-character SHA-256 fingerprint for the selected Gemini account")
+	cmd.Flags().IntVar(&geminiSlot, "gemini-slot", -1, "The single Gemini /u/N account slot to verify (0-9)")
 	cmd.Flags().StringVar(&importType, "type", "", "Import type: claude-ai, chatgpt, gemini-apps; with --sync, also grok-web")
 	cmd.Flags().StringArrayVar(&replace, "replace", nil, "Session ID whose archived messages this import may replace when the default import refuses them; repeatable (claude-ai, chatgpt)")
 	_ = cmd.MarkFlagRequired("type")

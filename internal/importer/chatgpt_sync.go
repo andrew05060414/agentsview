@@ -97,6 +97,7 @@ func syncChatGPT(ctx context.Context, store BrowserSyncStore, fetch BrowserFetch
 		accountIDs = append(accountIDs, sessionID)
 		return runner.conversation(ctx, sessionID, browserConversation{
 			freshness: func(session *db.Session) uint64 { return chatGPTFreshness(updatedAt, session) },
+			force:     opts.ChatGPTConversationID != "",
 			fetch: func(ctx context.Context) ([]byte, error) {
 				return fetchBrowser(ctx, platform, fetchDetail, chatGPTRequest(chatGPTDetailRequest, id, 0, false))
 			},
@@ -104,6 +105,15 @@ func syncChatGPT(ctx context.Context, store BrowserSyncStore, fetch BrowserFetch
 				return parseChatGPTSyncConversation(platform, detail, sessionID)
 			},
 			write: syncChatGPTConversation,
+			validate: func(ctx context.Context) error {
+				if opts.ChatGPTConversationID == "" {
+					return nil
+				}
+				if after, _ := browserAccount(ctx, fetch, accountPath); after != account {
+					return errors.New("ChatGPT account changed during targeted refresh")
+				}
+				return nil
+			},
 			matches: func(_ []byte, result parser.ParseResult) bool {
 				return canCacheChatGPTDetail(updatedAt, result.Session.EndedAt, syncStartedAt)
 			},
@@ -133,6 +143,63 @@ func syncChatGPT(ctx context.Context, store BrowserSyncStore, fetch BrowserFetch
 			}
 			return nil
 		}
+	}
+	if target := opts.ChatGPTConversationID; target != "" {
+		if _, err := uuid.Parse(target); err != nil {
+			return stats, errors.New("invalid ChatGPT conversation ID")
+		}
+		if account == "" {
+			return stats, errors.New("ChatGPT account verification failed; targeted refresh stopped")
+		}
+		existing, err := store.GetSessionFull(ctx, "chatgpt:"+target)
+		if err != nil {
+			return stats, err
+		}
+		if existing != nil && existing.Account != "" && existing.Account != "chatgpt:"+account {
+			return stats, errors.New("ChatGPT account changed since last import")
+		}
+		var updatedAt time.Time
+		found := false
+		stop := errors.New("target found in saved conversations")
+		visit := visitItems(func(id string, at time.Time) error {
+			if id == target && (!found || at.After(updatedAt)) {
+				found, updatedAt = true, at
+				return stop
+			}
+			return nil
+		})
+		if len(opts.ChatGPTProjects) == 0 {
+			if err := syncChatGPTRegularPages(ctx, platform, fetch, visit); err != nil && !errors.Is(err, stop) {
+				return stats, err
+			}
+		} else {
+			for _, project := range opts.ChatGPTProjects {
+				if found {
+					break
+				}
+				if err := syncChatGPTProjectPages(ctx, platform, fetch, project, visit); err != nil {
+					if errors.Is(err, stop) {
+						break
+					}
+					return stats, err
+				}
+			}
+			if !found && opts.ChatGPTIncludeRegular {
+				if err := syncChatGPTRegularPages(ctx, platform, fetch, visit); err != nil && !errors.Is(err, stop) {
+					return stats, err
+				}
+			}
+		}
+		if !found {
+			return stats, errors.New("ChatGPT conversation is outside the configured account scope or is not saved")
+		}
+		if err := syncOne(target, updatedAt); err != nil {
+			return stats, err
+		}
+		if stats.Errors != 0 {
+			return stats, errors.New("ChatGPT targeted refresh could not verify conversation")
+		}
+		return stats, errors.Join(runner.formatErr, runner.confirmAccount(ctx, fetch, accountPath, account, accountIDs))
 	}
 	if len(opts.ChatGPTProjects) == 0 {
 		seen := make(map[string]bool)

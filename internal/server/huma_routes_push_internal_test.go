@@ -396,6 +396,23 @@ func TestSyncBrowserRouteIsSSEOnly(t *testing.T) {
 	require.Contains(t, op.Responses, "200")
 	assert.Len(t, op.Responses["200"].Content, 1)
 	assert.Contains(t, op.Responses["200"].Content, "text/event-stream")
+	var hasConversation, hasGeminiAccount, hasGeminiSlot bool
+	for _, parameter := range op.Parameters {
+		if parameter.Name == "conversation_id" && parameter.In == "query" {
+			hasConversation = true
+		}
+		if parameter.Name == "gemini_account" && parameter.In == "query" {
+			hasGeminiAccount = true
+		}
+		if parameter.Name == "gemini_slot" && parameter.In == "query" {
+			hasGeminiSlot = true
+		}
+	}
+	assert.True(t, hasConversation)
+	assert.True(t, hasGeminiAccount)
+	assert.True(t, hasGeminiSlot)
+	status := requireOpenAPIOperation(t, spec, "get", "/api/v1/import/chatgpt/web-sync")
+	assert.Contains(t, status.Responses, "200")
 }
 
 func TestSyncRemotesRouteIsStreaming(t *testing.T) {

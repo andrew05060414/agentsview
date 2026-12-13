@@ -9,6 +9,7 @@ import type {
   ChatGPTProjectState,
   ChromeSetupOutputBody,
   ChromeStatusOutputBody,
+  ChromeWebStatusBody,
   DeleteApiV1ImportChatgptProjectsByIdPathParameters,
   PostApiV1ImportByPlatformSyncParams,
   PostApiV1ImportByPlatformSyncPathParameters,
@@ -171,6 +172,22 @@ export const deleteApiV1ImportChatgptProjectsById = async (
   return orvalFetch<void>(getDeleteApiV1ImportChatgptProjectsByIdUrl({ id }), {
     ...options,
     method: "DELETE",
+  });
+};
+
+export const getGetApiV1ImportChatgptWebSyncUrl = () => {
+  return `/api/v1/import/chatgpt/web-sync`;
+};
+
+/**
+ * @summary Get ChatGPT web collection status
+ */
+export const getApiV1ImportChatgptWebSync = async (
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<ChromeWebStatusBody> => {
+  return orvalFetch<ChromeWebStatusBody>(getGetApiV1ImportChatgptWebSyncUrl(), {
+    ...options,
+    method: "GET",
   });
 };
 

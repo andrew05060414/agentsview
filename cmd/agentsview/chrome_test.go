@@ -462,11 +462,16 @@ func TestChromeSyncResults(t *testing.T) {
 func TestChromeSyncCommand(t *testing.T) {
 	for _, tt := range []struct {
 		name, platform, body string
+		flags                []string
+		conversationID       string
+		geminiAccount        string
+		geminiSlot           int
 		cancel               bool
 	}{
-		{"partial failure", "claude-ai", "event: progress\ndata: {\"imported\":2,\"updated\":1,\"skipped\":3,\"errors\":1}\n\nevent: error\ndata: {\"error\":\"Sign in required\"}\n\n", false},
-		{"chatgpt", "chatgpt", "event: progress\ndata: {\"imported\":2,\"updated\":1,\"skipped\":3,\"errors\":1}\n\nevent: error\ndata: {\"error\":\"Sign in required\"}\n\n", false},
-		{"cancel", "claude-ai", "", true},
+		{name: "partial failure", platform: "claude-ai", body: "event: progress\ndata: {\"imported\":2,\"updated\":1,\"skipped\":3,\"errors\":1}\n\nevent: error\ndata: {\"error\":\"Sign in required\"}\n\n"},
+		{name: "chatgpt targeted", platform: "chatgpt", body: "event: progress\ndata: {\"imported\":2,\"updated\":1,\"skipped\":3,\"errors\":1}\n\nevent: error\ndata: {\"error\":\"Sign in required\"}\n\n", flags: []string{"--conversation-id", "22222222-2222-4222-8222-222222222222"}, conversationID: "22222222-2222-4222-8222-222222222222"},
+		{name: "gemini scoped", platform: "gemini-apps", body: "event: progress\ndata: {\"imported\":2,\"updated\":1,\"skipped\":3,\"errors\":1}\n\nevent: error\ndata: {\"error\":\"Sign in required\"}\n\n", flags: []string{"--gemini-account", "0123456789ab", "--gemini-slot", "1"}, geminiAccount: "0123456789ab", geminiSlot: 1},
+		{name: "cancel", platform: "claude-ai", cancel: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dataDir := testDataDir(t)
@@ -477,6 +482,11 @@ func TestChromeSyncCommand(t *testing.T) {
 				"/api/v1/import/" + tt.platform + "/sync": func(w http.ResponseWriter, r *http.Request) {
 					assert.Equal(t, http.MethodPost, r.Method)
 					assert.Equal(t, "chrome", r.URL.Query().Get("browser"))
+					assert.Equal(t, tt.conversationID, r.URL.Query().Get("conversation_id"))
+					assert.Equal(t, tt.geminiAccount, r.URL.Query().Get("gemini_account"))
+					if tt.geminiAccount != "" {
+						assert.Equal(t, "1", r.URL.Query().Get("gemini_slot"))
+					}
 					if !assert.Equal(t, "http://"+r.Host, r.Header.Get("Origin")) {
 						http.Error(w, "Forbidden", http.StatusForbidden)
 						return
@@ -496,7 +506,7 @@ func TestChromeSyncCommand(t *testing.T) {
 			registerTestRuntime(t, dataDir, ts.URL, false)
 			output := captureStderr(t, func() {
 				cmd := newImportCommand()
-				cmd.SetArgs([]string{"--type", tt.platform, "--sync"})
+				cmd.SetArgs(append([]string{"--type", tt.platform, "--sync"}, tt.flags...))
 				err := cmd.ExecuteContext(ctx)
 				if tt.cancel {
 					require.ErrorIs(t, err, context.Canceled)
@@ -530,7 +540,12 @@ func TestChromeImportArguments(t *testing.T) {
 		{"file", []string{"--type", "claude-ai"}, []string{"conversations.json"}, true},
 		{"sync path", []string{"--type", "claude-ai", "--sync"}, []string{"conversations.json"}, false},
 		{"sync chatgpt", []string{"--type", "chatgpt", "--sync"}, nil, true},
-		{"sync gemini-apps", []string{"--type", "gemini-apps", "--sync"}, nil, true},
+		{"sync gemini-apps needs scope", []string{"--type", "gemini-apps", "--sync"}, nil, false},
+		{"sync gemini-apps needs slot", []string{"--type", "gemini-apps", "--sync", "--gemini-account", "0123456789ab"}, nil, false},
+		{"sync gemini-apps scoped", []string{"--type", "gemini-apps", "--sync", "--gemini-account", "0123456789ab", "--gemini-slot", "1"}, nil, true},
+		{"sync targeted chatgpt", []string{"--type", "chatgpt", "--sync", "--conversation-id", "22222222-2222-4222-8222-222222222222"}, nil, true},
+		{"chatgpt cannot select account", []string{"--type", "chatgpt", "--sync", "--gemini-account", "0123456789ab"}, nil, false},
+		{"chatgpt cannot select Gemini slot", []string{"--type", "chatgpt", "--sync", "--gemini-slot", "1"}, nil, false},
 		{"sync grok-web", []string{"--type", "grok-web", "--sync"}, nil, true},
 		{"sync provider", []string{"--type", "codex", "--sync"}, nil, false},
 		{"sync replace", []string{"--type", "claude-ai", "--sync", "--replace", "claude-ai:chat"}, nil, false},

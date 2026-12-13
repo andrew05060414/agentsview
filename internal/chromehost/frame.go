@@ -13,7 +13,7 @@ const FrameLimit = 64 << 20
 // not need a bump (an older extension replies unsupported), and a new path
 // shape on a known platform fails only that request with
 // UnsupportedBrowserFetchPath, which the server maps to ErrCompatibility.
-const Version = 3
+const Version = 4
 
 // UnsupportedBrowserFetchPath is the error text shipped extensions return when
 // a request path does not match their allowlist. Keep this string in sync with

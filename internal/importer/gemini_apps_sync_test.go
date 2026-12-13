@@ -54,7 +54,11 @@ const geminiTestChat = "c_00000000000000b1"
 
 // geminiTestOptions fixes Sync's clock an hour after the list times the
 // tests use, so a reply still being written falls inside the pending window.
-var geminiTestOptions = BrowserSyncOptions{Now: func() time.Time { return time.Unix(1_790_000_000+3600, 0) }}
+var geminiTestOptions = BrowserSyncOptions{
+	GeminiAccount:     "0123456789ab",
+	GeminiAccountSlot: 0,
+	Now:               func() time.Time { return time.Unix(1_790_000_000+3600, 0) },
+}
 
 // geminiSyncTurn builds a turn in the web app's layout: index 1 names the
 // previous turn, and the reply's index 3 selects the shown draft.
