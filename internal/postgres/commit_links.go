@@ -38,11 +38,7 @@ func insertCommitLinks(ctx context.Context, exec pgSessionExecer, rows []db.Comm
 // pushCommitLinks reports whether the published links changed. A trailer can
 // arrive without any other session change, and session watchers see it only
 // when the caller advances updated_at.
-func (s *Sync) pushCommitLinks(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
-	rows, err := s.local.SessionCommitLinkRows(ctx, id)
-	if err != nil {
-		return false, err
-	}
+func pushCommitLinks(ctx context.Context, tx *sql.Tx, id string, rows []db.CommitLinkRow) (bool, error) {
 	published, err := publishedCommitLinks(ctx, tx, []string{id})
 	if err != nil {
 		return false, err

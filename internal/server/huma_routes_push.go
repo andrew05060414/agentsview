@@ -444,6 +444,7 @@ func (p *pushTurn) take(ctx context.Context, onWait func()) (func(), error) {
 type pushSyncScope struct {
 	full         bool
 	noSourceSync bool
+	journal      bool
 	batch        *syncpkg.WatchBatch
 	recovery     *syncpkg.WatchRecoveryScope
 }
@@ -519,8 +520,12 @@ func (s *Server) syncThenRunForPush(
 	if err != nil {
 		return markArchiveRebuilt(ctx, local, startDatabaseID, storage.PushNotStartedError{Err: err})
 	}
-	if err := engine.SettleForPush(ctx); err != nil {
-		return markArchiveRebuilt(ctx, local, startDatabaseID, storage.PushNotStartedError{Err: err})
+	// The journal publishes committed snapshots. A concurrent scan will
+	// enqueue any later change atomically, so it need not hold up delivery.
+	if !scope.journal || forceFull || rebuilt || local.NeedsResync() {
+		if err := engine.SettleForPush(ctx); err != nil {
+			return markArchiveRebuilt(ctx, local, startDatabaseID, storage.PushNotStartedError{Err: err})
+		}
 	}
 	pushErr := markArchiveRebuilt(ctx, local, startDatabaseID, work(forceFull))
 	if incomplete == nil {
@@ -688,6 +693,8 @@ func (s *Server) humaReplicaPush(
 	engine := s.syncEngineForLocal(ctx, local)
 	vectorSource := s.replicaPushVectorSource(target, in.Body.NoVectors)
 	body := in.Body
+	journal := name == "pg" && !body.Full && body.WatchBatch == nil && body.WatchRecovery == nil &&
+		!local.NeedsResync() && local.ChroniclePublishing(ctx)
 	return &huma.StreamResponse{Body: func(hctx huma.Context) {
 		runPushStream(hctx, func(
 			streamProgress, streamPhase func(storage.PushProgress),
@@ -719,7 +726,7 @@ func (s *Server) humaReplicaPush(
 					return s.ensurePricing(c, local)
 				},
 			}
-			if storage.StoresFriction(replica) {
+			if storage.StoresFriction(replica) && !journal {
 				session.FrictionReview = engine
 			}
 			var stage archivepush.Stage
@@ -731,7 +738,7 @@ func (s *Server) humaReplicaPush(
 			var result storage.PushResult
 			// The push reuses the connection session.Open makes.
 			err := s.syncThenRunForPush(pushCtx, engine, local, pushSyncScope{
-				full: body.Full, noSourceSync: body.NoSourceSync,
+				full: body.Full, noSourceSync: body.NoSourceSync || journal, journal: journal,
 				batch: body.WatchBatch, recovery: body.WatchRecovery,
 			}, session.Open, reportPhase, func(forceFull bool) error {
 				var err error

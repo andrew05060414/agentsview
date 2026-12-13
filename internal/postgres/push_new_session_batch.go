@@ -167,8 +167,9 @@ func (b *newSessionBatch) has(sess db.Session) bool {
 }
 
 // queue adds sess's writes.
-func (b *newSessionBatch) queue(ctx context.Context, sess db.Session) error {
-	write, err := b.sync.queueNewSession(ctx, b.exec, sess, b.markerID, b.legacyMarkerMachines, b.externalParents[sess.ID], b.receivedByPush[sess.ID], b.published[sess.ID])
+func (b *newSessionBatch) queue(ctx context.Context, snapshot *db.SessionMirrorSnapshot, total *db.SessionUsageTotal) error {
+	sess := snapshot.Session
+	write, err := b.sync.queueNewSession(ctx, b.exec, snapshot, total, b.markerID, b.legacyMarkerMachines, b.externalParents[sess.ID], b.receivedByPush[sess.ID], b.published[sess.ID])
 	if err != nil {
 		return wrapNewSessionBatchErr(fmt.Errorf("session %s: %w", sess.ID, err))
 	}
@@ -291,14 +292,12 @@ func existingPGSessionIDs(ctx context.Context, tx *sql.Tx, ids []string) (map[st
 // aliases, usage events, transcript, findings, commit links, image text,
 // plan usage and recorded total.
 func (s *Sync) queueNewSession(
-	ctx context.Context, exec *pgBatchExecer, sess db.Session,
+	ctx context.Context, exec *pgBatchExecer, snapshot *db.SessionMirrorSnapshot, total *db.SessionUsageTotal,
 	markerID string, legacyMarkerMachines []string, externalParent string,
 	receivedByPush bool, publishedLinks map[publishedCommitLink]struct{},
 ) (newSessionWrite, error) {
-	imageRows, err := s.local.SessionImageTextRows(ctx, sess.ID)
-	if err != nil {
-		return newSessionWrite{}, fmt.Errorf("reading local image text: %w", err)
-	}
+	sess := snapshot.Session
+	imageRows := snapshot.ImageText
 	mirrored := sess
 	mirrored.DataVersion = db.MirrorDataVersion(sess.DataVersion, len(imageRows) > 0)
 	query, args, err := pgSessionUpsert(mirrored, markerID, legacyMarkerMachines, pgSessionWriteOptions{
@@ -316,19 +315,16 @@ func (s *Sync) queueNewSession(
 	if err := replacePGSessionAliases(ctx, exec, sess); err != nil {
 		return newSessionWrite{}, err
 	}
-	count, messagesChanged, err := s.queueNewSessionTranscript(ctx, exec, sess.ID)
+	count, messagesChanged, err := s.queueNewSessionTranscript(ctx, exec, snapshot)
 	if err != nil {
 		return newSessionWrite{}, err
 	}
 	write.messages = count
-	findingsChanged, err := s.pushSecretFindings(ctx, exec, sess.ID)
+	findingsChanged, err := replaceSecretFindings(ctx, exec, sess.ID, snapshot.Findings)
 	if err != nil {
 		return newSessionWrite{}, err
 	}
-	linkRows, err := s.local.SessionCommitLinkRows(ctx, sess.ID)
-	if err != nil {
-		return newSessionWrite{}, err
-	}
+	linkRows := snapshot.CommitLinks
 	// Write the links even when the preload matched: commit links can exist
 	// without their session, and another push can change them after the
 	// preload. The comparison decides only whether the session changed.
@@ -340,15 +336,15 @@ func (s *Sync) queueNewSession(
 	if err != nil {
 		return newSessionWrite{}, err
 	}
-	frictionChanged, err := s.pushFrictionFindings(ctx, exec, sess.ID)
+	frictionChanged, err := replaceFrictionFindings(ctx, exec, sess.ID, snapshot.Friction)
 	if err != nil {
 		return newSessionWrite{}, err
 	}
-	planUsageChanged, err := s.replacePlanUsage(ctx, exec, sess.ID)
+	planUsageChanged, err := replacePlanUsage(ctx, exec, sess.ID, snapshot.PlanUsage)
 	if err != nil {
 		return newSessionWrite{}, err
 	}
-	sessionTotalChanged, err := s.replaceSessionUsageTotal(ctx, exec, sess.ID)
+	sessionTotalChanged, err := replaceSessionUsageTotal(ctx, exec, sess.ID, total)
 	if err != nil {
 		return newSessionWrite{}, err
 	}
@@ -368,16 +364,9 @@ func (s *Sync) queueNewSession(
 // transcript. Usage events and transcript pages come from one archive
 // snapshot, as on the sequential path.
 func (s *Sync) queueNewSessionTranscript(
-	ctx context.Context, exec *pgBatchExecer, sessionID string,
+	ctx context.Context, exec *pgBatchExecer, snapshot *db.SessionMirrorSnapshot,
 ) (count int, changed bool, err error) {
-	snapshot, err := s.local.BeginMessageSnapshot(ctx)
-	if err != nil {
-		return 0, false, err
-	}
-	defer func() { err = errors.Join(err, snapshot.Close()) }()
-	if s.afterMessageSnapshot != nil {
-		s.afterMessageSnapshot()
-	}
+	sessionID := snapshot.Session.ID
 	usageChanged, err := replaceUsageEvents(ctx, exec, snapshot, sessionID)
 	if err != nil {
 		return 0, false, err

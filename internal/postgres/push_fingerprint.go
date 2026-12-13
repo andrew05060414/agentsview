@@ -792,25 +792,7 @@ func loadPushUsageEventFingerprints(
 		if occurredAt.Valid {
 			occurred = FormatISO8601(occurredAt.Time)
 		}
-		record := fmt.Sprintf(
-			"%t|%d|%d:%s|%d:%s|%d:%s|%d|%d|%d|%d|%d|%t|%d|%d:%s|%d:%s|%d:%s|%d:%s;",
-			ordinal.Valid,
-			ordinal.Int64,
-			len(source), source,
-			len(model), model,
-			len(providerID), providerID,
-			inputTokens,
-			outputTokens,
-			cacheCreationInputTokens,
-			cacheReadInputTokens,
-			reasoningTokens,
-			cost.Valid,
-			cost.Int64,
-			len(costStatus), costStatus,
-			len(costSource), costSource,
-			len(occurred), occurred,
-			len(dedupKey.String), dedupKey.String,
-		)
+		record := usageFingerprintRecord(ordinal, source, model, providerID, inputTokens, outputTokens, cacheCreationInputTokens, cacheReadInputTokens, reasoningTokens, cost, costStatus, costSource, occurred, dedupKey.String)
 		records[sessionID] = append(records[sessionID], record)
 	}
 	if err := rows.Err(); err != nil {
@@ -992,4 +974,26 @@ func (c *pushMessageComparison) messageFields(id string) db.MessageComparisonFie
 		ContentHash: c.MessageContentHash[id], RoleTime: c.MessageRoleTime[id], Flags: c.MessageFlags[id], Dialogue: c.MessageDialogue[id],
 		Token: c.MessageTokenFingerprint[id], ToolCalls: c.ToolCallFingerprint[id], ToolResults: c.ToolResultFingerprint[id],
 	}
+}
+
+func usageFingerprintRecord(ordinal sql.NullInt64, source, model, providerID string, inputTokens, outputTokens, cacheCreationInputTokens, cacheReadInputTokens, reasoningTokens int, cost sql.NullInt64, costStatus, costSource, occurred, dedupKey string) string {
+	return fmt.Sprintf(
+		"%t|%d|%d:%s|%d:%s|%d:%s|%d|%d|%d|%d|%d|%t|%d|%d:%s|%d:%s|%d:%s|%d:%s;",
+		ordinal.Valid,
+		ordinal.Int64,
+		len(source), source,
+		len(model), model,
+		len(providerID), providerID,
+		inputTokens,
+		outputTokens,
+		cacheCreationInputTokens,
+		cacheReadInputTokens,
+		reasoningTokens,
+		cost.Valid,
+		cost.Int64,
+		len(costStatus), costStatus,
+		len(costSource), costSource,
+		len(occurred), occurred,
+		len(dedupKey), dedupKey,
+	)
 }

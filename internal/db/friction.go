@@ -302,8 +302,12 @@ func (db *DB) ReplaceSessionFrictionAtRevision(
 func (db *DB) SessionFrictionFindings(
 	ctx context.Context, sessionID string,
 ) ([]FrictionFinding, error) {
+	return sessionFrictionWithQuerier(ctx, db.getReader(), sessionID)
+}
+
+func sessionFrictionWithQuerier(ctx context.Context, q messageRowsQuerier, sessionID string) ([]FrictionFinding, error) {
 	out := make([]FrictionFinding, 0)
-	rows, err := db.getReader().QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 		SELECT session_id, kind, detector, message_ordinal, call_index,
 		       tool_name, label, text, evidence, title, fingerprint,
 		       occurred_at, seq, rules_version, error_group_key

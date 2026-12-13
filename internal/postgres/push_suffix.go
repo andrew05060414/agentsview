@@ -1,8 +1,6 @@
 package postgres
 
 import (
-	"context"
-	"fmt"
 	"strconv"
 	"strings"
 
@@ -11,25 +9,16 @@ import (
 
 // pushSuffixBoundary compares the transcript in the snapshot used for copying.
 // Result events belong to their call's ordinal.
-func pushSuffixBoundary(ctx context.Context, snapshot *db.MessageSnapshot, sessionID string, remote db.MessageComparisonFields) (int, bool, error) {
-	comparator := newPushSuffixRowComparator(remote)
-	from := 0
-	for {
-		messages, err := snapshot.GetMessages(ctx, sessionID, from, db.MaxMessageLimit, true)
-		if err != nil {
-			return 0, false, fmt.Errorf("reading local suffix comparison: %w", err)
+func pushSuffixBoundary(messages []db.Message, remote db.MessageComparisonFields) (int, bool) {
+	c := newPushSuffixRowComparator(remote)
+	next := 0
+	for _, m := range messages {
+		if boundary, changed := c.compare(m.Ordinal, db.MessageComparisonRow(m, pgPushTimestampFingerprintText)); changed {
+			return boundary, true
 		}
-		if len(messages) == 0 {
-			break
-		}
-		for _, m := range messages {
-			if boundary, changed := comparator.compare(m.Ordinal, db.MessageComparisonRow(m, pgPushTimestampFingerprintText)); changed {
-				return boundary, true, nil
-			}
-		}
-		from = messages[len(messages)-1].Ordinal + 1
+		next = m.Ordinal + 1
 	}
-	return comparator.boundaryAtEnd(from), comparator.changedAtEnd(), nil
+	return c.boundaryAtEnd(next), c.changedAtEnd()
 }
 
 type pushSuffixRowComparator struct{ remaining [7]string }
