@@ -2801,6 +2801,10 @@ func sessionPushFingerprint(
 			sess.FrictionHash,
 		)
 	}
+	// Only forks carry a fork source, so other sessions keep their fingerprint.
+	if sess.ForkedFromSessionID != "" {
+		fields = append(fields, "forked_from", sess.ForkedFromSessionID)
+	}
 	fields = append(fields, usageEventFingerprint)
 	fields = append(fields, sess.Labels...)
 	var b strings.Builder
@@ -3028,6 +3032,7 @@ func pgSessionUpsert(sess db.Session, markerID string, legacyMarkerMachines []st
 			pr_links, labels,
 			friction_count, friction_rules_version, friction_hash,
 			parser_relationship_type, relationship_inferred, spawn_linked, account, received_by_push,
+			forked_from_session_id,
 			updated_at
 			)
 			SELECT
@@ -3048,7 +3053,7 @@ func pgSessionUpsert(sess db.Session, markerID string, legacyMarkerMachines []st
 				$52, $53, $54, $55, $56, $57, $58, $59, $60, $61,
 				$62, $63, $64, $65, $66, $67, $68,
 				$70, $71, $72, $72, $73, $74::text[], $75, $76, $77,
-				$80, $81, $82, $83, $84, NOW()
+				$80, $81, $82, $83, $84, $85, NOW()
 			WHERE NOT EXISTS (
 				SELECT 1 FROM excluded_session
 			)
@@ -3116,6 +3121,7 @@ func pgSessionUpsert(sess db.Session, markerID string, legacyMarkerMachines []st
 			cwd = EXCLUDED.cwd,
 			git_branch = EXCLUDED.git_branch,
 			source_session_id = EXCLUDED.source_session_id,
+			forked_from_session_id = EXCLUDED.forked_from_session_id,
 			source_version = EXCLUDED.source_version,
 			group_key = EXCLUDED.group_key,
 			transcript_fidelity = EXCLUDED.transcript_fidelity,
@@ -3218,6 +3224,7 @@ func pgSessionUpsert(sess db.Session, markerID string, legacyMarkerMachines []st
 			OR sessions.cwd IS DISTINCT FROM EXCLUDED.cwd
 			OR sessions.git_branch IS DISTINCT FROM EXCLUDED.git_branch
 			OR sessions.source_session_id IS DISTINCT FROM EXCLUDED.source_session_id
+			OR sessions.forked_from_session_id IS DISTINCT FROM EXCLUDED.forked_from_session_id
 			OR sessions.source_version IS DISTINCT FROM EXCLUDED.source_version
 			OR sessions.group_key IS DISTINCT FROM EXCLUDED.group_key
 			OR sessions.transcript_fidelity IS DISTINCT FROM EXCLUDED.transcript_fidelity
@@ -3324,6 +3331,7 @@ func pgSessionUpsert(sess db.Session, markerID string, legacyMarkerMachines []st
 		parserRelationship, relationshipInferred, sess.SpawnLinked(),
 		sess.Account,
 		options.ReceivedByPush,
+		sanitizePG(sess.ForkedFromSessionID),
 	}
 	return query, args, nil
 }
