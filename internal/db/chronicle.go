@@ -17,14 +17,20 @@ var ErrChronicleChanged = errors.New("chronicle source changed before sealing")
 var ErrChronicleIdentity = errors.New("chronicle archive or target changed; reconcile before resuming")
 
 type ChronicleConfig struct {
-	Mode       string `json:"mode"`
-	Target     string `json:"target"`
-	DatabaseID string `json:"database_id"`
+	Mode             string `json:"mode"`
+	Target           string `json:"target"`
+	DatabaseID       string `json:"database_id"`
+	WatchDebounceMS  int    `json:"watch_debounce_ms,omitempty"`
+	WatchIntervalSec int    `json:"watch_interval_sec,omitempty"`
 }
 
 func (d *DB) ChronicleConfig() (ChronicleConfig, error) {
+	return ReadChronicleConfig(d.Path())
+}
+
+func ReadChronicleConfig(path string) (ChronicleConfig, error) {
 	var cfg ChronicleConfig
-	data, err := os.ReadFile(d.Path() + ".chronicle.json")
+	data, err := os.ReadFile(path + ".chronicle.json")
 	if err != nil {
 		return cfg, err
 	}
