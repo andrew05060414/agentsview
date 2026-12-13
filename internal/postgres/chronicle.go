@@ -21,6 +21,14 @@ var chronicleDDL string
 var errChronicleConflict = errors.New("chronicle delivery conflict")
 var errChronicleInvalid = errors.New("chronicle snapshot does not match queued metadata")
 
+// Preserve the failure and its cause. Only durable local acknowledgements
+// break a watcher's streak of failures without progress.
+type chronicleProgressError struct{ cause error }
+
+func (e chronicleProgressError) Error() string               { return e.cause.Error() }
+func (e chronicleProgressError) Unwrap() error               { return e.cause }
+func (e chronicleProgressError) ChronicleAcknowledged() bool { return true }
+
 type chronicleConfig = db.ChronicleConfig
 
 type chronicleBatch struct {
@@ -105,6 +113,9 @@ func (s *Sync) chronicleRoute(ctx context.Context, opts storage.PushOptions, pro
 		return empty, true, errors.New("chronicle owns this archive; full or vector push requires reconciliation")
 	}
 	r, err := s.pushChronicle(ctx, *state, progress)
+	if err != nil && r.SessionsPushed+r.SkippedUnchanged > 0 {
+		err = chronicleProgressError{err}
+	}
 	return r, true, err
 }
 
@@ -210,6 +221,7 @@ func (s *Sync) pushChronicle(ctx context.Context, state db.ChronicleState, progr
 	}
 	done := 0
 	var firstErr error
+	var races chronicleRaces
 	for turn := 0; ; turn++ {
 		if err = ctx.Err(); err != nil {
 			return r, err
@@ -251,18 +263,27 @@ func (s *Sync) pushChronicle(ctx context.Context, state db.ChronicleState, progr
 			if errors.Is(e, db.ErrChronicleIdentity) || ctx.Err() != nil {
 				return r, e
 			}
-			if errors.Is(e, db.ErrChronicleChanged) {
-				// Changed before sealing. Try the current head on the next
-				// pass instead of retrying an obsolete payload.
-				if turn < 4 {
+			q := entries[0]
+			if errors.Is(e, db.ErrChronicleChanged) || errors.Is(e, errChronicleInvalid) {
+				// An unsealed source may have changed between enumeration
+				// and validation. Never delay or acknowledge its replacement.
+				stale, checkErr := s.chronicleSuperseded(ctx, q)
+				if checkErr != nil {
+					return r, checkErr
+				}
+				if stale {
+					if !races.retry(q.Seq) {
+						return r, db.ErrChronicleChanged
+					}
 					continue
 				}
 			}
+			races = chronicleRaces{}
 			reason := "remote"
 			if errors.Is(e, errChronicleConflict) {
 				reason = "conflict"
 			}
-			if errors.Is(e, errChronicleInvalid) {
+			if errors.Is(e, errChronicleInvalid) || errors.Is(e, db.ErrChronicleChanged) {
 				reason = "invalid"
 			}
 			if err := s.local.DelayChronicle(ctx, state, entries[0], reason); err != nil {
@@ -273,9 +294,10 @@ func (s *Sync) pushChronicle(ctx context.Context, state db.ChronicleState, progr
 			}
 			r.Errors++
 			if reason == "remote" || r.Errors >= 8 {
-				return r, firstErr
+				return r, e
 			}
 		} else {
+			races = chronicleRaces{}
 			done += processed
 			r.SessionsPushed += result.sessions
 			r.MessagesPushed += result.messages
@@ -294,6 +316,29 @@ func (s *Sync) pushChronicle(ctx context.Context, state db.ChronicleState, progr
 		return r, errors.New("chronicle has outstanding receipts")
 	}
 	return r, s.chronicleMaintenance(ctx, state, marker)
+}
+
+type chronicleRaces struct {
+	seq   int64
+	count int
+}
+
+func (r *chronicleRaces) retry(seq int64) bool {
+	if r.seq != seq {
+		*r = chronicleRaces{seq: seq}
+	}
+	r.count++
+	return r.count <= 4
+}
+
+func (s *Sync) chronicleSuperseded(ctx context.Context, q db.ChronicleEntry) (bool, error) {
+	var stale bool
+	err := s.local.Reader().QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM chronicle_outbox o WHERE o.source_seq=? AND o.session_id=?
+		AND (o.nonce<>? OR EXISTS(SELECT 1 FROM chronicle_outbox n
+			WHERE n.session_id=o.session_id AND n.source_seq>o.source_seq)<>?))`,
+		q.Seq, q.ID, q.Nonce, q.Later).Scan(&stale)
+	return stale, err
 }
 
 // Keep the non-transcript side of replica sync (usage accounting, pricing,

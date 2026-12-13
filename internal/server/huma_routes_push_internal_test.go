@@ -1107,6 +1107,10 @@ func TestClickHousePushRejectsPlaintextTargetBeforeStream(t *testing.T) {
 	assert.Contains(t, err.Error(), "allow_insecure")
 }
 
+type acknowledgedPushFailure struct{ error }
+
+func (acknowledgedPushFailure) ChronicleAcknowledged() bool { return true }
+
 // A push error tells the client whether the copy started, in both response
 // shapes, so a watch can keep a --full request that no push started.
 func TestRunPushStreamReportsWhetherThePushStarted(t *testing.T) {
@@ -1114,9 +1118,12 @@ func TestRunPushStreamReportsWhetherThePushStarted(t *testing.T) {
 		for _, tt := range []struct {
 			err     error
 			started bool
+			ack     bool
 		}{
-			{storage.PushNotStartedError{Err: errors.New("resync failed")}, false},
-			{errors.New("copy failed"), true},
+			{storage.PushNotStartedError{Err: errors.New("resync failed")}, false, false},
+			{errors.New("copy failed"), true, false},
+			{fmt.Errorf("push: %w", acknowledgedPushFailure{errors.New("copy failed")}), true, true},
+			{storage.PushNotStartedError{Err: acknowledgedPushFailure{errors.New("resync failed")}}, false, false},
 		} {
 			t.Run(fmt.Sprintf("%s started=%t", accept, tt.started), func(t *testing.T) {
 				recorder := httptest.NewRecorder()
@@ -1135,6 +1142,8 @@ func TestRunPushStreamReportsWhetherThePushStarted(t *testing.T) {
 				require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(payload)), &body))
 				assert.Equal(t, tt.err.Error(), body.Error)
 				assert.Equal(t, tt.started, body.PushStarted)
+				assert.Equal(t, tt.ack, body.ChronicleAcknowledged)
+				assert.Equal(t, tt.ack, strings.Contains(payload, `"chronicle_acknowledged"`))
 			})
 		}
 	}

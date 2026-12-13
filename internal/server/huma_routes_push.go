@@ -139,12 +139,19 @@ type pushErrorResponse struct {
 	// the request did not rebuild the archive, which makes every replica push
 	// in full on its own.
 	PushStarted bool `json:"push_started"`
+	// Only the Chronicle uploader can attest a durable receipt. Ordinary
+	// progress events describe attempts and are not evidence of a commit.
+	ChronicleAcknowledged bool `json:"chronicle_acknowledged,omitzero"`
 }
 
 func pushErrorBody(message string, err error) pushErrorResponse {
 	_, notStarted := errors.AsType[storage.PushNotStartedError](err)
 	_, rebuilt := errors.AsType[archiveRebuiltError](err)
-	return pushErrorResponse{Error: message, PushStarted: !notStarted || rebuilt}
+	var progress interface{ ChronicleAcknowledged() bool }
+	return pushErrorResponse{
+		Error: message, PushStarted: !notStarted || rebuilt,
+		ChronicleAcknowledged: !notStarted && errors.As(err, &progress) && progress.ChronicleAcknowledged(),
+	}
 }
 
 // logPushPhase logs a daemon push that has to wait for another push.

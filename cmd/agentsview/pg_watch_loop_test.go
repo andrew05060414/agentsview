@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -16,6 +17,36 @@ import (
 	syncpkg "go.kenn.io/agentsview/internal/sync"
 	"go.kenn.io/kit/stacktest"
 )
+
+type acknowledgedFailure struct{ error }
+
+func (acknowledgedFailure) ChronicleAcknowledged() bool { return true }
+
+func TestPushLoopChronicleProgressBreaksFailureStreak(t *testing.T) {
+	failure := errors.New("offline")
+	var outcome error = failure
+	loop, _, _ := newTestLoop(func(context.Context, pushReason) error { return outcome })
+	loop.debounce, loop.maxRetry = time.Second, 90*time.Second
+	loop.retry = loop.maxRetry
+	ack := loop.NotifyDirtyWithAck()
+	loop.runNextTask(t.Context(), false)
+	require.Equal(t, loop.maxRetry, loop.retry)
+	outcome = fmt.Errorf("push: %w", acknowledgedFailure{failure})
+	loop.runNextTask(t.Context(), false)
+	require.Equal(t, loop.debounce, loop.retry)
+	outcome = failure
+	loop.runNextTask(t.Context(), false)
+	require.Equal(t, 2*loop.debounce, loop.retry)
+	select {
+	case <-ack:
+		t.Fatal("partial progress completed a pending waiter")
+	default:
+	}
+	outcome = nil
+	loop.runNextTask(t.Context(), false)
+	require.Zero(t, loop.retry)
+	require.NoError(t, receivePushLoopValue(t, ack))
+}
 
 // newTestLoop wires a pushLoop with caller-controlled timers.
 func newTestLoop(push func(context.Context, pushReason) error) (

@@ -12,6 +12,78 @@ import (
 	"go.kenn.io/agentsview/internal/db"
 )
 
+func TestChronicleConcurrentEditRetry(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	local := testDB(t)
+	s := chronicleTestSync(t, local, testPGSchemaURL(t, pgPushTestSchema))
+	chronicleSave(t, local, "changing", "before")
+	st, err := local.StartChronicle(ctx, s.targetFingerprint)
+	require.NoError(t, err)
+	pending, err := local.ChroniclePending(ctx, "baseline", 1)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	q := pending[0]
+	stale, err := s.chronicleSuperseded(ctx, q)
+	require.NoError(t, err)
+	require.False(t, stale)
+	chronicleSave(t, local, "changing", "after", "edit")
+	_, _, err = s.chronicleDeliver(ctx, *st, pending, "", nil)
+	require.ErrorIs(t, err, db.ErrChronicleChanged)
+	stale, err = s.chronicleSuperseded(ctx, q)
+	require.NoError(t, err)
+	require.True(t, stale)
+	var races chronicleRaces
+	for range 4 {
+		require.True(t, races.retry(q.Seq))
+	}
+	require.False(t, races.retry(q.Seq))
+	require.True(t, races.retry(q.Seq+1))
+	_, err = s.Push(ctx, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, "after,edit", chronicleRead(t, s.pg, "changing"))
+	var n int
+	require.NoError(t, s.pg.QueryRowContext(ctx, "SELECT count(*) FROM chronicle_receipts").Scan(&n))
+	require.Equal(t, 1, n)
+}
+
+func TestChronicleInvalidGapPreservesProgress(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	local := testDB(t)
+	s := chronicleTestSync(t, local, testPGSchemaURL(t, pgPushTestSchema))
+	_, err := local.StartChronicle(ctx, s.targetFingerprint)
+	require.NoError(t, err)
+	chronicleSave(t, local, "bad", "original")
+	require.NoError(t, local.Update(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "UPDATE sessions SET message_count=2 WHERE id='bad'")
+		return err
+	}))
+	chronicleSave(t, local, "good", "independent")
+	res, err := s.Push(ctx, false, nil)
+	require.ErrorIs(t, err, errChronicleInvalid)
+	var advanced interface{ ChronicleAcknowledged() bool }
+	require.ErrorAs(t, err, &advanced)
+	require.True(t, advanced.ChronicleAcknowledged())
+	require.EqualValues(t, 1, res.SessionsPushed)
+	require.Equal(t, "independent", chronicleRead(t, s.pg, "good"))
+	state, err := local.ChronicleState(ctx)
+	require.NoError(t, err)
+	require.Zero(t, state.Cursor)
+	var n int
+	require.NoError(t, local.Reader().QueryRow(ctx, "SELECT count(*) FROM chronicle_outbox WHERE failure='invalid' AND attempts>0").Scan(&n))
+	require.Equal(t, 1, n)
+	_, err = s.Push(ctx, false, nil)
+	require.Error(t, err)
+	require.False(t, errors.As(err, &advanced))
+	chronicleSave(t, local, "bad", "corrected", "second")
+	_, err = s.Push(ctx, false, nil)
+	require.NoError(t, err)
+	state, err = local.ChronicleState(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, state.Cursor)
+}
+
 func TestChronicleHonorsExistingExclusions(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
