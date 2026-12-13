@@ -1871,3 +1871,15 @@ func TestNilStrSanitizes(t *testing.T) {
 	nul := "\x00"
 	assert.Nil(t, nilStr(&nul), "nilStr(\"\\x00\") should be nil")
 }
+
+func TestSessionUpsertAccountAndFork(t *testing.T) {
+	query, args, err := pgSessionUpsert(db.Session{
+		ID: "child", CreatedAt: "2026-12-01T12:00:00Z", Account: "account-a", ForkedFromSessionID: "parent",
+	}, "marker", nil, pgSessionWriteOptions{ReceivedByPush: true})
+	require.NoError(t, err)
+	require.Len(t, args, 85)
+	assert.Equal(t, []any{"account-a", true, "parent"}, args[82:])
+	sql := strings.Join(strings.Fields(query), " ")
+	assert.Contains(t, sql, "account, received_by_push, forked_from_session_id, updated_at")
+	assert.Contains(t, sql, "$83, $84, $85, NOW()")
+}

@@ -211,6 +211,25 @@ describe("Chrome native host worker", () => {
     expect(chrome.tabs.remove).not.toHaveBeenCalled();
   });
 
+  it("uses an interactive ChatGPT document only after confirming its origin", async () => {
+    vi.useFakeTimers();
+    chrome.tabs.get.mockResolvedValueOnce({ id: 7, status: "loading" });
+    chrome.scripting.executeScript
+      .mockResolvedValueOnce([{ result: false }])
+      .mockResolvedValueOnce([{ result: true }]);
+    message({ id: "a", platform: "chatgpt", path: "/backend-api/me", version: 3 });
+    await vi.advanceTimersByTimeAsync(3001);
+    expect(chrome.scripting.executeScript).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ args: ["https://chatgpt.com"], injectImmediately: true }),
+    );
+    expect(port.postMessage).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(port.postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 200 }));
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(45000);
+    expect(chrome.scripting.executeScript).toHaveBeenCalledTimes(4);
+  });
+
   it("recovers from a stalled user tab without closing or blacklisting it", async () => {
     vi.useFakeTimers();
     chrome.tabs.get.mockResolvedValueOnce({ id: 7, status: "loading" });

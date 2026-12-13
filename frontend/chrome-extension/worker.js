@@ -6,7 +6,7 @@ import { platforms } from "./platforms.js";
 // "Unsupported browser fetch path", which the server maps to a reload prompt.
 const version = 3;
 
-async function loadedTab(id) {
+async function loadedTab(id, platform) {
   await new Promise((resolve, reject) => {
     const updated = (tabId, change) => {
       if (tabId === id && change.status === "complete") finish();
@@ -15,7 +15,27 @@ async function loadedTab(id) {
       if (tabId === id) finish(new Error("Browser tab closed"));
     };
     const timer = setTimeout(() => finish(new Error("Browser tab did not load")), 45000);
+    let probe;
+    let done = false;
+    async function checkDocument() {
+      try {
+        const [reply] = await chrome.scripting.executeScript({
+          target: { tabId: id },
+          world: "ISOLATED",
+          injectImmediately: true,
+          func: (origin) => location.origin === origin && document.readyState !== "loading",
+          args: [platforms.chatgpt.origin],
+        });
+        if (reply?.result === true) return finish();
+      } catch {
+        // A navigation can replace the frame before the script runs.
+      }
+      if (!done) probe = setTimeout(checkDocument, 3000);
+    }
     function finish(error) {
+      if (done) return;
+      done = true;
+      clearTimeout(probe);
       clearTimeout(timer);
       chrome.tabs.onUpdated.removeListener(updated);
       chrome.tabs.onRemoved.removeListener(removed);
@@ -26,6 +46,7 @@ async function loadedTab(id) {
     chrome.tabs.onRemoved.addListener(removed);
     chrome.tabs.get(id).then((tab) => {
       if (tab.status === "complete") finish();
+      else if (!done && platform === "chatgpt") probe = setTimeout(checkDocument, 3000);
     }, finish);
   });
 }
@@ -103,7 +124,7 @@ async function fetchOnTab({ id, platform, path }, config) {
     try {
       const tab = await claim.tab;
       tabId = tab.id;
-      await loadedTab(tabId);
+      await loadedTab(tabId, platform);
       const target = { tabId };
       await chrome.scripting.executeScript({ target, files: config.scripts, world: "ISOLATED" });
       const [reply] = await chrome.scripting.executeScript({

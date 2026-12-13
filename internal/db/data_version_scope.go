@@ -120,6 +120,7 @@ var dataVersionScopes = map[int][]parser.AgentType{
 	222:                    {parser.AgentFx}, // Preserve complete local file-result evidence.
 	223:                    {parser.AgentClaude, parser.AgentCowork, parser.AgentQoder, parser.AgentIcodemate},
 	224:                    {parser.AgentClaude},
+	225:                    {parser.AgentAntigravityCLI, parser.AgentAlma},
 }
 
 // dataVersionSessionScopes optionally narrows a scoped version to sessions

@@ -802,9 +802,10 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // Icodemate in place.)
 // (224: a Claude transcript ending in a "<synthetic>" stop_sequence marks
 // the session awaiting_user; reparse Claude in place.)
+// (225: local Antigravity CLI metadata and Alma provider coverage.)
 const (
 	codexUsageClassificationDataVersion = 204
-	dataVersion                         = 224
+	dataVersion                         = 225
 )
 
 const archiveOnlyVersionBase = 1 << 20
