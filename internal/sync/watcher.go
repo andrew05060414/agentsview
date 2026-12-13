@@ -285,6 +285,9 @@ func (p *pendingWatchBatch) AddBackendEvent(event backendEvent) bool {
 		return false
 	}
 	if event.Op&backendOpReconcileRootChange != 0 {
+		if event.Reasons&watchReasonBackendEventLoss != 0 {
+			p.lostEvents = true
+		}
 		root := event.Root
 		if root == "" {
 			root = event.Path
@@ -361,6 +364,7 @@ func (p *pendingWatchBatch) merge(other *pendingWatchBatch) {
 	p.immediate = p.immediate || other.immediate
 	p.startupCatchup = p.startupCatchup || other.startupCatchup
 	p.reasons |= other.reasons
+	p.lostEvents = p.lostEvents || other.lostEvents
 	if other.fullSync {
 		p.makeFullSync(other.lostEvents)
 	}
@@ -799,8 +803,6 @@ func (s *watchEventSink) take(
 			retry.fullSync = false
 		}
 		s.pending.merge(retry)
-		// merge carries lostEvents only with a full sync; a scoped retry keeps it too.
-		s.pending.lostEvents = s.pending.lostEvents || retry.lostEvents
 	}
 	return s.pending.TakeWithRootAgents(agentsForRoot)
 }

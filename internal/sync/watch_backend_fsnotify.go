@@ -27,6 +27,10 @@ import (
 )
 
 type fsnotifyBackend struct {
+	// Windows can split native inputs without splitting ownership, runtime
+	// watch budgets, or the bounded translation queue.
+	extraWatchers     []*fsnotify.Watcher
+	streamFor         func(string) uint64
 	watcher           *fsnotify.Watcher
 	eventInput        <-chan fsnotify.Event
 	errorInput        <-chan error
@@ -83,13 +87,14 @@ type runtimeWatchFolder struct {
 // nativeEventQueueLimit bounds events held between the native reader and the
 // translating loop. It matches inotify's default max_queued_events; past it
 // the queue drops pending events and reports an overflow, which the loop
-// already turns into a lost-events full sync.
+// turns into reconciliation for every input that lost events.
 const nativeEventQueueLimit = 16384
 
 type nativeItem struct {
-	event fsnotify.Event
-	err   error
-	retry bool
+	streams uint64
+	event   fsnotify.Event
+	err     error
+	retry   bool
 }
 
 // nativeEventQueue decouples reading the native watcher from translating its
@@ -101,6 +106,7 @@ type nativeEventQueue struct {
 	items    []nativeItem
 	limit    int
 	overflow bool
+	dropped  uint64
 	retry    bool
 	closed   bool
 	signal   chan struct{}
@@ -116,7 +122,18 @@ func (q *nativeEventQueue) push(item nativeItem) {
 	q.mu.Lock()
 	if item.retry {
 		q.retry = true
+	} else if n := len(q.items); item.streams != 0 && n > 0 &&
+		item.event.Op == fsnotify.Write && q.items[n-1].event == item.event &&
+		q.items[n-1].streams == item.streams {
+		// One pending write already causes a read of the current file.
+		// Never merge across a rename, creation, removal or error.
+		q.mu.Unlock()
+		return
 	} else if len(q.items) >= q.limit {
+		q.dropped |= item.streams
+		for _, pending := range q.items {
+			q.dropped |= pending.streams
+		}
 		q.items = nil
 		q.overflow = true
 	} else {
@@ -148,8 +165,10 @@ func (q *nativeEventQueue) next(stop <-chan struct{}) (nativeItem, bool) {
 		q.mu.Lock()
 		if q.overflow {
 			q.overflow = false
+			dropped := q.dropped
+			q.dropped = 0
 			q.mu.Unlock()
-			return nativeItem{err: fsnotify.ErrEventOverflow}, true
+			return nativeItem{err: fsnotify.ErrEventOverflow, streams: dropped}, true
 		}
 		if q.retry {
 			q.retry = false
@@ -504,7 +523,7 @@ func (b *fsnotifyBackend) Stop() {
 		if b.pumpStarted.Load() {
 			<-b.pumpDone
 		}
-		_ = b.watcher.Close()
+		b.closeWatchers()
 		b.finish()
 	}
 	done := b.done
@@ -513,6 +532,13 @@ func (b *fsnotifyBackend) Stop() {
 }
 
 func (b *fsnotifyBackend) Name() string { return "fsnotify" }
+
+func (b *fsnotifyBackend) closeWatchers() {
+	_ = b.watcher.Close()
+	for _, watcher := range b.extraWatchers {
+		_ = watcher.Close()
+	}
+}
 
 // startPump runs the native reader before the first native Add or Remove.
 // On Windows, fsnotify services those requests on the goroutine that
@@ -537,6 +563,23 @@ func (b *fsnotifyBackend) pump(
 ) {
 	defer close(b.pumpDone)
 	defer b.queue.close()
+	if b.streamFor == nil {
+		b.readStream(eventInput, errorInput, 0)
+		return
+	}
+	var readers sync.WaitGroup
+	for i, watcher := range b.extraWatchers {
+		readers.Go(func() {
+			b.readStream(watcher.Events, watcher.Errors, 2<<i)
+		})
+	}
+	b.readStream(eventInput, errorInput, 1)
+	readers.Wait()
+}
+
+func (b *fsnotifyBackend) readStream(
+	eventInput <-chan fsnotify.Event, errorInput <-chan error, stream uint64,
+) {
 	for {
 		select {
 		case <-b.pumpStop:
@@ -545,19 +588,19 @@ func (b *fsnotifyBackend) pump(
 			if !ok {
 				return
 			}
-			b.queue.push(nativeItem{event: event})
+			b.queue.push(nativeItem{event: event, streams: stream})
 		case err, ok := <-errorInput:
 			if !ok {
 				return
 			}
-			b.queue.push(nativeItem{err: err})
+			b.queue.push(nativeItem{err: err, streams: stream})
 		}
 	}
 }
 
 func (b *fsnotifyBackend) loop() {
 	defer func() {
-		_ = b.watcher.Close()
+		b.closeWatchers()
 		close(b.pumpStop)
 		<-b.pumpDone
 		b.finish()
@@ -574,6 +617,12 @@ func (b *fsnotifyBackend) loop() {
 			continue
 		}
 		if item.err != nil {
+			if item.streams != 0 && errors.Is(item.err, fsnotify.ErrEventOverflow) {
+				if !b.recoverStreams(item.streams) {
+					return
+				}
+				continue
+			}
 			if !b.forwardNativeError(item.err) {
 				return
 			}
@@ -589,6 +638,54 @@ func (b *fsnotifyBackend) loop() {
 			return
 		}
 	}
+}
+
+// recoverStreams includes every scope of every affected logical root. A
+// queue overflow can drop events from several native readers at once.
+func (b *fsnotifyBackend) recoverStreams(streams uint64) bool {
+	b.watchMu.Lock()
+	b.rootsMu.RLock()
+	var recursive, shallow []string
+	for _, root := range b.recursive {
+		if b.streamFor(root)&streams != 0 {
+			recursive = append(recursive, root)
+		}
+	}
+	for _, root := range b.shallow {
+		if b.streamFor(root)&streams != 0 {
+			shallow = append(shallow, root)
+		}
+	}
+	b.rootsMu.RUnlock()
+	var dirs []string
+	for _, root := range slices.Concat(recursive, shallow) {
+		streams &^= b.streamFor(root)
+		if len(b.rootScopes[root]) == 0 {
+			b.watchMu.Unlock()
+			return b.forwardNativeError(fsnotify.ErrEventOverflow)
+		}
+		for _, scope := range b.rootScopes[root] {
+			dirs = append(dirs, scope.Root)
+		}
+	}
+	b.watchMu.Unlock()
+	if streams != 0 || len(dirs) == 0 {
+		return b.forwardNativeError(fsnotify.ErrEventOverflow)
+	}
+	b.requireRuntimePolling(recursive)
+	b.reinstallShallowRoots(shallow)
+	slices.Sort(dirs)
+	for _, dir := range slices.Compact(dirs) {
+		select {
+		case b.events <- backendEvent{
+			Path: dir, Root: dir, Op: backendOpReconcileRootChange,
+			Reasons: watchReasonBackendEventLoss,
+		}:
+		case <-b.stop:
+			return false
+		}
+	}
+	return true
 }
 
 // forwardNativeError reports false when the backend is stopping.
@@ -1138,6 +1235,10 @@ func (b *fsnotifyBackend) reinstallShallowWatches() {
 	b.rootsMu.RLock()
 	shallow := append([]string(nil), b.shallow...)
 	b.rootsMu.RUnlock()
+	b.reinstallShallowRoots(shallow)
+}
+
+func (b *fsnotifyBackend) reinstallShallowRoots(shallow []string) {
 	lost := make([]string, 0, len(shallow))
 	for _, root := range shallow {
 		b.watchMu.Lock()
