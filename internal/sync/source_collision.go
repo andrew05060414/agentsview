@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"go.kenn.io/agentsview/internal/db"
@@ -235,6 +236,12 @@ func (e *Engine) storedSourceLivesAt(
 		}
 		stored = resolved
 	}
+	// A local Cursor root can be switched from a junction to its target.
+	// The provider may no longer serve the old spelling of the same file.
+	if e.pathRewriter == nil && provider.Definition().Type == parser.AgentCursor &&
+		cursorDirectoryAlias(stored, path) {
+		return true
+	}
 	at, live := e.providerSourcePath(ctx, provider, stored)
 	if live && e.pathRewriter != nil {
 		at = e.pathRewriter(at)
@@ -256,4 +263,26 @@ func (e *Engine) providerSourcePath(
 		return stored, true
 	}
 	return providerDiscoveredPath(source), found
+}
+
+// Requiring the same directory also keeps independent hard-linked copies
+// in distinct projects separate. Never infer identity from a filename alone.
+func cursorDirectoryAlias(a, b string) bool {
+	if !filepath.IsAbs(a) || !filepath.IsAbs(b) || filepath.Base(a) != filepath.Base(b) {
+		return false
+	}
+	left, err := os.Stat(filepath.Dir(a))
+	if err != nil {
+		return false
+	}
+	right, err := os.Stat(filepath.Dir(b))
+	if err != nil || !os.SameFile(left, right) {
+		return false
+	}
+	f, err := os.Stat(a)
+	if err != nil || !f.Mode().IsRegular() {
+		return false
+	}
+	g, err := os.Stat(b)
+	return err == nil && os.SameFile(f, g)
 }

@@ -375,3 +375,22 @@ func TestS3CursorSharedSessionProjects(t *testing.T) {
 		})
 	}
 }
+
+func TestCursorDirectoryAlias(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	path := filepath.Join(root, "same.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte("{}"), 0600))
+	other := filepath.Join(t.TempDir(), "same.jsonl")
+	require.NoError(t, os.WriteFile(other, []byte("{}"), 0600))
+	assert.False(t, cursorDirectoryAlias(path, other))
+	assert.False(t, cursorDirectoryAlias(path, path+".missing"))
+	assert.True(t, cursorDirectoryAlias(path, path))
+	t.Run("linked directory", func(t *testing.T) {
+		link := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(root, link); err != nil {
+			t.Skip(err)
+		}
+		assert.True(t, cursorDirectoryAlias(filepath.Join(link, "same.jsonl"), path))
+	})
+}

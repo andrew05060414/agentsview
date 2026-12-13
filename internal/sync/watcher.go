@@ -1964,7 +1964,7 @@ func (w *Watcher) loop() {
 						retryRetained = true
 					}
 				}
-				if !retryRetained && w.eventSink.RetryEmpty() {
+				if !retryRetained && !callbackBusy && w.eventSink.RetryEmpty() {
 					consecutiveFailures = 0
 				}
 				switch {
@@ -1995,7 +1995,9 @@ func (w *Watcher) loop() {
 					lastDispatch = result.startedAt
 				}
 				// A fresh batch succeeding says nothing about the retry still waiting.
-				if result.retry || w.eventSink.RetryEmpty() {
+				// A live handoff can finish while the retry is in flight and
+				// the retry slot is empty. Preserve that pass's failure count.
+				if result.retry || (!callbackBusy && w.eventSink.RetryEmpty()) {
 					consecutiveFailures = 0
 				}
 				for _, token := range result.batch.lifecycleTokens {
