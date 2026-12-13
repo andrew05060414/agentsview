@@ -917,7 +917,7 @@ func TestSearchContent_SubstringMatch(t *testing.T) {
 	}))
 
 	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern: "DEADBEEF",
+		Pattern: new("DEADBEEF"),
 		Mode:    "substring",
 	})
 	require.NoError(t, err)
@@ -925,12 +925,60 @@ func TestSearchContent_SubstringMatch(t *testing.T) {
 	assert.Equal(t, "s1", out.Matches[0].SessionID)
 }
 
+func TestSearchContent_QueryAliasesPattern(t *testing.T) {
+	fake := &fakeContentSearchService{result: &service.ContentSearchResult{}}
+	ctx := t.Context()
+	serverEnd, clientEnd := mcp.NewInMemoryTransports()
+	st, err := newServer(ServeOptions{
+		Service: fake,
+		Now:     func() time.Time { return fixedNow },
+	}).Connect(ctx, serverEnd, nil)
+	require.NoError(t, err)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "v0"}, nil)
+	// CallTool fills in empty arguments, so drop them just before sending.
+	var omitArguments bool
+	client.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if params, ok := req.GetParams().(*mcp.CallToolParams); ok && omitArguments {
+				params.Arguments = nil
+			}
+			return next(ctx, method, req)
+		}
+	})
+	ct, err := client.Connect(ctx, clientEnd, nil)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, ct.Close())
+		require.NoError(t, st.Wait())
+	}()
+
+	for _, args := range []map[string]any{
+		{"pattern": "login timeout"},
+		{"query": "login timeout"},
+		{"pattern": "login timeout", "query": "login timeout"},
+	} {
+		fake.lastReq = service.ContentSearchRequest{}
+		res, err := ct.CallTool(ctx, callParams(ToolSearchContent, args))
+		require.NoError(t, err)
+		require.False(t, res.IsError, "%v", args)
+		assert.Equal(t, "login timeout", fake.lastReq.Pattern, "%v", args)
+	}
+
+	omitArguments = true
+	res, err := ct.CallTool(ctx, &mcp.CallToolParams{Name: ToolSearchContent})
+	require.NoError(t, err)
+	require.True(t, res.IsError)
+	text, ok := res.Content[0].(*mcp.TextContent)
+	require.True(t, ok)
+	assert.Contains(t, text.Text, "pattern or concepts required")
+}
+
 func TestSearchContent_ReportsMatchedWords(t *testing.T) {
 	fake := &fakeContentSearchService{result: &service.ContentSearchResult{
 		Matches: []db.ContentMatch{{MatchedWords: 2}},
 	}}
 	ts := &toolset{svc: fake}
-	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "invoice rounding decision", IncludeActive: true})
+	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: new("invoice rounding decision"), IncludeActive: true})
 	require.NoError(t, err)
 	require.Len(t, out.Matches, 1)
 	assert.Equal(t, 2, out.Matches[0].MatchedWords)
@@ -956,7 +1004,7 @@ func TestSearchContent_ContextRedactsSecretByDefault(t *testing.T) {
 	}))
 
 	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern: "DEADBEEF", Mode: "substring", Context: 2,
+		Pattern: new("DEADBEEF"), Mode: "substring", Context: 2,
 	})
 	require.NoError(t, err)
 	require.Len(t, out.Matches, 1)
@@ -1035,7 +1083,7 @@ func TestSearchContent_ExcludesOneShotByDefault(t *testing.T) {
 	}))
 
 	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern: "ZEBRA42", Mode: "substring",
+		Pattern: new("ZEBRA42"), Mode: "substring",
 	})
 	require.NoError(t, err)
 	require.Len(t, out.Matches, 1, "one-shot session should be excluded")
@@ -1079,7 +1127,7 @@ func TestSearchContent_SessionClassOptIns(t *testing.T) {
 			}
 
 			_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
-				Pattern: "shared class marker", Mode: "substring",
+				Pattern: new("shared class marker"), Mode: "substring",
 				IncludeOneShot: tc.includeOneShot, IncludeAutomated: tc.automated,
 			})
 			require.NoError(t, err)
@@ -1113,7 +1161,7 @@ func TestSearchContent_OrdinalRangeSpansRun(t *testing.T) {
 	}))
 
 	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern: "RUNHIT", Mode: "substring",
+		Pattern: new("RUNHIT"), Mode: "substring",
 	})
 	require.NoError(t, err)
 	require.Len(t, out.Matches, 2)
@@ -1153,7 +1201,7 @@ func TestSearchContent_SidechainSubordinateRoundTrip(t *testing.T) {
 	}))
 
 	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern: "SIDEHIT", Mode: "substring",
+		Pattern: new("SIDEHIT"), Mode: "substring",
 	})
 	require.NoError(t, err)
 	require.Len(t, out.Matches, 2)
@@ -1182,7 +1230,7 @@ func TestSearchContent_SingleMessageOrdinalRangeAndOmittedFields(t *testing.T) {
 	}))
 
 	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern: "SOLOHIT", Mode: "substring",
+		Pattern: new("SOLOHIT"), Mode: "substring",
 	})
 	require.NoError(t, err)
 	require.Len(t, out.Matches, 1)
@@ -1688,7 +1736,7 @@ func TestSearchContent_SemanticUnavailableMapsToRemediationError(t *testing.T) {
 	ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
 
 	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern: "how do I configure retries", Mode: "semantic",
+		Pattern: new("how do I configure retries"), Mode: "semantic",
 	})
 	require.Error(t, err)
 	require.ErrorIs(t, err, service.ErrSemanticUnavailable)
@@ -1701,7 +1749,7 @@ func TestSearchContent_ScopeRejectedForFTS(t *testing.T) {
 	ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
 
 	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern: "needle", Mode: "fts", Scope: "top", IncludeActive: true,
+		Pattern: new("needle"), Mode: "fts", Scope: "top", IncludeActive: true,
 	})
 	require.EqualError(t, err, db.ContentSearchScopeUnsupportedMsg)
 	assert.Empty(t, fake.lastReq.Pattern,
@@ -1716,7 +1764,7 @@ func TestSearchContent_ScopeForwardedForScopedModes(t *testing.T) {
 			ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
 
 			_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
-				Pattern: "retries", Mode: mode, Scope: "subordinate", IncludeActive: true,
+				Pattern: new("retries"), Mode: mode, Scope: "subordinate", IncludeActive: true,
 			})
 			require.NoError(t, err)
 			assert.Equal(t, mode, fake.lastReq.Mode)
@@ -1729,14 +1777,14 @@ func TestSearchContent_ScopeForwardedForScopedModes(t *testing.T) {
 	fake := &fakeContentSearchService{result: &service.ContentSearchResult{}}
 	ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
 	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern: "retries", Mode: "terms", IncludeActive: true,
+		Pattern: new("retries"), Mode: "terms", IncludeActive: true,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "all", out.EffectiveScope)
 
 	fake.lastReq = service.ContentSearchRequest{}
 	_, out, err = ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern: "retries", IncludeActive: true,
+		Pattern: new("retries"), IncludeActive: true,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "substring", out.EffectiveMode)
@@ -1754,7 +1802,7 @@ func TestSearchContent_ScopeForwardedForScopedModes(t *testing.T) {
 	} {
 		fake.lastReq = service.ContentSearchRequest{}
 		_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
-			Pattern: "retries", Mode: tc.mode, Scope: tc.scope, SessionID: tc.sessionID, IncludeActive: true,
+			Pattern: new("retries"), Mode: tc.mode, Scope: tc.scope, SessionID: tc.sessionID, IncludeActive: true,
 		})
 		require.NoError(t, err)
 		assert.Equal(t, tc.effectiveScope, fake.lastReq.Scope)
@@ -1776,7 +1824,7 @@ func TestSearchContent_RecallContractMapping(t *testing.T) {
 	ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
 
 	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern: "alpha beta", Mode: "terms", Scope: "subordinate",
+		Pattern: new("alpha beta"), Mode: "terms", Scope: "subordinate",
 		Project: "agentsview", Agent: "codex", SessionID: "older",
 		GitBranch: "feature/memory", CurrentSessionID: "current",
 		DateFrom: "2026-08-01", DateTo: "2026-09-20", Limit: 50,
@@ -1986,9 +2034,13 @@ func TestSearchContent_RejectedBeforeService(t *testing.T) {
 		want string
 	}{
 		{"neither", searchContentIn{}, "pattern or concepts required"},
-		{"both", searchContentIn{Pattern: "x", Concepts: []string{"a", "b"}}, "mutually exclusive"},
+		{"both", searchContentIn{Pattern: new("x"), Concepts: []string{"a", "b"}}, "query/pattern and concepts are mutually exclusive"},
+		{"query and concepts", searchContentIn{Query: new("x"), Concepts: []string{"a", "b"}}, "query/pattern and concepts are mutually exclusive"},
+		{"pattern and query differ", searchContentIn{Pattern: new("login"), Query: new("timeout")}, "differ: pass only one"},
+		{"empty pattern, query set", searchContentIn{Pattern: new(""), Query: new("login timeout")}, "differ: pass only one"},
+		{"pattern set, empty query", searchContentIn{Pattern: new("login timeout"), Query: new("")}, "differ: pass only one"},
 		{"cursor", searchContentIn{Concepts: []string{"a", "b"}, Cursor: 10}, "cursor is not supported"},
-		{"negative cursor", searchContentIn{Pattern: "x", Cursor: -1}, "cursor must not be negative"},
+		{"negative cursor", searchContentIn{Pattern: new("x"), Cursor: -1}, "cursor must not be negative"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeContentSearchService{result: &service.ContentSearchResult{}}
@@ -2003,13 +2055,23 @@ func TestSearchContent_RejectedBeforeService(t *testing.T) {
 	}
 }
 
+func TestSearchContent_BlankQueryWithConceptsSearchesConcepts(t *testing.T) {
+	fake := &fakeContentSearchService{result: &service.ContentSearchResult{}}
+	ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
+	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{
+		Query: new("  "), Concepts: []string{"a", "b"}, IncludeActive: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b"}, fake.lastReq.Concepts)
+}
+
 func TestSearchContent_OutOfRangeLimitUsesDefault(t *testing.T) {
 	for _, limit := range []int{-1, 51} {
 		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
 			fake := &fakeContentSearchService{result: &service.ContentSearchResult{}}
 			ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
 			_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{
-				Pattern: "needle", Limit: limit, IncludeActive: true,
+				Pattern: new("needle"), Limit: limit, IncludeActive: true,
 			})
 			require.NoError(t, err)
 			assert.Equal(t, 10, fake.lastReq.Limit)
@@ -2019,8 +2081,8 @@ func TestSearchContent_OutOfRangeLimitUsesDefault(t *testing.T) {
 
 func TestSearchContent_RejectsInvalidDates(t *testing.T) {
 	for _, in := range []searchContentIn{
-		{Pattern: "needle", DateFrom: "09/01/2026"},
-		{Pattern: "needle", DateFrom: "2026-09-20", DateTo: "2026-09-01"},
+		{Pattern: new("needle"), DateFrom: "09/01/2026"},
+		{Pattern: new("needle"), DateFrom: "2026-09-20", DateTo: "2026-09-01"},
 	} {
 		fake := &fakeContentSearchService{result: &service.ContentSearchResult{}}
 		ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
@@ -2055,7 +2117,7 @@ func TestSearchContent_ContextThreading(t *testing.T) {
 	ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
 
 	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern: "hit", Context: 5, IncludeActive: true,
+		Pattern: new("hit"), Context: 5, IncludeActive: true,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, 5, fake.lastReq.Context, "context param must reach the service")
@@ -2517,7 +2579,7 @@ func TestSearchContent_HybridKeywordFallbackMetadata(t *testing.T) {
 	const note = "Search by meaning is unavailable: index is building: 40% complete. Returned hybrid keyword matches only. Query words must appear. If matches are empty or few, try short substring queries with key terms or synonyms."
 	fake := &fakeContentSearchService{result: &service.ContentSearchResult{EffectiveMode: "hybrid_keyword", Note: note}}
 	ts := &toolset{svc: fake}
-	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", Mode: "hybrid", IncludeActive: true})
+	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: new("needle"), Mode: "hybrid", IncludeActive: true})
 	require.NoError(t, err)
 	assert.True(t, fake.lastReq.KeywordFallback)
 	assert.Equal(t, "hybrid_keyword", out.EffectiveMode)
@@ -2679,6 +2741,10 @@ func TestSearchContent_BudgetTotal(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &pagedContentSearchService{matches: make([]db.ContentMatch, tc.count), legacy: tc.legacy}
+			contextBefore := make([]db.Message, 4)
+			for i := range contextBefore {
+				contextBefore[i] = db.Message{Content: strings.Repeat("x", 500)}
+			}
 			for i := range fake.matches {
 				var timestamp string
 				if tc.legacy {
@@ -2687,10 +2753,10 @@ func TestSearchContent_BudgetTotal(t *testing.T) {
 						timestamp = "2024-06-15T11:00:00Z"
 					}
 				}
-				fake.matches[i] = db.ContentMatch{SessionID: "session", Ordinal: i, Timestamp: timestamp, Snippet: "needle", ContextBefore: []db.Message{{Content: strings.Repeat("x", 500)}, {Content: strings.Repeat("x", 500)}, {Content: strings.Repeat("x", 500)}, {Content: strings.Repeat("x", 500)}}}
+				fake.matches[i] = db.ContentMatch{SessionID: "session", Ordinal: i, Timestamp: timestamp, Snippet: "needle", ContextBefore: contextBefore}
 			}
 			ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
-			_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", Mode: tc.mode, IncludeActive: !tc.legacy, Limit: 20, Context: 4})
+			_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: new("needle"), Mode: tc.mode, IncludeActive: !tc.legacy, Limit: 20, Context: 4})
 			require.NoError(t, err)
 			assert.True(t, fitsResponse(t.Context(), out))
 			assert.Equal(t, tc.want, out.Total)
@@ -2724,7 +2790,7 @@ func TestSearchContent_BudgetOversized(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := &toolset{svc: &pagedContentSearchService{matches: tc.matches}, now: func() time.Time { return fixedNow }}
-			_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", CurrentSessionID: tc.currentSession, IncludeActive: true, Context: 10})
+			_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: new("needle"), CurrentSessionID: tc.currentSession, IncludeActive: true, Context: 10})
 			require.ErrorContains(t, err, "search metadata exceeds response budget")
 		})
 	}
@@ -2820,7 +2886,7 @@ func TestOptionalSessionFiltersOlderServer(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	ts := &toolset{svc: servicehttp.NewHTTPBackendForServer(srv.URL, "", servicehttp.HTTPServerCapabilities{APIVersion: 27})}
-	_, search, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", CurrentSessionID: "unindexed"})
+	_, search, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: new("needle"), CurrentSessionID: "unindexed"})
 	require.NoError(t, err)
 	require.Len(t, search.Matches, 1)
 	assert.Equal(t, "other", search.Matches[0].SessionID)
@@ -2913,7 +2979,7 @@ func (s *deadlineContentService) SearchContent(ctx context.Context, req service.
 func TestSearchContent_NoCountRescanOverBudget(t *testing.T) {
 	fake := &deadlineContentService{oversized: true, countErr: errors.New("unexpected count rescan")}
 	ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
-	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", IncludeActive: true, Limit: 20})
+	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: new("needle"), IncludeActive: true, Limit: 20})
 	require.NoError(t, err)
 	require.Len(t, fake.deadlines, 1, "over-budget search must not rerun SearchContent to count matches")
 	assert.NotEmpty(t, out.Matches)
@@ -2936,7 +3002,7 @@ func TestSearchContentSharedDeadline(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &deadlineContentService{local: true}
 			ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
-			_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", Mode: tc.mode, IncludeActive: true})
+			_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: new("needle"), Mode: tc.mode, IncludeActive: true})
 			require.NoError(t, err)
 			require.Greater(t, len(fake.deadlines), 1)
 			require.Equal(t, tc.bounded, fake.bounded[0])
@@ -2951,7 +3017,7 @@ func TestSearchContentSharedDeadline(t *testing.T) {
 func TestHybridFollowupsShareDeadline(t *testing.T) {
 	fake := &deadlineContentService{local: true}
 	ts := &toolset{svc: fake, now: func() time.Time { return fixedNow }}
-	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", Mode: "hybrid", IncludeActive: true})
+	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: new("needle"), Mode: "hybrid", IncludeActive: true})
 	require.NoError(t, err)
 	require.Greater(t, len(fake.deadlines), 1)
 	assert.False(t, fake.bounded[0], "the primary semantic search keeps its existing wait")
@@ -2966,7 +3032,7 @@ func (s timeoutContentService) SearchContent(context.Context, service.ContentSea
 
 func TestSearchContentTimeoutAdvice(t *testing.T) {
 	ts := &toolset{svc: timeoutContentService{}, now: func() time.Time { return fixedNow }}
-	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", IncludeActive: true})
+	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: new("needle"), IncludeActive: true})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.ErrorContains(t, err, "date_from, project, or session_id")
 }
@@ -3004,7 +3070,7 @@ func TestSearchContent_SlowSearchSkipsHints(t *testing.T) {
 		now:                func() time.Time { return fixedNow },
 		slowHintsThreshold: 1 * time.Millisecond,
 	}
-	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle"})
+	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: new("needle")})
 	require.NoError(t, err)
 	assert.Equal(t, 1, svc.calls, "slow empty search must not invoke follow-up hint probes")
 	assert.Empty(t, out.Hints)
@@ -3013,7 +3079,7 @@ func TestSearchContent_SlowSearchSkipsHints(t *testing.T) {
 func TestSearchContent_TimeoutSurfacesExplicitError(t *testing.T) {
 	svc := &slowOrTimeoutService{err: fmt.Errorf("pg search: %w", db.ErrSearchTimeout)}
 	ts := &toolset{svc: svc, now: func() time.Time { return fixedNow }}
-	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", IncludeActive: true})
+	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: new("needle"), IncludeActive: true})
 	require.ErrorIs(t, err, db.ErrSearchTimeout)
 	assert.ErrorContains(t, err, "search timed out")
 }
@@ -3033,7 +3099,7 @@ func TestSearchContent_DefaultsMessagesSourceAndForwardsFlags(t *testing.T) {
 	ts := &toolset{svc: svc, now: func() time.Time { return fixedNow }}
 
 	_, out, err := ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern:        "needle",
+		Pattern:        new("needle"),
 		UniqueSessions: new(true),
 		IncludeNoise:   true,
 	})
@@ -3047,7 +3113,7 @@ func TestSearchContent_DefaultsMessagesSourceAndForwardsFlags(t *testing.T) {
 	assert.Equal(t, "Readable Session", out.Matches[0].DisplayName)
 
 	_, _, err = ts.searchContent(t.Context(), nil, searchContentIn{
-		Pattern:   "needle",
+		Pattern:   new("needle"),
 		Locations: []string{"message", "tool_result"},
 	})
 	require.NoError(t, err)
@@ -3102,19 +3168,19 @@ func TestSearchContent_MemoryProfileUniqueSessionsDefaultAndOverride(t *testing.
 	svc := &fakeContentSearchService{result: &service.ContentSearchResult{ActiveFilterApplied: true}}
 	ts := &toolset{svc: svc, now: func() time.Time { return fixedNow }, memoryProfile: true}
 
-	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle"})
+	_, _, err := ts.searchContent(t.Context(), nil, searchContentIn{Pattern: new("needle")})
 	require.NoError(t, err)
 	assert.True(t, svc.lastReq.UniqueSessions, "memory profile should default unique_sessions=true when omitted")
 	assert.True(t, svc.lastReq.ExcludeSystem)
 	assert.True(t, svc.lastReq.DialogueOnly)
 
 	svc.lastReq = service.ContentSearchRequest{}
-	_, _, err = ts.searchContent(t.Context(), nil, searchContentIn{Pattern: "needle", UniqueSessions: new(false)})
+	_, _, err = ts.searchContent(t.Context(), nil, searchContentIn{Pattern: new("needle"), UniqueSessions: new(false)})
 	require.NoError(t, err)
 	assert.False(t, svc.lastReq.UniqueSessions, "explicit unique_sessions=false must override memory profile default")
 
 	svc.lastReq = service.ContentSearchRequest{}
-	_, _, err = ts.searchContent(t.Context(), nil, searchContentIn{SessionID: "older", Pattern: "needle"})
+	_, _, err = ts.searchContent(t.Context(), nil, searchContentIn{SessionID: "older", Pattern: new("needle")})
 	require.NoError(t, err)
 	assert.False(t, svc.lastReq.UniqueSessions, "single-session pattern search should not collapse to 1 hit when omitted")
 
