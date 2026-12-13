@@ -16,7 +16,6 @@ import (
 	"github.com/gofrs/flock"
 	"go.kenn.io/agentsview/internal/archivepush"
 	"go.kenn.io/agentsview/internal/config"
-	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/storage"
 )
 
@@ -325,24 +324,6 @@ func runReplicaPushWatch(
 	return run()
 }
 
-// Chronicle watch timing is an explicit per-archive opt-in. Never turn an
-// ordinary legacy push into a high-frequency scan of every source.
-func chronicleWatchTimings(path, backend string, debounce, interval time.Duration) (time.Duration, time.Duration) {
-	if backend != "pg" || path == "" {
-		return debounce, interval
-	}
-	cfg, err := db.ReadChronicleConfig(path)
-	if err != nil || cfg.Mode != "active" || cfg.DatabaseID == "" || cfg.Target == "" {
-		return debounce, interval
-	}
-	if cfg.WatchDebounceMS >= 200 && cfg.WatchDebounceMS <= 60000 &&
-		cfg.WatchIntervalSec >= 30 && cfg.WatchIntervalSec <= 3600 &&
-		cfg.WatchDebounceMS < cfg.WatchIntervalSec*1000 {
-		return time.Duration(cfg.WatchDebounceMS) * time.Millisecond, time.Duration(cfg.WatchIntervalSec) * time.Second
-	}
-	return debounce, interval
-}
-
 // prepareReplicaPushWatch acquires ownership without starting ingestion. The
 // caller must join run before cleanup closes the archive and releases ownership.
 func prepareReplicaPushWatch(
@@ -355,7 +336,6 @@ func prepareReplicaPushWatch(
 		return nil, nil, err
 	}
 	debounce, interval := watchTimings(cfg.Debounce, cfg.Interval)
-	debounce, interval = chronicleWatchTimings(appCfg.DBPath, name, debounce, interval)
 
 	// Single-instance guard: only one watcher per data dir.
 	lockPath := filepath.Join(appCfg.DataDir, name+"-watch.lock")

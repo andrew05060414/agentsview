@@ -19,11 +19,9 @@ var ErrChronicleChanged = errors.New("chronicle source changed before sealing")
 var ErrChronicleIdentity = errors.New("chronicle archive or target changed; reconcile before resuming")
 
 type ChronicleConfig struct {
-	Mode             string `json:"mode"`
-	Target           string `json:"target"`
-	DatabaseID       string `json:"database_id"`
-	WatchDebounceMS  int    `json:"watch_debounce_ms,omitempty"`
-	WatchIntervalSec int    `json:"watch_interval_sec,omitempty"`
+	Mode       string `json:"mode"`
+	Target     string `json:"target"`
+	DatabaseID string `json:"database_id"`
 }
 
 func (d *DB) ChronicleConfig() (ChronicleConfig, error) {
