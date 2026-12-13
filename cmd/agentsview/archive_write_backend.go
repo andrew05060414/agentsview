@@ -567,6 +567,10 @@ func (b daemonArchiveWriteBackend) ReplicaPushWatch(
 		}
 		return err
 	}
+	startNotifications := func(ctx context.Context, notify func()) (func(), func()) {
+		fast := backend.Name() == "pg" && debounce <= time.Second
+		return b.startArchiveNotifications(ctx, notify, fast)
+	}
 	return archivePushWatch{
 		hooks:              b.watchHooks,
 		appCfg:             b.appCfg,
@@ -575,7 +579,7 @@ func (b daemonArchiveWriteBackend) ReplicaPushWatch(
 		interval:           interval,
 		full:               cfg.Full,
 		push:               push,
-		startNotifications: b.startArchiveNotifications,
+		startNotifications: startNotifications,
 		wake:               cfg.LifecycleWake,
 	}.run(ctx)
 }

@@ -4,10 +4,68 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestChronicleLivePageRetainsDeletionOrder(t *testing.T) {
+	for _, backlog := range []int{32, 13870} {
+		t.Run(fmt.Sprint(backlog), func(t *testing.T) {
+			ctx := t.Context()
+			local := testDB(t)
+			state, err := local.StartChronicle(ctx, "fixture")
+			require.NoError(t, err)
+			require.NoError(t, local.Update(ctx, func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, `WITH RECURSIVE ids(n) AS (
+					VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<?)
+					INSERT INTO chronicle_outbox(session_id,revision,op)
+					SELECT 'old-'||n,'1','upsert' FROM ids`, backlog)
+				if err != nil {
+					return err
+				}
+				_, err = tx.ExecContext(ctx, `INSERT INTO chronicle_outbox(session_id,revision,op,retry_at)
+					VALUES('held','1','delete',unixepoch()+600),('held','2','restore',0),
+					      ('ordered','1','delete',0),('ordered','2','restore',0),('new','1','upsert',0)`)
+				return err
+			}))
+			oldest, err := local.ChronicleLivePage(ctx, 32, false)
+			require.NoError(t, err)
+			require.Len(t, oldest, 32)
+			require.Equal(t, "old-1", oldest[0].ID)
+			priority, err := local.ChronicleLivePage(ctx, 32, true)
+			require.NoError(t, err)
+			require.Len(t, priority, 32)
+			require.Equal(t, "new", priority[0].ID)
+			require.Equal(t, "ordered", priority[1].ID)
+			require.Equal(t, "delete", priority[1].Op)
+			require.True(t, priority[1].Later)
+			require.Equal(t, "old-1", priority[2].ID)
+			for index := range priority {
+				require.NotEqual(t, "held", priority[index].ID)
+				priority[index].Digest = "fixture"
+				priority[index].Commit = 1
+			}
+			require.NoError(t, local.SealChronicle(ctx, *state, priority))
+			require.NoError(t, local.AckChronicle(ctx, *state, priority))
+			state, err = local.ChronicleState(ctx)
+			require.NoError(t, err)
+			require.EqualValues(t, 30, state.Cursor)
+			next, err := local.ChronicleLivePage(ctx, 32, true)
+			require.NoError(t, err)
+			var restored bool
+			for _, entry := range next {
+				if entry.ID == "ordered" {
+					restored = true
+					require.Equal(t, "restore", entry.Op)
+					require.Equal(t, priority[1].Seq, entry.Parent)
+				}
+			}
+			require.True(t, restored)
+		})
+	}
+}
 
 func TestChronicleQueue(t *testing.T) {
 	d := testDB(t)

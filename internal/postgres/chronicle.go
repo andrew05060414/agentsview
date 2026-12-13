@@ -226,24 +226,9 @@ func (s *Sync) pushChronicle(ctx context.Context, state db.ChronicleState, progr
 		if err = ctx.Err(); err != nil {
 			return r, err
 		}
-		lane, limit := "live", 4
-		if turn%5 == 4 {
-			lane, limit = "baseline", 16
-		}
-		entries, e := s.local.ChroniclePending(ctx, lane, limit)
+		entries, e := s.chroniclePage(ctx, turn)
 		if e != nil {
 			return r, e
-		}
-		if len(entries) == 0 {
-			if lane == "baseline" {
-				lane, limit = "live", 4
-			} else {
-				lane, limit = "baseline", 16
-			}
-			entries, e = s.local.ChroniclePending(ctx, lane, limit)
-			if e != nil {
-				return r, e
-			}
 		}
 		if len(entries) == 0 {
 			break
@@ -318,6 +303,20 @@ func (s *Sync) pushChronicle(ctx context.Context, state db.ChronicleState, progr
 	return r, s.chronicleMaintenance(ctx, state, marker)
 }
 
+func (s *Sync) chroniclePage(ctx context.Context, turn int) ([]db.ChronicleEntry, error) {
+	if turn%5 == 4 {
+		entries, err := s.local.ChroniclePending(ctx, "baseline", 16)
+		if err != nil || len(entries) != 0 {
+			return entries, err
+		}
+	}
+	entries, err := s.local.ChronicleLivePage(ctx, 32, turn%5 == 1 || turn%5 == 3)
+	if err != nil || len(entries) != 0 || turn%5 == 4 {
+		return entries, err
+	}
+	return s.local.ChroniclePending(ctx, "baseline", 16)
+}
+
 type chronicleRaces struct {
 	seq   int64
 	count int
@@ -380,6 +379,26 @@ func (s *Sync) chronicleMaintenance(ctx context.Context, state db.ChronicleState
 	return store.SetSyncState(ctx, key, strconv.FormatInt(now, 10))
 }
 
+func chroniclePayloadBytes(snapshot *db.SessionMirrorSnapshot) int64 {
+	var size int64
+	for _, message := range snapshot.Messages {
+		size += int64(len(message.Content) + len(message.ThinkingText) + len(message.TokenUsage))
+		if message.DialogueText != nil {
+			size += int64(len(*message.DialogueText))
+		}
+		for _, call := range message.ToolCalls {
+			size += int64(len(call.InputJSON) + len(call.ResultContent))
+			for _, event := range call.ResultEvents {
+				size += int64(len(event.Content))
+			}
+		}
+	}
+	for _, image := range snapshot.ImageText {
+		size += int64(len(image.Text))
+	}
+	return size
+}
+
 func (s *Sync) chronicleDeliver(ctx context.Context, state db.ChronicleState, entries []db.ChronicleEntry, marker string, legacy []string) (batchResult, int, error) {
 	var r batchResult
 	// A lost acknowledgement is resolved before touching current source
@@ -401,8 +420,9 @@ func (s *Sync) chronicleDeliver(ctx context.Context, state db.ChronicleState, en
 	var batch []db.Session
 	var bytes int64
 	started := time.Now()
+prepare:
 	for _, q := range entries {
-		if len(b.entries) > 0 && (bytes >= 8<<20 || time.Since(started) > 200*time.Millisecond) {
+		if len(b.entries) > 0 && (bytes >= newSessionBatchFlushBytes || time.Since(started) > 200*time.Millisecond) {
 			break
 		}
 		var fingerprint string
@@ -428,8 +448,9 @@ func (s *Sync) chronicleDeliver(ctx context.Context, state db.ChronicleState, en
 			if _, ok := chronicleCoverage(snapshot); !ok {
 				return r, 0, errChronicleInvalid
 			}
-			for _, m := range snapshot.Messages {
-				bytes += int64(len(m.Content))
+			bytes += chroniclePayloadBytes(snapshot)
+			if len(b.entries) > 0 && bytes > newSessionBatchFlushBytes {
+				break prepare
 			}
 			total, parent := snapshot.Total, snapshot.ExternalParent
 			fingerprint, err = s.snapshotFingerprint(snapshot, total, snapshotUsageFingerprint(snapshot.Usage), marker, parent)

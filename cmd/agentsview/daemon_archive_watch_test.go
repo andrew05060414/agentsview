@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,66 @@ import (
 	"go.kenn.io/agentsview/internal/testjsonl"
 	"go.kenn.io/kit/stacktest"
 )
+
+func TestReplicaWatchUsesRequestedTimingWithoutUIThrottle(t *testing.T) {
+	database := dbtest.OpenTestDB(t)
+	state, err := database.StartChronicle(t.Context(), "fixture")
+	require.NoError(t, err)
+	cfg := config.Config{Host: "127.0.0.1", DataDir: t.TempDir(), DBPath: database.Path()}
+	settings, err := json.Marshal(db.ChronicleConfig{Mode: "active", Target: "fixture", DatabaseID: state.DatabaseID})
+	require.NoError(t, err)
+	dbtest.WriteTestFile(t, cfg.DBPath+".chronicle.json", settings)
+	broadcaster := server.NewBroadcaster(10 * time.Second)
+	ui, unsubscribe := broadcaster.Subscribe()
+	t.Cleanup(unsubscribe)
+	daemon := serveIngestionArchive(t, cfg, database, nil, nil, server.WithBroadcaster(broadcaster))
+	harness := newPushWatchOwnerHarness()
+	hooks := harness.hooks()
+	hooks.startArchiveNotifications = nil
+	hooks.newLoop = nil
+	backend := daemonArchiveWriteBackend{
+		appCfg: cfg, tr: transport{Mode: transportHTTP, URL: daemon.URL}, watchHooks: hooks,
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- backend.ReplicaPushWatch(ctx, pgReplica{}, storage.ConfiguredReplica{}, ReplicaPushConfig{}, nil, nil, 350*time.Millisecond, 90*time.Second)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, receiveArchiveTest(t, done))
+	})
+	require.Equal(t, reasonStartup, receiveArchiveTest(t, harness.attempts).reason)
+	require.Equal(t, reasonArchiveChange, receiveArchiveTest(t, harness.attempts).reason)
+	for turn := range 2 {
+		_, err := database.WriteSessionBatchAtomic(ctx, []db.SessionBatchWrite{{
+			Session:     db.Session{ID: fmt.Sprintf("test-%d", turn), Agent: "codex", Project: "fixture"},
+			DataVersion: db.CurrentDataVersion(),
+		}})
+		require.NoError(t, err)
+		started := time.Now()
+		broadcaster.Emit("sessions")
+		require.Equal(t, reasonArchiveChange, receiveArchiveTest(t, harness.attempts).reason)
+		elapsed := time.Since(started)
+		t.Logf("emit to push %d: %v", turn+1, elapsed)
+		require.Less(t, elapsed, 5*time.Second)
+		entries, err := database.ChroniclePending(ctx, "live", 1)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		entries[0].Digest = "fixture"
+		entries[0].Commit = int64(turn + 1)
+		require.NoError(t, database.SealChronicle(ctx, *state, entries))
+		require.NoError(t, database.AckChronicle(ctx, *state, entries))
+	}
+	require.Equal(t, "sessions", receiveArchiveTest(t, ui).Scope)
+	require.Empty(t, ui)
+	broadcaster.Emit("sync")
+	select {
+	case attempt := <-harness.attempts:
+		require.Failf(t, "empty journal triggered a push", "reason %s", attempt.reason)
+	case <-time.After(time.Second):
+	}
+}
 
 func TestDaemonArchiveNotificationsReconnectToCurrentOwner(t *testing.T) {
 	cfg := config.Config{Host: "127.0.0.1", DataDir: t.TempDir(), RequireDaemon: true}
@@ -56,7 +117,7 @@ func TestDaemonArchiveNotificationsReconnectToCurrentOwner(t *testing.T) {
 	t.Cleanup(first.Close)
 	backend := daemonArchiveWriteBackend{appCfg: cfg, tr: transport{Mode: transportHTTP, URL: first.URL}}
 	changed := make(chan struct{}, 4)
-	stop, open := backend.startArchiveNotifications(t.Context(), func() { changed <- struct{}{} })
+	stop, open := backend.startArchiveNotifications(t.Context(), func() { changed <- struct{}{} }, false)
 	t.Cleanup(stop)
 	open()
 	receiveArchiveTest(t, changed)

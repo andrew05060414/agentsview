@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 )
 
 //go:embed chronicle.sql
@@ -156,16 +158,52 @@ func checkChronicleTx(ctx context.Context, tx *sql.Tx, target, generation string
 // ChroniclePending reads a bounded window. A blocked session cannot hold
 // back newer, independent conversations. Work for one ID stays in order.
 func (d *DB) ChroniclePending(ctx context.Context, lane string, limit int) ([]ChronicleEntry, error) {
+	return d.chroniclePending(ctx, lane, limit, false)
+}
+
+func (d *DB) ChronicleLivePage(ctx context.Context, limit int, prioritize bool) ([]ChronicleEntry, error) {
+	oldest, err := d.ChroniclePending(ctx, "live", limit)
+	if err != nil || !prioritize || len(oldest) <= 4 {
+		return oldest, err
+	}
+	recent, err := d.chroniclePending(ctx, "live", 8, true)
+	if err != nil {
+		return nil, err
+	}
+	slices.Reverse(recent)
+	seen := make(map[string]bool, len(recent))
+	for _, entry := range recent {
+		seen[entry.ID] = true
+	}
+	for _, entry := range oldest {
+		if !seen[entry.ID] {
+			recent = append(recent, entry)
+		}
+	}
+	return recent[:min(limit, len(recent))], nil
+}
+
+func (d *DB) chroniclePending(ctx context.Context, lane string, limit int, recent bool) ([]ChronicleEntry, error) {
 	if (lane != "live" && lane != "baseline") || limit < 1 || limit > 128 {
 		return nil, errors.New("invalid chronicle page")
 	}
+	filter := ""
+	if recent {
+		filter = ` AND o.source_seq IN (
+			SELECT source_seq FROM (SELECT source_seq FROM chronicle_outbox WHERE lane='live' ORDER BY source_seq DESC LIMIT 4)
+			UNION
+			SELECT (SELECT min(source_seq) FROM chronicle_outbox WHERE session_id=hot.id)
+			FROM (SELECT id FROM sessions ORDER BY sync_marker DESC LIMIT 4) hot
+		)`
+	}
+	excluded := strings.ReplaceAll(sessionExcludedQuery, "?1", "o.session_id")
 	rows, err := d.getReader().Query(ctx, `SELECT o.source_seq,o.session_id,o.revision,o.op,o.lane,o.nonce,o.digest,
         COALESCE(v.source_seq,0),
         EXISTS(SELECT 1 FROM chronicle_outbox n WHERE n.session_id=o.session_id AND n.source_seq>o.source_seq),
-        EXISTS(SELECT 1 FROM excluded_sessions e WHERE e.id=o.session_id),
+        (`+excluded+`),
         EXISTS(SELECT 1 FROM excluded_sessions e WHERE e.id=o.session_id AND e.include_codex_pages)
         FROM chronicle_outbox o LEFT JOIN chronicle_versions v ON v.session_id=o.session_id
-        WHERE o.lane=? AND o.retry_at<=unixepoch()
+        WHERE o.lane=? AND o.retry_at<=unixepoch()`+filter+`
           AND NOT EXISTS(SELECT 1 FROM chronicle_outbox b WHERE b.session_id=o.session_id AND b.source_seq<o.source_seq)
         ORDER BY o.source_seq LIMIT ?`, lane, limit)
 	if err != nil {

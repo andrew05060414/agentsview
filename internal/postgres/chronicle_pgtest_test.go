@@ -57,6 +57,61 @@ func chronicleRead(t *testing.T, pg *sql.DB, id string) string {
 	return content
 }
 
+func TestChronicleLiveBacklog(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	local := testDB(t)
+	syncer := chronicleTestSync(t, local, testPGSchemaURL(t, pgPushTestSchema))
+	const size = 256
+	for index := range size {
+		chronicleSave(t, local, fmt.Sprintf("session-%03d", index), "archive")
+	}
+	_, err := syncer.Push(ctx, false, nil)
+	require.NoError(t, err)
+	require.NoError(t, local.Update(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE sessions SET sync_marker='2020-01-01T00:00:00.000Z'`)
+		return err
+	}))
+	started := time.Now()
+	var commits, fresh, edited int
+	var arrival, visible time.Time
+	syncer.afterChronicleCommit = func() error {
+		commits++
+		if commits == 1 {
+			chronicleSave(t, local, "fresh", "new")
+			chronicleSave(t, local, "session-127", "updated")
+			arrival = time.Now()
+			return nil
+		}
+		for _, entry := range syncer.chronicleBatch.entries {
+			switch entry.ID {
+			case "fresh":
+				fresh, visible = commits, time.Now()
+			case "session-127":
+				edited = commits
+			}
+		}
+		return nil
+	}
+	result, err := syncer.Push(ctx, false, nil)
+	require.NoError(t, err)
+	t.Logf("replay %d, elapsed %v, commits %d, fresh %d (%v), edited %d, rewritten %d",
+		size, time.Since(started), commits, fresh, visible.Sub(arrival), edited, result.SessionsPushed)
+	require.Equal(t, "new", chronicleRead(t, syncer.pg, "fresh"))
+	require.Equal(t, "updated", chronicleRead(t, syncer.pg, "session-127"))
+	state, err := local.ChronicleState(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2*size+1, state.Cursor)
+	var cursor int64
+	require.NoError(t, syncer.pg.QueryRowContext(ctx, `SELECT cursor_seq FROM chronicle_writers`).Scan(&cursor))
+	require.Equal(t, state.Cursor, cursor)
+	require.Positive(t, fresh)
+	require.Positive(t, edited)
+	require.LessOrEqual(t, fresh, 3)
+	require.LessOrEqual(t, edited, 3)
+	require.Less(t, commits, size/8)
+}
+
 func TestChronicleLostAckAndRevocation(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

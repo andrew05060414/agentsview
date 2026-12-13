@@ -1600,9 +1600,16 @@ func (s *Server) humaEvents(ctx context.Context, in *eventsInput) (*huma.StreamR
 		ctx, cancel := context.WithCancel(hctx.Context())
 		defer cancel()
 		var sub <-chan Event
+		var wakes <-chan struct{}
+		local, isLocal := s.db.(*db.DB)
 		if s.broadcaster != nil {
 			var unsub func()
-			sub, unsub = s.broadcaster.Subscribe()
+			if len(in.Sessions) == 0 && hctx.Header("X-Agentsview-Archive-Watch") == "chronicle" &&
+				isLocal && local.ChroniclePublishing(ctx) {
+				wakes, unsub = s.broadcaster.SubscribeWakes()
+			} else {
+				sub, unsub = s.broadcaster.Subscribe()
+			}
 			defer unsub()
 			defer s.holdSyncInterval(syncpkg.LiveInterval)()
 		}
@@ -1656,6 +1663,17 @@ func (s *Server) humaEvents(ctx context.Context, in *eventsInput) (*huma.StreamR
 					return
 				}
 				stream.SendJSON("data_changed", map[string]string{"scope": ev.Scope})
+			case _, ok := <-wakes:
+				if !ok {
+					return
+				}
+				var pending bool
+				if err := local.Reader().QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM chronicle_outbox)`).Scan(&pending); err == nil && !pending {
+					continue
+				}
+				if !stream.SendJSON("data_changed", map[string]string{"scope": "sessions"}) {
+					return
+				}
 			case t := <-ticks:
 				if t.closed {
 					if !stream.Send("session_missing", t.id) {

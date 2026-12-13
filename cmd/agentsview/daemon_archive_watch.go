@@ -48,7 +48,7 @@ func (g *archiveNotificationGate) open() {
 }
 
 func (b daemonArchiveWriteBackend) startArchiveNotifications(
-	ctx context.Context, notify func(),
+	ctx context.Context, notify func(), journal bool,
 ) (stop, open func()) {
 	if b.watchHooks != nil && b.watchHooks.startArchiveNotifications != nil {
 		return b.watchHooks.startArchiveNotifications(ctx, notify)
@@ -62,7 +62,7 @@ func (b daemonArchiveWriteBackend) startArchiveNotifications(
 		retry := archiveWatchRetryMin
 		for ctx.Err() == nil {
 			started := time.Now()
-			if err := watchArchiveOwner(ctx, nextWriter, gate.changed); err == nil || ctx.Err() != nil {
+			if err := watchArchiveOwner(ctx, nextWriter, gate.changed, journal); err == nil || ctx.Err() != nil {
 				return
 			}
 			if time.Since(started) >= archiveWatchRetryMax {
@@ -89,6 +89,7 @@ func watchArchiveOwner(
 	ctx context.Context,
 	resolve func(context.Context) (archiveWriteBackend, func(), error),
 	notify func(),
+	journal bool,
 ) error {
 	writer, cleanup, err := resolve(ctx)
 	if err != nil {
@@ -99,17 +100,23 @@ func watchArchiveOwner(
 	if !ok {
 		return errors.New("archive owner is not a daemon; periodic pushes remain enabled")
 	}
-	return watchDaemonArchive(ctx, daemon.tr, daemon.appCfg.AuthToken, notify)
+	return watchDaemonArchive(ctx, daemon.tr, daemon.appCfg.AuthToken, notify, journal)
 }
 
 func watchDaemonArchive(
-	ctx context.Context, tr transport, token string, notify func(),
+	ctx context.Context, tr transport, token string, notify func(), journal bool,
 ) error {
 	api, err := apiclient.NewHTTPClient(tr.URL, token, &http.Client{Timeout: 0})
 	if err != nil {
 		return err
 	}
-	response, err := api.GetAPIV1EventsStreamWithResponse(ctx, &apiclient.GetAPIV1EventsRequestOptions{})
+	response, err := api.GetAPIV1EventsStreamWithResponse(ctx, &apiclient.GetAPIV1EventsRequestOptions{},
+		func(_ context.Context, req *http.Request) error {
+			if journal {
+				req.Header.Set("X-Agentsview-Archive-Watch", "chronicle")
+			}
+			return nil
+		})
 	if response != nil && response.HTTPResponse != nil {
 		defer response.HTTPResponse.Body.Close()
 	}
