@@ -1327,3 +1327,31 @@ func TestReplicaPushSkipsIfUnchangedOnlyForChangePushes(t *testing.T) {
 	assert.True(t, got[1].SkipIfUnchanged, "a watch-batch push may skip")
 	assert.True(t, got[2].SkipIfUnchanged, "an archive-change push may skip")
 }
+
+func TestChronicleJournalDoesNotWaitForBackgroundPricing(t *testing.T) {
+	f := newSyncRouteFixture(t)
+	var prices int
+	f.srv.ensurePricing = func(context.Context, *db.DB) error { prices++; return nil }
+	id, err := f.db.GetDatabaseID(t.Context())
+	require.NoError(t, err)
+	cfg, err := json.Marshal(db.ChronicleConfig{Mode: "active", Target: "test", DatabaseID: id})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(f.db.Path()+".chronicle.json", cfg, 0600))
+	var got []storage.PushOptions
+	replica := stubReplica{newPusher: func() (storage.Pusher, error) {
+		return failingPusher{opts: &got}, nil
+	}}
+	target := &daemonReplicaTarget{URL: "postgres://127.0.0.1:5432/agentsview?sslmode=disable", MachineName: "test"}
+	for _, noSourceSync := range []bool{false, true} {
+		body := daemonPushRequest{Replica: target, NoSourceSync: noSourceSync, NoVectors: true}
+		stream, err := f.srv.humaReplicaPush(t.Context(), replica, &daemonPushInput{Body: body})
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/push/pg", nil)
+		request.Header.Set("Accept", "text/event-stream")
+		stream.Body(humago.NewContext(&huma.Operation{}, request, recorder))
+		require.NotContains(t, recorder.Body.String(), "event: error")
+	}
+	require.Len(t, got, 2)
+	require.Zero(t, prices)
+}

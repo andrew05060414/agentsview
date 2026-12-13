@@ -726,7 +726,13 @@ func (s *Server) humaReplicaPush(
 					return s.ensurePricing(c, local)
 				},
 			}
-			if storage.StoresFriction(replica) && !journal {
+			if journal {
+				// The daemon already has a pricing refresh job. Waiting for its
+				// write lock here would queue receipt delivery behind an entire
+				// source scan or derived-index rebuild. Chronicle publishes the
+				// latest committed pricing in its periodic maintenance pass.
+				session.EnsurePricing = nil
+			} else if storage.StoresFriction(replica) {
 				session.FrictionReview = engine
 			}
 			var stage archivepush.Stage
