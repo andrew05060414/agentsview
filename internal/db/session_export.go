@@ -856,7 +856,7 @@ func (db *DB) querySessionExportAllRows(
 		row                                 SessionSummaryRow
 		startedAt, endedAt, localModifiedAt sql.NullString
 		parentID, relationship              sql.NullString
-		automated, hasSnapshot              bool
+		automated, hasSnapshot, pathExact   bool
 		activitySort                        sql.NullFloat64
 		obs                                 export.ProjectIdentityObservation
 		exprs                               []string
@@ -914,6 +914,7 @@ func (db *DB) querySessionExportAllRows(
 		{"COALESCE(p.checkout_state, '')", &obs.CheckoutState},
 		{"COALESCE(p.git_branch, '')", &obs.GitBranch},
 		{"COALESCE(p.remote_resolution, '')", &obs.RemoteResolution},
+		{"COALESCE(p.path_exact, 0)", &pathExact},
 	} {
 		col(wantProject, c.expr, c.dest)
 	}
@@ -956,6 +957,9 @@ func (db *DB) querySessionExportAllRows(
 				}
 			} else {
 				obs.SessionID = row.ID
+			}
+			if !pathExact {
+				obs.RootPath, obs.RepositoryPath, obs.WorktreeRootPath = "", "", ""
 			}
 			row.ProjectReference = resolveExportProjectRef(obs, archiveScope, projectRefMemo)
 			if opts.wantsProjectRoot() {
@@ -1261,7 +1265,7 @@ func (db *DB) exportSessionSummariesTx(
 			txCache.projectRefMemo = make(map[export.ProjectIdentityObservation]export.ProjectReference, 64)
 		}
 		loaded, err := loadExportProjectReferencesWithDetails(
-			ctx, tx, sessionExportIDs(resultRows), archiveScope, txCache.projectRefMemo, false, opts.wantsProjectRoot(),
+			ctx, tx, sessionExportIDs(resultRows), archiveScope, txCache.projectRefMemo, opts.wantsProjectRoot(),
 		)
 		if err != nil {
 			return SessionExportResult{}, err
