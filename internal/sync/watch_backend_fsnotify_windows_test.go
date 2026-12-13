@@ -15,6 +15,77 @@ import (
 
 const expectedWindowsBufferBytes = 16 << 10
 
+func TestWindowsAntigravityIndexWritesBeforeQueue(t *testing.T) {
+	for _, agent := range []string{"antigravity", "antigravity-cli"} {
+		t.Run(agent, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "conversations")
+			backend, err := newWatchBackend(nil)
+			require.NoError(t, err)
+			windows := backend.(*windowsBackend)
+			t.Cleanup(windows.Stop)
+			windows.setWatchRootPlan([]WatchRoot{{
+				Path: dir, Exists: true, Scopes: []WatchScope{{Agent: agent, SyncDir: root}},
+			}})
+			index := filepath.Join(dir, "session-1.db-shm")
+			keep := []fsnotify.Event{
+				{Name: filepath.Join(dir, "session-1.db-wal"), Op: fsnotify.Write},
+				{Name: filepath.Join(dir, "session-1.db"), Op: fsnotify.Write},
+				{Name: filepath.Join(dir, "bad.id.db-shm"), Op: fsnotify.Write},
+				{Name: filepath.Join(dir, "sub", "session-1.db-shm"), Op: fsnotify.Write},
+				{Name: filepath.Join(root, "other", "session-1.db-shm"), Op: fsnotify.Write},
+				{Name: index, Op: fsnotify.Remove},
+				{Name: index, Op: fsnotify.Rename},
+				{Name: index, Op: fsnotify.Create},
+				{Name: index, Op: fsnotify.Create | fsnotify.Write},
+				{Name: index, Op: fsnotify.Chmod | fsnotify.Write},
+			}
+			windows.queue = newNativeEventQueue(len(keep))
+			input := make(chan fsnotify.Event, 100+len(keep))
+			for number := range 100 {
+				input <- fsnotify.Event{Name: filepath.Join(dir, fmt.Sprintf("s%d.db-shm", number)), Op: fsnotify.Write}
+			}
+			for _, event := range keep {
+				input <- event
+			}
+			close(input)
+			windows.readStream(input, nil, 1)
+			require.False(t, windows.queue.overflow)
+			require.Len(t, windows.queue.items, len(keep))
+			for pos, event := range keep {
+				assert.Equal(t, event, windows.queue.items[pos].event)
+			}
+		})
+	}
+}
+
+func TestWindowsSharedIndexWritesRemainVisible(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "conversations")
+	for _, plan := range [][]WatchRoot{
+		{{Path: dir, Exists: true}},
+		{{Path: dir, Exists: true, Scopes: []WatchScope{{Agent: "other", SyncDir: root}}}},
+		{{Path: dir, Exists: true, Scopes: []WatchScope{{Agent: "antigravity", SyncDir: root}, {Agent: "other", SyncDir: root}}}},
+		{
+			{Path: dir, Exists: true, Scopes: []WatchScope{{Agent: "antigravity", SyncDir: root}}},
+			{Path: root, Exists: true, Recursive: true, Scopes: []WatchScope{{Agent: "other", SyncDir: root}}},
+		},
+	} {
+		backend, err := newWatchBackend(nil)
+		require.NoError(t, err)
+		windows := backend.(*windowsBackend)
+		t.Cleanup(windows.Stop)
+		windows.setWatchRootPlan(plan)
+		input := make(chan fsnotify.Event, 1)
+		event := fsnotify.Event{Name: filepath.Join(dir, "session-1.db-shm"), Op: fsnotify.Write}
+		input <- event
+		close(input)
+		windows.readStream(input, nil, 1)
+		require.Len(t, windows.queue.items, 1)
+		assert.Equal(t, event, windows.queue.items[0].event)
+	}
+}
+
 func TestWindowsScopedOverflow(t *testing.T) {
 	base := t.TempDir()
 	child := filepath.Join(base, "child")

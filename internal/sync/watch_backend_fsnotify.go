@@ -31,6 +31,7 @@ type fsnotifyBackend struct {
 	// watch budgets, or the bounded translation queue.
 	extraWatchers     []*fsnotify.Watcher
 	streamFor         func(string) uint64
+	skipWrite         func(string) bool
 	watcher           *fsnotify.Watcher
 	eventInput        <-chan fsnotify.Event
 	errorInput        <-chan error
@@ -587,6 +588,9 @@ func (b *fsnotifyBackend) readStream(
 		case event, ok := <-eventInput:
 			if !ok {
 				return
+			}
+			if event.Op == fsnotify.Write && b.skipWrite != nil && b.skipWrite(event.Name) {
+				continue
 			}
 			b.queue.push(nativeItem{event: event, streams: stream})
 		case err, ok := <-errorInput:

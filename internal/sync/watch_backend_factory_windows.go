@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/fsnotify/fsnotify"
+	"go.kenn.io/agentsview/internal/parser"
 )
 
 // fsnotify reports Windows overflows without a directory. Separate completion
@@ -92,5 +93,44 @@ func (b *windowsBackend) setWatchRootPlan(roots []WatchRoot) {
 		ops.roots[path] = 1 << (n % len(ops.inputs))
 	}
 	b.streamFor = ops.stream
+	b.skipWrite = antigravityIndexWriteFilter(roots)
 	b.watchOps = ops
+}
+
+func antigravityIndexWriteFilter(roots []WatchRoot) func(string) bool {
+	dirs := make(map[string]bool)
+	for index, root := range roots {
+		if !root.Exists || root.Recursive || len(root.Scopes) != 1 {
+			continue
+		}
+		scope := root.Scopes[0]
+		if scope.Agent != string(parser.AgentAntigravity) && scope.Agent != string(parser.AgentAntigravityCLI) {
+			continue
+		}
+		dir := filepath.Clean(root.Path)
+		if scope.SyncDir == "" || !strings.EqualFold(dir, filepath.Join(scope.SyncDir, "conversations")) {
+			continue
+		}
+		shared := false
+		for other, candidate := range roots {
+			if other != index && (strings.EqualFold(dir, filepath.Clean(candidate.Path)) ||
+				candidate.Recursive && pathWithinRoot(dir, candidate.Path)) {
+				shared = true
+				break
+			}
+		}
+		if !shared {
+			dirs[strings.ToLower(dir)] = true
+		}
+	}
+	if len(dirs) == 0 {
+		return nil
+	}
+	return func(path string) bool {
+		if !strings.HasSuffix(path, ".db-shm") {
+			return false
+		}
+		return dirs[strings.ToLower(filepath.Dir(path))] &&
+			parser.IsValidSessionID(strings.TrimSuffix(filepath.Base(path), ".db-shm"))
+	}
 }
