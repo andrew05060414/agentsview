@@ -671,6 +671,82 @@ func TestFlushDrainReportsFailure(t *testing.T) {
 	assert.Equal(t, []string{filepath.Join(root, "session.jsonl")}, retry.Paths)
 }
 
+func TestLiveDrainDefersClaudeReplacementCheck(t *testing.T) {
+	for _, flush := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flush=%t", flush), func(t *testing.T) {
+			ctx := t.Context()
+			archive := openTestDB(t)
+			root, other := t.TempDir(), t.TempDir()
+			engine := NewEngine(ctx, archive, EngineConfig{
+				AgentDirs: map[parser.AgentType][]string{parser.AgentClaude: {root, other}},
+				Machine:   "local",
+			})
+			t.Cleanup(engine.Close)
+			path := func(id string) string { return filepath.Join(root, "project", id+".jsonl") }
+			writeGroupedClaudeFixture(t, root, "gone")
+			writeGroupedClaudeFixture(t, root, "moved")
+			_, err := engine.SyncWatchBatchThenRun(ctx, WatchBatch{ReconcileRoots: []string{root, other}}, nil, nil)
+			require.NoError(t, err)
+			require.NoError(t, os.Remove(path("gone")))
+			require.NoError(t, os.Remove(path("moved")))
+			writeGroupedClaudeFixture(t, root, "live")
+			var scans int
+			factory := engine.reconciliationSpoolFactory
+			engine.reconciliationSpoolFactory = func(ctx context.Context, path string) (reconciliationSpoolStore, error) {
+				scans++
+				return factory(ctx, path)
+			}
+			sink := newWatchEventSink(32, 4096)
+			batch := WatchBatch{Paths: []string{path("gone"), path("moved"), path("live"), path("untracked")}}
+			done := make(chan error, 1)
+			if flush {
+				sink.offerFlushLive(&flushLiveWork{batch: batch, done: done})
+			} else {
+				for _, file := range batch.Paths {
+					sink.Add(backendEvent{Path: file, Op: backendOpWrite})
+				}
+				require.True(t, sink.releaseLive())
+			}
+			drain := &liveDrain{sink: sink}
+			func() {
+				engine.syncMu.Lock()
+				defer engine.syncMu.Unlock()
+				require.True(t, engine.drainLivePaths(context.WithValue(ctx, liveDrainKey{}, drain), func() {}))
+			}()
+			require.Zero(t, scans)
+			check := func(id string, missing bool) {
+				t.Helper()
+				session, err := archive.GetSessionFull(ctx, id)
+				require.NoError(t, err)
+				require.NotNil(t, session)
+				require.Equal(t, missing, session.SourceMissingAt != nil)
+			}
+			check("live", false)
+			check("gone", false)
+			check("moved", false)
+			if flush {
+				require.Error(t, requireReceiveWithin(t, done, 10*time.Second))
+				retry, ok := callbackRetryBatch(drain.err)
+				require.True(t, ok)
+				sink.RetainRetry(retry)
+			} else {
+				require.NoError(t, drain.err)
+			}
+			require.False(t, sink.releaseLive())
+			retry, ok := sink.Take(nil)
+			require.True(t, ok)
+			require.ElementsMatch(t, []string{path("gone"), path("moved")}, retry.Paths)
+			writeGroupedClaudeFixture(t, other, "moved")
+			_, err = engine.SyncWatchBatchThenRun(ctx, retry, nil, nil)
+			require.NoError(t, err)
+			require.Zero(t, scans, "retry checks the exact filename without building a provider spool")
+			check("gone", true)
+			check("moved", false)
+			require.True(t, sink.Empty())
+		})
+	}
+}
+
 func TestFlushDrainRetriesFailedPath(t *testing.T) {
 	archive := openTestDB(t)
 	root := t.TempDir()

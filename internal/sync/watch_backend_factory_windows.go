@@ -93,7 +93,7 @@ func (b *windowsBackend) setWatchRootPlan(roots []WatchRoot) {
 		ops.roots[path] = 1 << (n % len(ops.inputs))
 	}
 	b.streamFor = ops.stream
-	b.skipWrite = antigravityIndexWriteFilter(roots)
+	b.skipWrite = windowsWriteFilter(roots)
 	b.watchOps = ops
 }
 

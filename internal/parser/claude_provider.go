@@ -121,6 +121,28 @@ func (p *claudeProvider) SourcesForChangedPath(
 	return p.sources.SourcesForChangedPath(ctx, req)
 }
 
+// SourceForReconciliation reopens an exact discovered transcript. This
+// path is never a tool-result event, so avoid companion expansion and the
+// changed-path fallback for missing files. Prefer the original project when
+// nested roots admit more than one interpretation.
+func (p *claudeProvider) SourceForReconciliation(ctx context.Context, path, project string) (SourceRef, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return SourceRef{}, false, err
+	}
+	if !IsRegularFile(path) {
+		return SourceRef{}, false, nil
+	}
+	for _, root := range p.sources.roots {
+		if isS3URI(root) {
+			continue
+		}
+		if ref, ok := p.sources.sourceRefFromPath(root, path); ok && (project == "" || ref.ProjectHint == project) {
+			return ref, true, nil
+		}
+	}
+	return SourceRef{}, false, nil
+}
+
 func (p *claudeProvider) FindSource(
 	ctx context.Context,
 	req FindSourceRequest,
@@ -753,6 +775,46 @@ func (s claudeSourceSet) streamLocalSubtree(ctx context.Context, root, path stri
 		return nil
 	}
 	return streamDirectoryTreeRecursive(ctx, path, emit)
+}
+
+// ProjectTranscriptReplacement probes the exact filename in each project.
+// Only top-level Claude conversations have this layout. Subagents, remote
+// roots and unknown layouts require the normal streaming discovery proof.
+// A directory error must never be converted to evidence of deletion.
+func (p *claudeProvider) ProjectTranscriptReplacement(ctx context.Context, id string) (path string, supported bool, err error) {
+	if strings.HasPrefix(id, "agent-") || !IsValidSessionID(id) {
+		return "", false, nil
+	}
+	for _, root := range p.sources.roots {
+		if isS3URI(root) {
+			return "", false, nil
+		}
+		err = streamDirectoryEntries(ctx, root, func(entry os.DirEntry) error {
+			if path != "" {
+				return nil
+			}
+			dir, err := streamingDirCandidateOrIncomplete(AgentClaude, "project", entry, root)
+			if err != nil || !dir {
+				return err
+			}
+			target := filepath.Join(root, entry.Name(), id+".jsonl")
+			info, err := os.Lstat(target)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if info.Mode().IsRegular() {
+				path = target
+			}
+			return nil
+		})
+		if err != nil || path != "" {
+			return path, true, err
+		}
+	}
+	return "", true, nil
 }
 
 // discoveredSourceRef builds the SourceRef for one enumerated session file.

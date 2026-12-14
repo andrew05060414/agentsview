@@ -165,6 +165,7 @@ func (e *Engine) tombstoneMissingWatchSourceScopesLocked(
 				parser.CapabilitySupported {
 			continue
 		}
+	scopes:
 		for _, scope := range agentScopes {
 			ownershipScopes := storedSourceDBHintScopes(scope.proofScopes)
 			if len(ownershipScopes) == 0 {
@@ -314,6 +315,22 @@ func (e *Engine) tombstoneMissingWatchSourceScopesLocked(
 						replacementIdentity := reconciliationReplacementIdentity(
 							agent, ownership.FilePath,
 						)
+						if replacementIdentity != "" && provider != nil && spool == nil && replacementIndex == nil {
+							if retry, ok := ctx.Value(deferredClaudeCheckKey{}).(*WatchBatch); ok && agent == parser.AgentClaude && len(scope.roots) > 0 {
+								retry.Paths = append(retry.Paths, scope.roots...)
+								continue scopes
+							}
+							found, handled, err := e.transcriptReplacement(ctx, provider, agent, replacementIdentity, ownership.FilePath)
+							if err != nil {
+								return deleted, fmt.Errorf("check %s replacement: %w", agent, err)
+							}
+							if found {
+								continue
+							}
+							if handled {
+								replacementIdentity = ""
+							}
+						}
 						if replacementIdentity != "" && provider != nil {
 							if replacementIndex == nil {
 								if spool != nil {
@@ -489,6 +506,12 @@ func (e *Engine) tombstoneMissingWatchSourceScopesLocked(
 							if !missing {
 								continue
 							}
+							// The original path could reappear while probing its peers.
+							if spool == nil && reconciliationReplacementIdentity(agent, statPath) != "" {
+								if _, err := e.lstatSource(statPath); !os.IsNotExist(err) {
+									continue
+								}
+							}
 						}
 						if !allProviderRootsCovered {
 							// A scoped pass never streamed the other configured
@@ -601,6 +624,9 @@ func (e *Engine) markSessionSourceMissing(
 	// remaining source trust so a byte-identical return is reverified and can
 	// clear the source-missing state.
 	e.invalidateVerifiedSource(parser.AgentType(agent), filePath)
+	if !e.ephemeral && (agent == "claude" || agent == "codex") {
+		_ = e.db.ForgetTranscriptFile(ctx, db.TranscriptFile{Agent: agent, Identity: reconciliationReplacementIdentity(parser.AgentType(agent), filePath), Path: filePath})
+	}
 	return true, nil
 }
 

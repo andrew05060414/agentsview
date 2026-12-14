@@ -112,6 +112,18 @@ func (c *Cache) Clear(key string) {
 	c.revision++
 }
 
+// RemoveMatching evicts only failures covered by a scoped recovery.
+func (c *Cache) RemoveMatching(discard func(string) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key := range c.entries {
+		if discard(key) {
+			delete(c.entries, key)
+			c.revision++
+		}
+	}
+}
+
 // Reset forgets every entry. The engine calls it wherever it discards all other
 // freshness shortcuts, so the following pass parses every source again.
 func (c *Cache) Reset() {
