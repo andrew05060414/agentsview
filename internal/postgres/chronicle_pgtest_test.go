@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -204,6 +205,81 @@ func TestChroniclePriorityAndCheckpoint(t *testing.T) {
 	_, err = s.Push(ctx, false, nil)
 	require.ErrorIs(t, err, db.ErrChronicleIdentity)
 	require.Equal(t, "active,new", chronicleRead(t, s.pg, "recent"))
+}
+
+func TestChroniclePageReservesBoundedCatchup(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	local := testDB(t)
+	chronicleSave(t, local, "old", "archive")
+	s := chronicleTestSync(t, local, testPGSchemaURL(t, pgPushTestSchema))
+	_, err := local.StartChronicle(ctx, s.targetFingerprint)
+	require.NoError(t, err)
+	chronicleSave(t, local, "recent", "live")
+	page, err := s.chroniclePage(ctx, 4, 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, page)
+	require.Equal(t, "recent", page[0].ID)
+	page, err = s.chroniclePage(ctx, 7, 0)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.Equal(t, "old", page[0].ID)
+	page, err = s.chroniclePage(ctx, 8, 0)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.Equal(t, "recent", page[0].ID)
+	_, err = s.PushWithOptions(ctx, storage.PushOptions{SkipMaintenance: true}, nil)
+	require.NoError(t, err)
+	state, err := local.ChronicleState(ctx)
+	require.NoError(t, err)
+	key := "chronicle_maintenance_v1:" + state.Generation
+	stamp, err := s.effectiveSyncState().GetSyncState(ctx, key)
+	require.NoError(t, err)
+	require.Empty(t, stamp)
+	_, err = s.Push(ctx, false, nil)
+	require.NoError(t, err)
+	stamp, err = s.effectiveSyncState().GetSyncState(ctx, key)
+	require.NoError(t, err)
+	require.NotEmpty(t, stamp)
+}
+
+func TestChronicleSparseCorrection(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	local := testDB(t)
+	s := chronicleTestSync(t, local, testPGSchemaURL(t, pgPushTestSchema))
+	text := make([]string, 150)
+	for i := range text {
+		text[i] = fmt.Sprintf("msg;%d|", i)
+	}
+	write := func() int {
+		chronicleSave(t, local, "long", text...)
+		r, err := s.Push(ctx, false, nil)
+		require.NoError(t, err)
+		require.Equal(t, strings.Join(text, ","), chronicleRead(t, s.pg, "long"))
+		return r.MessagesPushed
+	}
+	version := func() string {
+		var v string
+		require.NoError(t, s.pg.QueryRowContext(ctx, "SELECT xmin::text FROM messages WHERE session_id='long' AND ordinal=100").Scan(&v))
+		return v
+	}
+	require.Equal(t, 150, write())
+	before := version()
+	text[2] = "early edit"
+	text = append(text, "extra")
+	require.Equal(t, 2, write())
+	require.Equal(t, before, version())
+	text = text[:130]
+	text[1] = "first"
+	require.Equal(t, 129, write())
+	_, err := (&Store{pg: s.pg}).PinMessage(ctx, "long", 100, new("retained"))
+	require.NoError(t, err)
+	text[0] = "before pin"
+	require.Equal(t, 130, write())
+	var count int
+	require.NoError(t, s.pg.QueryRowContext(ctx, "SELECT count(*) FROM pinned_messages WHERE session_id='long' AND message_id=100").Scan(&count))
+	require.Equal(t, 1, count)
 }
 
 func TestChronicleRefusesAmbiguousReplay(t *testing.T) {

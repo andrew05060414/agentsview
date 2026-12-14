@@ -24,6 +24,8 @@ type daemonPushOperation func(
 	ctx context.Context, api *apiclient.Client, body *apiclient.DaemonPushRequest,
 ) (*http.Response, []byte, *runtime.Stream[[]byte], error)
 
+type journalWakeKey struct{}
+
 // replicaPushOperations maps a replica's Name() to its generated daemon push
 // operation. Adding a replica means regenerating the API client and adding
 // its entry here.
@@ -33,6 +35,12 @@ var replicaPushOperations = map[string]daemonPushOperation{
 	) (*http.Response, []byte, *runtime.Stream[[]byte], error) {
 		response, err := api.PostAPIV1PushPgStreamWithResponse(
 			ctx, &apiclient.PostAPIV1PushPgRequestOptions{Body: body},
+			func(c context.Context, req *http.Request) error {
+				if ctx.Value(journalWakeKey{}) == true {
+					req.Header.Set("X-Agentsview-Archive-Watch", "live")
+				}
+				return nil
+			},
 		)
 		if response == nil {
 			return nil, nil, nil, err

@@ -50,6 +50,8 @@ type PushOptions struct {
 	// changes, such as repricing and machine labels, to the next push
 	// without it. PostgreSQL ignores it.
 	SkipIfUnchanged bool
+	// SkipMaintenance defers journal bookkeeping to the periodic push.
+	SkipMaintenance bool
 	// LastReconciledVectorGeneration is the replica generation id the
 	// caller last reconciled generation-wide. When a scoped push resolves
 	// a different active generation id, the vector phase promotes itself

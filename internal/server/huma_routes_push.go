@@ -718,9 +718,20 @@ func (s *Server) humaReplicaPush(
 			pushCtx := db.WithWriterWaitNotice(ctx, func() {
 				reportPhase(storage.PushPhaseWaitingForSync)
 			})
+			live := journal && hctx.Header("X-Agentsview-Archive-Watch") == "live"
+			reuse := live && vectorSource == nil && len(body.Projects)+len(body.ExcludeProjects) == 0
+			key := journalTarget{local, target, body.SyncStateTarget, body.MigrateLegacySyncState, s.cfg.AccountAliases}
+			var leased storage.Pusher
+			var reused bool
 			session := &archivepush.ReplicaSession{
 				Connect: func(c context.Context) (storage.Pusher, error) {
-					return replica.NewPusher(c, target, local, storage.PusherOptions{
+					if reuse {
+						if leased = s.journalPool.take(key); leased != nil {
+							reused = true
+							return leased, nil
+						}
+					}
+					p, e := replica.NewPusher(c, target, local, storage.PusherOptions{
 						AccountAliases:         s.cfg.AccountAliases,
 						Projects:               body.Projects,
 						ExcludeProjects:        body.ExcludeProjects,
@@ -728,6 +739,8 @@ func (s *Server) humaReplicaPush(
 						MigrateLegacySyncState: body.MigrateLegacySyncState,
 						VectorSource:           vectorSource,
 					})
+					leased = p
+					return p, e
 				},
 				EnsurePricing: func(c context.Context) error {
 					return s.ensurePricing(c, local)
@@ -743,11 +756,20 @@ func (s *Server) humaReplicaPush(
 				session.FrictionReview = engine
 			}
 			var stage archivepush.Stage
+			start := time.Now()
+			var setup time.Duration
 			session.OnStage = func(s archivepush.Stage) func() {
 				stage = s
+				if s == archivepush.StagePush {
+					setup = time.Since(start)
+				}
 				return nil
 			}
-			defer session.Close()
+			defer func() {
+				if session != nil {
+					session.Close()
+				}
+			}()
 			var result storage.PushResult
 			// The push reuses the connection session.Open makes.
 			err := s.syncThenRunForPush(pushCtx, engine, local, pushSyncScope{
@@ -762,6 +784,7 @@ func (s *Server) humaReplicaPush(
 					// batch or a copy-only request; its startup and
 					// interval pushes do not.
 					SkipIfUnchanged: body.WatchBatch != nil || body.NoSourceSync,
+					SkipMaintenance: live && !forceFull,
 					ScopeVectorsToChangedSessions: body.
 						ScopeVectorsToChangedSessions,
 					LastReconciledVectorGeneration: body.
@@ -773,6 +796,13 @@ func (s *Server) humaReplicaPush(
 				}
 				return err
 			})
+			if journal {
+				log.Printf("chronicle push live=%t reused=%t setup_ms=%d total_ms=%d ok=%t", live, reused, setup.Milliseconds(), time.Since(start).Milliseconds(), err == nil)
+			}
+			if reuse && err == nil && leased != nil {
+				s.journalPool.put(key, leased)
+				session = nil
+			}
 			return result, err
 		})
 	}}, nil
