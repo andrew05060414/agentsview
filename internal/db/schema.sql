@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     pr_links TEXT NOT NULL DEFAULT '',
     structured_pr_links TEXT NOT NULL DEFAULT '',
     source_session_id TEXT NOT NULL DEFAULT '',
+    forked_from_session_id TEXT NOT NULL DEFAULT '',
     source_version TEXT NOT NULL DEFAULT '',
     group_key TEXT NOT NULL DEFAULT '',
     transcript_fidelity TEXT NOT NULL DEFAULT '',
@@ -1063,6 +1064,7 @@ CREATE TABLE IF NOT EXISTS session_project_identity_snapshots (
     normalized_remote  TEXT NOT NULL DEFAULT '',
     key_source         TEXT NOT NULL DEFAULT '',
     key                TEXT NOT NULL DEFAULT '',
+    path_exact         INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 

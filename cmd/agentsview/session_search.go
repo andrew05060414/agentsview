@@ -30,7 +30,8 @@ func newSessionSearchCommand() *cobra.Command {
 		in, scope                                string
 		excludeSystem, reveal, failed            bool
 		project, excludeProject, agent, tool     string
-		machine, account, date, dateFrom, dateTo string
+		machine, account, branch                 string
+		date, dateFrom, dateTo                   string
 		activeSince, since                       string
 		includeChildren, includeAutomated        bool
 		includeOneShot                           bool
@@ -73,6 +74,10 @@ func newSessionSearchCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			gitBranch, err := branchFilterToken(project, branch)
+			if err != nil {
+				return err
+			}
 			svc, cleanup, err := resolveSavedReadService(cmd)
 			if err != nil {
 				return err
@@ -92,6 +97,7 @@ func newSessionSearchCommand() *cobra.Command {
 				ExcludeProject:    excludeProject,
 				Machine:           machine,
 				Account:           account,
+				GitBranch:         gitBranch,
 				Agent:             agent,
 				Date:              date,
 				DateFrom:          dateFrom,
@@ -158,6 +164,7 @@ func newSessionSearchCommand() *cobra.Command {
 	flags.StringVar(&excludeProject, "exclude-project", "", "Exclude project")
 	flags.StringVar(&account, "account", "", "Filter by web account ID or alias")
 	flags.StringVar(&machine, "machine", "", machineFilterHelp)
+	flags.StringVar(&branch, "branch", "", "Filter by git branch name (requires --project)")
 	flags.StringVar(&agent, "agent", "", "Filter by agent")
 	flags.StringVar(&date, "date", "", "Sessions active on YYYY-MM-DD")
 	flags.StringVar(&dateFrom, "date-from", "", "Sessions active on or after YYYY-MM-DD")

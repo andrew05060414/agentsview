@@ -4,7 +4,7 @@ title: MCP Server
 description: Connect assistant clients to your AgentsView session history with MCP
 ---
 
-Use `agentsview mcp` to run a read-only
+Use `agentsview mcp` to run a
 [Model Context Protocol](https://modelcontextprotocol.io) server for your
 session archive. From any MCP-capable assistant, you can search past sessions,
 preview a session before opening it, read message slices, search raw content,
@@ -34,19 +34,23 @@ like these:
 - "How much agent time and cost did this week take, and where did agents
   struggle?"
 
-Every MCP tool is read-only. You can inspect session history and usage data, but
-the tools never modify the archive or resync files directly.
+MCP tools never edit or delete session history. When you look up a session the
+server hasn't indexed yet, such as one started a few minutes ago, the server
+indexes it from its transcript on disk first, the same way a sync would. A
+server started with `--no-sync` skips this and returns "session not found".
 
 When a call includes an unknown argument, its error lists the accepted
 arguments.
 
 Each tool declares read-only, non-destructive, and idempotent hints to help
-clients classify calls, though those hints do not authorize access.
-`search_content` and `query_recall` declare open-world hints because their
-semantic search modes can send queries to your configured embedding provider,
-and `get_session_file_references` does the same because it queries your
-configured Docbank service. All other tools advertise a closed environment of
-archived data and bundled guides.
+clients classify calls, though those hints do not authorize access. The
+read-only hint stays even though a lookup may index a new session, because that
+adds only what AgentsView's own sync would add. `search_content` and
+`query_recall` declare open-world hints because their semantic search modes can
+send queries to your configured embedding provider, and
+`get_session_file_references` does the same because it queries your configured
+Docbank service. All other tools advertise a closed environment of archived data
+and bundled guides.
 
 ### Discover running HTTP listeners
 
@@ -90,7 +94,7 @@ client sees these tools:
 | ----------------------------- | --------------------------------------------------------------------------------------------------------- |
 | `search_sessions`             | Full-text search across recorded sessions                                                                 |
 | `list_sessions`               | List recent or filtered sessions                                                                          |
-| `get_session_overview`        | Fetch metadata and a compact message preview                                                              |
+| `get_session_overview`        | Fetch metadata, a message preview, and whether the session may still be working                           |
 | `get_compaction_summaries`    | Read compaction summaries for one or more sessions                                                        |
 | `get_messages`                | Read paginated message bodies from one session                                                            |
 | `get_memory_status`           | Report archive, lexical, semantic, and source readiness                                                   |
@@ -117,11 +121,26 @@ Every session tool accepts a plain UUID. Ambiguous IDs list up to five matches.
 A trashed exact ID is reported missing. Remote raw ID lookup requires server API
 version 29 or later.
 
-`get_compaction_summaries` accepts either a session ID or an `active_since`
-timestamp. Its limit counts sessions, and passing 0 uses the default of 20. When
-you paginate with `next_cursor`, keep the same `active_since` value even if a
-page returns no summaries. Ambiguous older Evener labels appear separately with
-their session ID and ordinal.
+`get_compaction_summaries` accepts either `session_id` or an RFC3339
+`active_since` timestamp. Ambiguous older Evener labels appear separately with
+their session ID and ordinal. With `active_since`, you can narrow the results:
+
+- Set `include_automated`, `include_one_shot`, or `include_children` to `false`
+  to skip those sessions. All three default to `true`.
+- Pass `exclude_labels` to skip sessions with any of the exact labels in the
+  array. AgentsView applies this filter after fetching the session page.
+- Set `latest_only` to `true` for the newest valid summary per session.
+- Set `max_bytes` to a positive JSON byte budget (0 means unlimited). The tool
+  returns whole sessions in order and sets `truncated` if the page exceeds the
+  budget. It always keeps the first session with summaries, even if that takes
+  the result over budget. Sessions with only ambiguous labels use the
+  remaining space. Dropping their labels sets `truncated` but does not add
+  their IDs to `omitted_sessions`.
+
+`limit` counts sessions before label exclusions (0 uses the default 20, max
+100). `next_cursor` advances past the entire page, including `omitted_sessions`.
+Read those IDs individually with `session_id`. When you resume with `cursor`,
+keep the same `active_since` and filters, even if a page has no summaries.
 
 When your backend stores the Friction Log, the server also exposes
 `get_friction_digest` and `list_friction_patterns`. `get_friction_digest`
@@ -133,19 +152,21 @@ has not linked it in `filing`. Both tools report
 [Friction Log](/docs/configuration/#friction-log) heuristics rather than ground
 truth.
 
-With `list_sessions`, you can filter by `labels` (every listed label must match),
-`model` (an exact model name recorded on a session's messages or usage events; matched over the whole session, while date filters select by session activity; each row lists its `models`), `include_children` (also return subagent and fork sessions, each matched on its own models),
-and `pr` (`owner/repo`, `owner/repo#123`, or `github.com::owner/repo#123`). Each
-returned row includes the session's labels, pull request links, and parent
-session. For details, see [labels](/docs/session-api/#agentsview-session-label)
-and [pull request links](/docs/session-api/#pull-request-links). The response
-sets `models_available` to `false` when the upstream server predates model
-reporting, so an empty `models` list there means unknown. Connection
-instructions use the `pr` filter before `search_content` finds references in
-tool results.
+With `list_sessions`, you can filter by `labels` (every listed label must
+match), `model` (an exact model name recorded on a session's messages or usage
+events; matched over the whole session, while date filters select by session
+activity; each row lists its `models`), `include_children` (also return subagent
+and fork sessions, each matched on its own models), and `pr` (`owner/repo`,
+`owner/repo#123`, or `github.com::owner/repo#123`). Each returned row includes
+the session's labels, pull request links, and parent session. For details, see
+[labels](/docs/session-api/#agentsview-session-label) and
+[pull request links](/docs/session-api/#pull-request-links). The response sets
+`models_available` to `false` when the upstream server predates model reporting,
+so an empty `models` list there means unknown. Connection instructions use the
+`pr` filter before `search_content` finds references in tool results.
 
-With Docbank and every optional tool enabled, the full tool list is about 98 KB.
-`TestNewServer_CatalogFitsBudget` fails if it grows past 98.5 KB.
+With Docbank and all optional tools, the full tool list is about 101.7 KB.
+`TestNewServer_CatalogFitsBudget` fails if it grows past 101.7 KB.
 
 Call `agentsview_skills` with `{}` to list the bundled guides, or with
 `{"name":"agentsview-finding-history"}` to read the conversation-history
@@ -179,8 +200,8 @@ on every successful `search_content` response, while older remote servers report
 backend selection as the full profile over both stdio and StreamableHTTP. If you
 omit `--profile` or pass `--profile full`, you get the complete tool list above.
 
-The memory profile's tool list is about 24 KB, and the same test holds it under
-25 KB.
+The memory profile's tool list is about 25.8 KB, and the same test holds it
+under 25.9 KB.
 
 ### Choose an installation route
 
@@ -248,6 +269,10 @@ any session whose activity overlaps the requested UTC days. Either bound can be
 omitted, and omitting both keeps date matching unrestricted. Malformed dates or
 a `date_from` after `date_to` return an error.
 
+`search_sessions` also takes a T3 Code thread link or thread ID as `session_id`
+on the machine that ran T3 Code, and returns the session that ran in that thread
+(the latest one for a resumed delegated thread).
+
 When a browser address is available, HTTP-backed session and search results
 include a `web_url` field that preserves the server's base path. Use that URL
 when citing a session. Direct PostgreSQL reads omit `web_url`.
@@ -282,8 +307,9 @@ excluded active matches, the response includes `hints` with
 `retry_with: {"include_active": true}`. If you are recalling from a known
 conversation, pass a full stored ID or a raw UUID as `current_session_id` so
 `search_content` excludes only that session before the result limit without
-hiding other recent work. If the ID is not indexed yet, the search uses it as
-given. Ambiguous raw UUIDs return an error.
+hiding other recent work. If the ID is not indexed yet, the server indexes it
+first when its transcript is on disk; otherwise the search uses it as given.
+Ambiguous raw UUIDs return an error.
 
 Set `session_id` to a raw UUID or full stored session ID when you need one
 session. The lookup returns one metadata row, includes active sessions, ignores
@@ -335,6 +361,9 @@ stop words (other searches report `0`, and hybrid keyword matches report their
 word count too). A single word, a fully quoted pattern, or a search that omits
 the `messages` source matches exact text only, and a quoted phrase inside a
 longer query requires those words together in order.
+
+`search_content` also accepts `query` as an alias for `pattern`. A call that
+sets both to different text is rejected.
 
 `search_content` supports five values for `mode`: `substring` (the default),
 `regex`, `terms`, `semantic`, and `hybrid`. `terms` splits `pattern` on
@@ -478,6 +507,13 @@ provide. The response returns each side's cost, tokens, and session count along
 with the differences, and like `get_usage_summary`, it includes one-shot
 sessions.
 
+`get_usage_summary` and `list_sessions` accept `git_branch` with `project` to
+narrow results to one branch of one project; a branch name alone returns an
+error. Pass `by_branch: true` to `get_usage_summary` to get cost per
+`(project, branch)` in `branchTotals` and in each day's `branchBreakdowns`. Both
+lists are empty without it. Usage that no session owns, such as account-level
+billing rows, appears in the totals but under no branch.
+
 `get_session_usage` reports tokens and cost for one session, matching the
 figures from
 [`agentsview session usage`](/docs/session-api/#agentsview-session-usage). It
@@ -497,10 +533,11 @@ expensive session. Pass a full stored ID or raw UUID as `session_id` to get:
 Totals include any subagent sessions that the session started; pass
 `own_only: true` to report only its own transcript, matching `--own-only`. If
 any model lacks a known price, `has_cost` is false and `unpriced_models` lists
-those models, while `by_model` still shows the cost of every priced model.
-Unlike the CLI, this tool does not refresh source files first and reads the
-archive as stored, like `agentsview session usage --no-sync`. It omits the CLI's
-deprecated `cost_usd`, `server_running`, and `refresh_incomplete` fields.
+those models, while `by_model` still shows the cost of every priced model. A
+session not yet indexed is indexed first. An indexed session is read as stored,
+without the CLI's refresh, like `agentsview session usage --no-sync`. It omits
+the CLI's deprecated `cost_usd`, `server_running`, and `refresh_incomplete`
+fields.
 
 `get_activity_report` returns the same totals as `agentsview report activity`:
 agent minutes, sessions, tokens, and cost, peak concurrent agents, and
@@ -574,12 +611,12 @@ reads under the same daemon policy as the desktop app and prevents a
 long-running MCP process from holding its own archive handle.
 
 Native conversation-memory packages can run `agentsview memory session-start` on
-startup, resume, and clear events. It makes sure the writable local daemon is
-available, queues a debounced background reconciliation, and returns within two
-seconds without waiting for the archive pass. With `--hook`, it skips the
-request when no server is running and still records the launcher link. Parallel
-starts coalesce in the daemon, while the file watcher keeps ingesting changed
-transcripts normally.
+startup, resume, clear, and compact events. It makes sure the writable local
+daemon is available, queues a debounced background reconciliation, and returns
+within two seconds without waiting for the archive pass. With `--hook`, it skips
+the request when no server is running and still records the launcher link.
+Parallel starts coalesce in the daemon, while the file watcher keeps ingesting
+changed transcripts normally.
 
 Packages configured as hosted contributors run the same command with
 `--mode hosted-contributor` and an optional named PostgreSQL target. That wakes
@@ -718,7 +755,7 @@ session archive:
 - Keep HTTP binds on loopback unless the endpoint sits behind a trusted network
   or authenticating proxy.
 - Use bearer tokens for any non-loopback or forwarded HTTP endpoint.
-- Keep in mind that read-only MCP tools can still expose sensitive data.
+- Keep in mind that MCP tools can still expose sensitive data.
 
 For every flag, see [`agentsview mcp`](/docs/commands/#agentsview-mcp) in the
 CLI reference.

@@ -33,6 +33,9 @@ func TestSettledMarkerQueuesDeferredMaintenance(t *testing.T) {
 		conversationUsageKeyBackfillPendingKey,
 		"missing cursor index",
 		"missing cursor cache index",
+		"missing session activity index",
+		"missing message reporting hour index",
+		"missing tool reporting hour index",
 	} {
 		t.Run(signal, func(t *testing.T) {
 			ctx := t.Context()
@@ -43,14 +46,18 @@ func TestSettledMarkerQueuesDeferredMaintenance(t *testing.T) {
 			switch signal {
 			case conversationVisibleBackfillPendingKey, conversationUsageKeyBackfillPendingKey:
 				_, err = d.getWriter().ExecContext(ctx, `INSERT INTO archive_metadata(key, value) VALUES (?, '1')`, signal)
-				require.NoError(t, err)
+			case "missing message reporting hour index":
+				_, err = d.getWriter().ExecContext(ctx, `DROP INDEX idx_messages_reporting_hour`)
+			case "missing tool reporting hour index":
+				_, err = d.getWriter().ExecContext(ctx, `DROP INDEX idx_tool_result_events_reporting_hour`)
 			case "missing cursor cache index":
 				_, err = d.getWriter().ExecContext(ctx, `DROP INDEX idx_cursor_usage_events_cache_source`)
-				require.NoError(t, err)
 			case "missing cursor index":
 				_, err = d.getWriter().ExecContext(ctx, `DROP INDEX idx_cursor_usage_events_account_time`)
-				require.NoError(t, err)
+			case "missing session activity index":
+				_, err = d.getWriter().ExecContext(ctx, `DROP INDEX idx_sessions_activity`)
 			}
+			require.NoError(t, err)
 			require.NoError(t, d.Close())
 			daemon, err := OpenDaemonWithProgress(ctx, path, config.ArchiveContentFull, nil)
 			require.NoError(t, err)

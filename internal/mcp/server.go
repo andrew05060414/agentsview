@@ -1,5 +1,5 @@
 // ABOUTME: Builds and serves the agentsview MCP server (stdio or
-// ABOUTME: StreamableHTTP) over the supported read-only history tools.
+// ABOUTME: StreamableHTTP) over the supported history tools.
 package mcp
 
 import (
@@ -75,7 +75,7 @@ func buildRouteInstructions(semantic bool) string {
 type Profile string
 
 const (
-	// ProfileFull preserves the complete read-only AgentsView MCP surface.
+	// ProfileFull preserves the complete AgentsView MCP surface.
 	ProfileFull Profile = "full"
 	// ProfileMemory limits discovery to the evidence search/read pair used by
 	// conversation-memory clients.
@@ -211,7 +211,12 @@ func newServer(opts ServeOptions) *mcp.Server {
 
 	memoryOnly := opts.Profile == ProfileMemory
 
-	mcp.AddTool(s, &mcp.Tool{Name: ToolGetCompactionSummaries, Description: "Read full compaction summaries for one session_id or sessions active since active_since. Use next_cursor to continue.", Annotations: readOnly}, t.compactionSummaries)
+	mcp.AddTool(s, &mcp.Tool{
+		Name: ToolGetCompactionSummaries,
+		Description: "Read one session_id, or use active_since to filter and cap compaction summaries. " +
+			"next_cursor skips the whole page; read omitted_sessions by ID.",
+		Annotations: readOnly,
+	}, t.compactionSummaries)
 
 	searchSessionsHint := "Use this tool for ranked keyword search across session transcripts, with optional date_from/date_to bounds. "
 	listSessionsHint := "Use search_sessions for ranked keyword search or search_content for exchange-level terms/substring matches. "
@@ -282,7 +287,9 @@ func newServer(opts ServeOptions) *mcp.Server {
 		mcp.AddTool(s, &mcp.Tool{
 			Name: ToolGetSessionOverview,
 			Description: "Cheap summary of one session: metadata, the opening user message, and the last few " +
-				"conversation messages. Call this before get_messages to decide whether a session is relevant.",
+				"conversation messages. Call this before get_messages to decide whether a session is relevant. " +
+				"Its status says if the session may still be working; answer from it, not from processes or files. " +
+				"If unknown, say you can't tell.",
 			Annotations: readOnly,
 		}, t.sessionOverview)
 	}
@@ -330,7 +337,7 @@ func newServer(opts ServeOptions) *mcp.Server {
 				"source, models with no known price, input, output, and cache read and write tokens and " +
 				"cost per model, and a page of per-request rows (breakdown_sort cost puts the most " +
 				"expensive requests first). Totals include subagent sessions unless own_only is set. " +
-				"Reads the archive as stored without refreshing source files.",
+				"A session not yet indexed is indexed first; an indexed one is read as stored.",
 			Annotations: readOnly,
 		}, t.sessionUsage)
 

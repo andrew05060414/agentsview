@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.kenn.io/agentsview/internal/activity"
 	"go.kenn.io/agentsview/internal/export"
@@ -145,6 +146,7 @@ type SessionSummaryRow struct {
 	Agent                 string                       `json:"agent"`
 	Cwd                   string                       `json:"-"`
 	StartFolder           string                       `json:"start_folder,omitempty"`
+	ProjectRoot           string                       `json:"project_root,omitempty"`
 	Locality              string                       `json:"locality,omitempty"`
 	GitBranch             string                       `json:"-"`
 	StartedAt             *string                      `json:"started_at"`
@@ -224,6 +226,7 @@ type sessionExportCursorFilters struct {
 	Project              string   `json:"project,omitempty"`
 	ExcludeProject       string   `json:"exclude_project,omitempty"`
 	Machine              string   `json:"machine,omitempty"`
+	StartFolders         []string `json:"start_folders,omitempty"`
 	GitBranch            string   `json:"git_branch,omitempty"`
 	Agent                string   `json:"agent,omitempty"`
 	Date                 string   `json:"date,omitempty"`
@@ -337,6 +340,9 @@ func (db *DB) exportAllSessionSummaries(
 	defer func() { _ = tx.Rollback() }()
 	txCache := &sessionExportTxCache{allPages: true, usageCachePin: pin}
 	defer txCache.close()
+	if err := db.sessionExportFolderMachines(ctx, tx, txCache, &normalized.Filter); err != nil {
+		return nil, err
+	}
 	where, args := buildSessionExportFilterForAlias(normalized.Filter, "sessions")
 	if err := db.materializeSessionExportActivitySort(
 		ctx, tx, where, args,
@@ -400,6 +406,11 @@ func (db *DB) normalizeSessionExportRequest(
 		return opts, "", sessionExportCursorPayload{}, sessionExportCursorFilters{},
 			fmt.Errorf("unsupported session export schema version: %d", opts.SchemaVersion)
 	}
+	for _, folder := range opts.Filter.StartFolders {
+		if !utf8.ValidString(folder) {
+			return opts, "", sessionExportCursorPayload{}, sessionExportCursorFilters{}, errors.New("start-folder filter must be valid UTF-8")
+		}
+	}
 	opts.Filter = canonicalSessionExportFilter(opts.Filter)
 	filters := sessionExportFilters(opts.Filter)
 	if opts.Fields != nil {
@@ -453,6 +464,59 @@ func ensureSessionExportTxIdentity(
 	return id, nil
 }
 
+func ensureSessionExportTxMachineIdentities(ctx context.Context, tx *sql.Tx, cache *sessionExportTxCache) (machineIdentities, error) {
+	if cache != nil && cache.idsLoaded {
+		return cache.ids, nil
+	}
+	ids, err := loadMachineIdentities(ctx, tx)
+	if err != nil {
+		return ids, err
+	}
+	if cache != nil {
+		cache.ids = ids
+		cache.idsLoaded = true
+	}
+	return ids, nil
+}
+
+func (db *DB) sessionExportFolderMachines(ctx context.Context, tx *sql.Tx, cache *sessionExportTxCache, filter *SessionFilter) error {
+	if len(filter.StartFolders) == 0 {
+		return nil
+	}
+	ids, err := ensureSessionExportTxMachineIdentities(ctx, tx, cache)
+	if err != nil {
+		return err
+	}
+	if ids.local == "" {
+		// A matching legacy 'local' session has no known origin.
+		legacyFilter := *filter
+		legacyFilter.StartFolderMachines = []string{"local"}
+		where, args := buildSessionExportFilterForAlias(legacyFilter, "sessions")
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sessions WHERE `+where+`)`, args...).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return errors.New("start-folder filtering requires the archive local installation identity; run agentsview source sync first")
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT machine FROM sessions`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var machine string
+		if err := rows.Scan(&machine); err != nil {
+			return err
+		}
+		if strings.EqualFold(ids.origin(machine, ""), db.reportingMachine) {
+			filter.StartFolderMachines = append(filter.StartFolderMachines, machine)
+		}
+	}
+	return errors.Join(rows.Err(), rows.Close())
+}
+
 func (db *DB) attachSessionExportMachineFields(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -462,18 +526,11 @@ func (db *DB) attachSessionExportMachineFields(
 	txCache *sessionExportTxCache,
 ) error {
 	var ids machineIdentities
-	if opts.StartFolders || opts.Locality {
-		if txCache != nil && txCache.idsLoaded {
-			ids = txCache.ids
-		} else {
-			var err error
-			if ids, err = loadMachineIdentities(ctx, tx); err != nil {
-				return err
-			}
-			if txCache != nil {
-				txCache.ids = ids
-				txCache.idsLoaded = true
-			}
+	if opts.StartFolders || opts.Locality || opts.wantsProjectRoot() {
+		var err error
+		ids, err = ensureSessionExportTxMachineIdentities(ctx, tx, txCache)
+		if err != nil {
+			return err
 		}
 	}
 	local := db.reportingMachine
@@ -482,11 +539,21 @@ func (db *DB) attachSessionExportMachineFields(
 		if opts.Locality {
 			row.Locality = ids.locality(row.Agent, row.Machine, archiveID, local)
 		}
-		if !opts.StartFolders || local == "" || ids.origin(row.Machine, archiveID) != local {
+		if !opts.StartFolders || local == "" || !strings.EqualFold(ids.origin(row.Machine, archiveID), local) {
 			row.StartFolder = ""
+		}
+		if local == "" || parser.IsAccountHostedAgent(parser.AgentType(row.Agent)) || !strings.EqualFold(ids.origin(row.Machine, archiveID), local) {
+			row.ProjectRoot = ""
 		}
 	}
 	return nil
+}
+
+func setSessionProjectRoot(row *SessionSummaryRow, obs export.ProjectIdentityObservation) {
+	if row.ProjectReference.Identity == nil || row.ProjectReference.Identity.Kind != export.ProjectKindMachineRoot {
+		return
+	}
+	row.ProjectRoot = export.ProjectRepositoryPath(obs.RootPath, obs.WorktreeRootPath, obs.RepositoryPath)
 }
 
 func addSessionExportProjectEntry(
@@ -573,6 +640,7 @@ func (db *DB) exportAllSessionSummariesBulk(
 		opts.Filter.DateTo != "" || opts.Filter.ActiveSince != ""
 	speculateBulk := txCache.usageCache != nil &&
 		allowBulk &&
+		len(opts.Filter.StartFolders) == 0 &&
 		opts.Filter.Date == "" &&
 		(!hasTimeFilter || (!opts.Filter.ExcludeOneShot && opts.Filter.AutomatedScope == "all"))
 	if speculateBulk {
@@ -592,9 +660,14 @@ func (db *DB) exportAllSessionSummariesBulk(
 		}()
 	}
 
+	if err := db.sessionExportFolderMachines(ctx, tx, txCache, &opts.Filter); err != nil {
+		return nil, err
+	}
 	where, args := buildSessionExportFilterForAlias(opts.Filter, "sessions")
 	initCap := 4096
-	if !hasTimeFilter && allowBulk {
+	if len(opts.Filter.StartFolders) > 0 {
+		initCap = 64
+	} else if !hasTimeFilter && allowBulk {
 		initCap = 65536
 	} else if speculateBulk {
 		initCap = 32768
@@ -778,12 +851,12 @@ func (db *DB) querySessionExportAllRows(
 	wants := func(fields ...string) bool {
 		return slices.ContainsFunc(fields, opts.wants)
 	}
-	wantUsage, wantPlan, wantProject := opts.wants("model_usage"), opts.wantsPlanUsage(), opts.wants("project")
+	wantUsage, wantPlan, wantProject := opts.wants("model_usage"), opts.wantsPlanUsage(), opts.wants("project") || opts.wantsProjectRoot()
 	var (
 		row                                 SessionSummaryRow
 		startedAt, endedAt, localModifiedAt sql.NullString
 		parentID, relationship              sql.NullString
-		automated, hasSnapshot              bool
+		automated, hasSnapshot, pathExact   bool
 		activitySort                        sql.NullFloat64
 		obs                                 export.ProjectIdentityObservation
 		exprs                               []string
@@ -802,7 +875,7 @@ func (db *DB) querySessionExportAllRows(
 	col(wantProject, "sessions.project", &row.Project)
 	col(wantProject || opts.StartFolders || opts.Locality, "sessions.machine", &row.Machine)
 	col(opts.Fields == nil || wants("account"), "sessions.account", &row.Account)
-	col(wantUsage || wantPlan || opts.Locality || wants("agent"), "sessions.agent", &row.Agent)
+	col(wantUsage || wantPlan || opts.Locality || opts.wantsProjectRoot() || wants("agent"), "sessions.agent", &row.Agent)
 	col(opts.Fields == nil, "sessions.cwd", &row.Cwd)
 	col(opts.StartFolders, "sessions.start_cwd", &row.StartFolder)
 	col(opts.Fields == nil, "sessions.git_branch", &row.GitBranch)
@@ -841,6 +914,7 @@ func (db *DB) querySessionExportAllRows(
 		{"COALESCE(p.checkout_state, '')", &obs.CheckoutState},
 		{"COALESCE(p.git_branch, '')", &obs.GitBranch},
 		{"COALESCE(p.remote_resolution, '')", &obs.RemoteResolution},
+		{"COALESCE(p.path_exact, 0)", &pathExact},
 	} {
 		col(wantProject, c.expr, c.dest)
 	}
@@ -884,7 +958,13 @@ func (db *DB) querySessionExportAllRows(
 			} else {
 				obs.SessionID = row.ID
 			}
+			if !pathExact {
+				obs.RootPath, obs.RepositoryPath, obs.WorktreeRootPath = "", "", ""
+			}
 			row.ProjectReference = resolveExportProjectRef(obs, archiveScope, projectRefMemo)
+			if opts.wantsProjectRoot() {
+				setSessionProjectRoot(&row, obs)
+			}
 		}
 		out = append(out, row)
 	}
@@ -897,7 +977,7 @@ func (db *DB) querySessionExportAllRows(
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
-	if !wantProject {
+	if !opts.wants("project") {
 		return out, nil, nil
 	}
 	projects := make(map[string]export.ProjectMapEntry, 64)
@@ -950,6 +1030,9 @@ func (db *DB) exportSessionSummariesTx(
 	// cannot change between pages of the same export snapshot.
 	where, args := activitySource.where, activitySource.args
 	if !activitySource.materialized {
+		if err := db.sessionExportFolderMachines(ctx, tx, txCache, &opts.Filter); err != nil {
+			return SessionExportResult{}, err
+		}
 		if order == sessionExportIDOrder && cursor.LastID != "" &&
 			!hasNarrowSessionExportIndex(opts.Filter) {
 			where, args = buildSessionExportIDOrderFilterForAlias(
@@ -1160,9 +1243,6 @@ func (db *DB) exportSessionSummariesTx(
 			return SessionExportResult{}, err
 		}
 	}
-	if err := db.attachSessionExportMachineFields(ctx, tx, resultRows, archiveID, opts, txCache); err != nil {
-		return SessionExportResult{}, err
-	}
 	var pricing *export.PricingBlock
 	if opts.wants("model_usage") {
 		if pricing, err = db.attachSessionExportUsageWithCache(ctx, tx, resultRows, txCache); err != nil {
@@ -1180,19 +1260,21 @@ func (db *DB) exportSessionSummariesTx(
 		}
 	}
 	var projects map[string]export.ProjectMapEntry
-	if opts.wants("project") {
+	if opts.wants("project") || opts.wantsProjectRoot() {
 		if txCache.projectRefMemo == nil {
 			txCache.projectRefMemo = make(map[export.ProjectIdentityObservation]export.ProjectReference, 64)
 		}
-		refs, err := loadExportProjectReferences(
-			ctx, tx, sessionExportIDs(resultRows), archiveScope, txCache.projectRefMemo,
+		loaded, err := loadExportProjectReferencesWithDetails(
+			ctx, tx, sessionExportIDs(resultRows), archiveScope, txCache.projectRefMemo, opts.wantsProjectRoot(),
 		)
 		if err != nil {
 			return SessionExportResult{}, err
 		}
-		projects = make(map[string]export.ProjectMapEntry, len(resultRows))
+		if opts.wants("project") {
+			projects = make(map[string]export.ProjectMapEntry, len(resultRows))
+		}
 		for i := range resultRows {
-			reference, ok := refs[resultRows[i].ID]
+			reference, ok := loaded.references[resultRows[i].ID]
 			if !ok {
 				reference = resolveExportProjectRef(export.ProjectIdentityObservation{
 					Project: resultRows[i].Project,
@@ -1200,8 +1282,16 @@ func (db *DB) exportSessionSummariesTx(
 				}, archiveScope, txCache.projectRefMemo)
 			}
 			resultRows[i].ProjectReference = reference
-			addSessionExportProjectEntry(projects, reference)
+			if obs, ok := loaded.observations[resultRows[i].ID]; ok {
+				setSessionProjectRoot(&resultRows[i], obs)
+			}
+			if projects != nil {
+				addSessionExportProjectEntry(projects, reference)
+			}
 		}
+	}
+	if err := db.attachSessionExportMachineFields(ctx, tx, resultRows, archiveID, opts, txCache); err != nil {
+		return SessionExportResult{}, err
 	}
 	return SessionExportResult{
 		SchemaVersion: opts.SchemaVersion,
@@ -2760,7 +2850,19 @@ func listSessionExportWorktreeIndexForGOOS(
 	return out, nil
 }
 
+const (
+	sessionExportFolderCursorVersion   = 9
+	sessionExportIDFolderCursorVersion = 10
+)
+
 func (db *DB) encodeSessionExportCursor(c sessionExportCursorPayload) string {
+	if len(c.Filters.StartFolders) > 0 {
+		if c.Order == sessionExportIDOrder {
+			c.SchemaVersion = sessionExportIDFolderCursorVersion
+		} else {
+			c.SchemaVersion = sessionExportFolderCursorVersion
+		}
+	}
 	data, _ := json.Marshal(c)
 
 	db.cursorMu.RLock()
@@ -2806,7 +2908,7 @@ func (db *DB) decodeSessionExportCursor(
 		return sessionExportCursorPayload{},
 			fmt.Errorf("%w: signature mismatch", ErrInvalidCursor)
 	}
-	if (payload.Order == sessionExportOrder && payload.SchemaVersion != 0) || (payload.Order == sessionExportIDOrder && payload.SchemaVersion != export.SessionSummaryIDOrderSchemaVersion) {
+	if (payload.Order == sessionExportOrder && payload.SchemaVersion != 0 && payload.SchemaVersion != sessionExportFolderCursorVersion) || (payload.Order == sessionExportIDOrder && payload.SchemaVersion != export.SessionSummaryIDOrderSchemaVersion && payload.SchemaVersion != sessionExportIDFolderCursorVersion) {
 		return sessionExportCursorPayload{}, fmt.Errorf("%w: unsupported cursor version", ErrSessionExportCursorConflict)
 	}
 	return payload, nil
@@ -2818,6 +2920,7 @@ func sessionExportFilters(f SessionFilter) sessionExportCursorFilters {
 		Project:              f.Project,
 		ExcludeProject:       f.ExcludeProject,
 		Machine:              f.Machine,
+		StartFolders:         append([]string(nil), f.StartFolders...),
 		GitBranch:            f.GitBranch,
 		Agent:                f.Agent,
 		Date:                 f.Date,
@@ -2848,6 +2951,7 @@ func sessionExportFilterFromCursor(f sessionExportCursorFilters) SessionFilter {
 		Project:              f.Project,
 		ExcludeProject:       f.ExcludeProject,
 		Machine:              f.Machine,
+		StartFolders:         append([]string(nil), f.StartFolders...),
 		GitBranch:            f.GitBranch,
 		Agent:                f.Agent,
 		Date:                 f.Date,
@@ -2873,6 +2977,9 @@ func sessionExportFilterFromCursor(f sessionExportCursorFilters) SessionFilter {
 }
 
 func canonicalSessionExportFilter(f SessionFilter) SessionFilter {
+	f.StartFolders = slices.Clone(f.StartFolders)
+	slices.Sort(f.StartFolders)
+	f.StartFolders = slices.Compact(f.StartFolders)
 	f.Project = strings.TrimSpace(f.Project)
 	f.ExcludeProject = strings.TrimSpace(f.ExcludeProject)
 	f.Machine = canonicalCSVFilter(f.Machine)

@@ -1,4 +1,4 @@
-// ABOUTME: The six read-only MCP tools, implemented as thin adapters
+// ABOUTME: The MCP tools, implemented as thin adapters
 // ABOUTME: over service.SessionService (the same seam the CLI and HTTP
 // ABOUTME: handlers use).
 package mcp
@@ -18,6 +18,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/parser"
 	"go.kenn.io/agentsview/internal/service"
 	"go.kenn.io/agentsview/internal/servicehttp"
 	"go.kenn.io/agentsview/internal/stringutil"
@@ -72,6 +73,14 @@ func sessionActivity(s db.Session) string {
 	return s.CreatedAt
 }
 
+func mcpBranchToken(project, branch string) (string, error) {
+	tok, err := db.BranchFilterToken(project, branch)
+	if errors.Is(err, db.ErrBranchWithoutProject) {
+		return "", errors.New("git_branch requires project")
+	}
+	return tok, err
+}
+
 // isSystemMessage reports whether a message is system content that
 // get_messages and the overview tail must never surface: the persisted
 // is_system flag, or a legacy system prefix on a user message (the prefix
@@ -96,6 +105,17 @@ func (t *toolset) lookupActivity(
 		return a, true
 	}
 	return "", false
+}
+
+// lookupSyncID sends a local Codex ID's raw UUID, since the server indexes an
+// explicit sync of a full Codex ID even when it doesn't collect, while a raw
+// UUID respects that setting.
+func lookupSyncID(id string) string {
+	host, _ := parser.StripHostPrefix(id)
+	if def, ok := parser.AgentByPrefix(id); host == "" && ok && def.Type == parser.AgentCodex {
+		return strings.TrimPrefix(id, def.IDPrefix)
+	}
+	return id
 }
 
 // resolveSession looks up a session by its full stored ID or by a raw
@@ -127,7 +147,23 @@ func (t *toolset) resolveSession(
 		}
 	}
 	if detail == nil {
-		return nil, fmt.Errorf("%w: %s", service.ErrSessionNotFound, id)
+		// The archive may not have indexed a session started minutes ago;
+		// index it from its transcript if the server can read one.
+		syncID := lookupSyncID(id)
+		detail, err = t.svc.Sync(ctx, service.SyncInput{ID: syncID})
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if detail != nil && syncID != id && detail.ID != id {
+			detail = nil
+		}
+		if errors.Is(err, service.ErrSessionNotFound) || errors.Is(err, db.ErrReadOnly) {
+			// The reason adds nothing to a plain miss.
+			err = nil
+		}
+		if err != nil || detail == nil {
+			return nil, errors.Join(fmt.Errorf("%w: %s", service.ErrSessionNotFound, id), err)
+		}
 	}
 	return detail, nil
 }
@@ -152,7 +188,7 @@ type searchSessionsIn struct {
 	DateFrom      string `json:"date_from,omitempty" jsonschema:"Only sessions on or after this date (YYYY-MM-DD)."`
 	DateTo        string `json:"date_to,omitempty" jsonschema:"Only sessions on or before this date (YYYY-MM-DD)."`
 	Query         string `json:"query,omitempty" jsonschema:"Search terms; required unless session_id is set. Every term must appear (AND); quote the whole query for an exact phrase. Punctuation is handled safely."`
-	SessionID     string `json:"session_id,omitempty" jsonschema:"Look up one session by its raw UUID or full stored session ID. Returns one metadata row, includes active sessions, and takes precedence over the other search arguments. Missing IDs and ambiguous raw UUIDs return errors."`
+	SessionID     string `json:"session_id,omitempty" jsonschema:"Look up one session by its raw UUID, full stored session ID, or a T3 Code thread link or thread ID from this machine. Returns one metadata row, includes active sessions, and takes precedence over the other search arguments. Missing IDs and ambiguous raw UUIDs return errors."`
 	Project       string `json:"project,omitempty" jsonschema:"Restrict to one project (repo/directory name)."`
 	Sort          string `json:"sort,omitempty" jsonschema:"relevance (default) or recency."`
 	Limit         int    `json:"limit,omitempty" jsonschema:"Max results, default 10, max 30."`
@@ -317,7 +353,7 @@ type listRecallIn struct {
 	Scope           string `json:"scope,omitempty"`
 	Status          string `json:"status,omitempty"`
 	ExtractorMethod string `json:"extractor_method,omitempty"`
-	SourceSessionID string `json:"source_session_id,omitempty" jsonschema:"Filter by full session ID or unique raw UUID. An unindexed or trashed ID is used as given."`
+	SourceSessionID string `json:"source_session_id,omitempty" jsonschema:"Filter by full session ID or unique raw UUID. An unindexed ID is indexed from its transcript if one exists, else used as given, as is a trashed ID."`
 	SourceRunID     string `json:"source_run_id,omitempty"`
 	TrustedOnly     bool   `json:"trusted_only,omitempty"`
 	Cursor          string `json:"cursor,omitempty" jsonschema:"Cursor from a previous next_cursor."`
@@ -358,6 +394,7 @@ type listSessionsIn struct {
 	Project          string   `json:"project,omitempty" jsonschema:"Filter by project name."`
 	Agent            string   `json:"agent,omitempty" jsonschema:"Filter by agent (e.g. claude, codex, gemini, antigravity)."`
 	Machine          string   `json:"machine,omitempty" jsonschema:"Exact ID or alias, comma-separated IDs or aliases, or one unique whole display name. IDs and aliases take precedence; unknown or ambiguous selectors return an error."`
+	GitBranch        string   `json:"git_branch,omitempty" jsonschema:"Filter by git branch name. Requires project; the branch is scoped to that project."`
 	DateFrom         string   `json:"date_from,omitempty" jsonschema:"Only sessions on or after this date (YYYY-MM-DD)."`
 	DateTo           string   `json:"date_to,omitempty" jsonschema:"Only sessions on or before this date (YYYY-MM-DD)."`
 	ActiveSince      string   `json:"active_since,omitempty" jsonschema:"Only sessions active since this RFC3339 timestamp."`
@@ -387,6 +424,7 @@ type sessionRow struct {
 	HealthGrade      string      `json:"health_grade,omitempty"`
 	GitBranch        string      `json:"git_branch,omitempty"`
 	ParentSessionID  string      `json:"parent_session_id,omitempty"`
+	ForkedFromID     string      `json:"forked_from_session_id,omitempty" jsonschema:"Session this one forked from. Search it for history before the fork."`
 	Labels           []string    `json:"labels,omitempty"`
 	Models           []string    `json:"models,omitempty"`
 	PullRequests     []db.PRLink `json:"pull_requests,omitempty" jsonschema:"Pull or merge requests the session's transcript linked to."`
@@ -403,10 +441,15 @@ type listSessionsOut struct {
 func (t *toolset) listSessions(
 	ctx context.Context, _ *mcp.CallToolRequest, in listSessionsIn,
 ) (*mcp.CallToolResult, listSessionsOut, error) {
+	gitBranch, err := mcpBranchToken(in.Project, in.GitBranch)
+	if err != nil {
+		return nil, listSessionsOut{}, err
+	}
 	res, err := t.svc.List(ctx, service.ListFilter{
 		Project:            in.Project,
 		Agent:              in.Agent,
 		Machine:            in.Machine,
+		GitBranch:          gitBranch,
 		DateFrom:           in.DateFrom,
 		DateTo:             in.DateTo,
 		ActiveSince:        in.ActiveSince,
@@ -458,6 +501,7 @@ func toSessionRow(s db.Session) sessionRow {
 		HealthGrade:      strval(s.HealthGrade),
 		GitBranch:        s.GitBranch,
 		ParentSessionID:  strval(s.ParentSessionID),
+		ForkedFromID:     s.ForkedFromSessionID,
 		Labels:           s.Labels,
 		Models:           s.Models,
 		PullRequests:     s.PRLinks,
@@ -478,11 +522,14 @@ type overviewMessage struct {
 }
 
 type sessionOverviewOut struct {
-	Session      sessionRow        `json:"session"`
-	CWD          string            `json:"cwd,omitempty"`
-	IsAutomated  bool              `json:"is_automated"`
-	FirstMessage string            `json:"first_message"`
-	LastMessages []overviewMessage `json:"last_messages"`
+	Session       sessionRow        `json:"session"`
+	CWD           string            `json:"cwd,omitempty"`
+	IsAutomated   bool              `json:"is_automated"`
+	FirstMessage  string            `json:"first_message"`
+	LastMessages  []overviewMessage `json:"last_messages"`
+	LastMessageAt string            `json:"last_message_at,omitempty"`
+	Status        string            `json:"status" jsonschema:"possibly_working, waiting_on_user, ended, or unknown (can't tell)."`
+	StatusGuess   string            `json:"status_guess,omitempty" jsonschema:"Why status is a guess."`
 }
 
 func (t *toolset) sessionOverview(
@@ -524,7 +571,74 @@ func (t *toolset) sessionOverview(
 		out.LastMessages[i], out.LastMessages[j] =
 			out.LastMessages[j], out.LastMessages[i]
 	}
+	if len(msgs.Messages) > 0 {
+		out.LastMessageAt = msgs.Messages[0].Timestamp
+	}
+	exited := false
+	if n := len(out.LastMessages); n > 0 {
+		last := out.LastMessages[n-1]
+		exited = detail.Agent == string(parser.AgentClaude) &&
+			last.Role == "user" && strings.TrimSpace(last.Content) == "/exit"
+	}
+	out.Status, out.StatusGuess = sessionStatus(
+		strval(detail.TerminationStatus),
+		cmp.Or(strval(detail.EndedAt), strval(detail.StartedAt)),
+		exited, replyState(detail.Session), t.clock(),
+	)
 	return nil, out, nil
+}
+
+// Whether anyone can answer a session whose turn finished.
+const (
+	userCanReply = iota
+	nobodyCanReply
+	replyUnclear
+)
+
+// replyState reports whether a session has a user to answer it. A subagent
+// with a parent or spawn record, even one since deleted, a roborev or non-interactive run, and a
+// session its tool marks as automated have none. A parentless Claude sdk-cli
+// session may be a worker or a person relaying a conversation, and the
+// parser calls both subagents, so it stays unclear.
+func replyState(s db.Session) int {
+	switch {
+	case s.RelationshipType == string(parser.RelSubagent) &&
+		!db.SessionRelationshipInferred(s),
+		s.SpawnLinked(),
+		db.IsAutomatedSessionMetadata(s.SessionKind, s.Entrypoint),
+		s.SessionKind == parser.SessionKindNonInteractive:
+		return nobodyCanReply
+	case s.Entrypoint == "sdk-cli" &&
+		(s.IsAutomated || db.SessionRelationshipInferred(s)):
+		return replyUnclear
+	}
+	return userCanReply
+}
+
+// sessionStatus judges whether a session may still be working from how
+// its last turn stopped and how recent its last recorded activity is.
+// No transcript records a process exit, so most answers are guesses.
+func sessionStatus(
+	termination, lastActivity string, exited bool, reply int, now time.Time,
+) (status, guess string) {
+	switch {
+	case exited:
+		return "ended", ""
+	case termination == string(parser.TerminationAwaitingUser) && reply == nobodyCanReply:
+		return "ended", "the run finished its turn with nobody to reply; background work may still be running"
+	case termination == string(parser.TerminationAwaitingUser) && reply == replyUnclear:
+		return "unknown", "the turn finished; it may be a finished automated run or a person waiting to reply"
+	case termination == string(parser.TerminationAwaitingUser):
+		return "waiting_on_user", "the turn finished; background work may still be running, or the run may be over"
+	}
+	recent := isActiveSince(lastActivity, now)
+	switch {
+	case recent && termination == string(parser.TerminationToolCallPending):
+		return "possibly_working", "a tool call or turn is unfinished; it may be running or waiting for approval"
+	case recent:
+		return "possibly_working", "based only on how recent the last recorded activity is"
+	}
+	return "unknown", "it may be running, waiting for approval, or stopped"
 }
 
 // --- get_messages ---
@@ -1143,28 +1257,29 @@ func (t *toolset) getMessageBodyContinuation(
 // --- search_content ---
 
 type searchContentIn struct {
-	Pattern          string   `json:"pattern,omitempty" jsonschema:"Literal query (whitespace-separated literals for terms, substring, or regex), or semantic query when semantic search is enabled. Required unless concepts or session_id is set. Fully quoted substring matches exact text."`
-	Concepts         []string `json:"concepts,omitempty" jsonschema:"Two to five concepts with evidence in the same session; requires semantic search and is mutually exclusive with pattern."`
-	Mode             string   `json:"mode,omitempty" jsonschema:"substring (default), regex, terms, semantic, or hybrid."`
+	Pattern          *string  `json:"pattern,omitempty" jsonschema:"Semantic/hybrid query, whitespace-separated literals for terms, substring, or regex over messages, thinking, and tools. Required without query/concepts/session_id. Fully quoted substring matches exact text."`
+	Query            *string  `json:"query,omitempty" jsonschema:"Same as pattern."`
+	Concepts         []string `json:"concepts,omitempty" jsonschema:"Two to five concepts with evidence in the same session, possibly across messages. Always uses semantic mode, does not page, and is mutually exclusive with pattern and query."`
+	Mode             string   `json:"mode,omitempty" jsonschema:"substring (default), regex, terms, semantic, or hybrid. Prefer hybrid for contextual questions. Hybrid returns keyword matches with a note when search by meaning is unavailable; semantic requires a ready index."`
+	Scope            string   `json:"scope,omitempty" jsonschema:"Substring/regex/terms/semantic/hybrid result scope: top, all (default), or subordinate."`
 	Locations        []string `json:"locations,omitempty" jsonschema:"Restrict matches to one or more sources: message (default), thinking, tool_input, or tool_result."`
 	UniqueSessions   *bool    `json:"unique_sessions,omitempty" jsonschema:"Return at most one match per session before paging and limit. Default true in memory profile, false otherwise."`
 	IncludeNoise     bool     `json:"include_noise,omitempty" jsonschema:"Include projects excluded by default_exclude_projects."`
-	Scope            string   `json:"scope,omitempty" jsonschema:"Result scope: top, all (default), or subordinate."`
 	Project          string   `json:"project,omitempty" jsonschema:"Restrict to one project."`
 	Agent            string   `json:"agent,omitempty" jsonschema:"Restrict to one agent."`
-	SessionID        string   `json:"session_id,omitempty" jsonschema:"Full stored session ID or raw UUID matching one session. Without pattern or concepts, list its messages, ignoring mode and include flags and including active, one-shot, and automated sessions."`
+	SessionID        string   `json:"session_id,omitempty" jsonschema:"Full stored session ID or raw UUID matching one session. Without pattern, query, or concepts, list its messages, ignoring mode and include flags and including active, one-shot, and automated sessions."`
 	GitBranch        string   `json:"git_branch,omitempty" jsonschema:"Restrict to one exact git branch."`
 	Failed           bool     `json:"failed,omitempty" jsonschema:"Only failed tool results."`
 	Tool             string   `json:"tool,omitempty" jsonschema:"Only calls to this exact tool."`
-	CurrentSessionID string   `json:"current_session_id,omitempty" jsonschema:"Exclude this full session ID or unique raw UUID instead of using recent activity. An unindexed ID is excluded as given."`
+	CurrentSessionID string   `json:"current_session_id,omitempty" jsonschema:"Exclude this full session ID or unique raw UUID instead of using recent activity. An unindexed ID is indexed from its transcript if one exists, else excluded as given."`
 	DateFrom         string   `json:"date_from,omitempty" jsonschema:"Only sessions on or after this date (YYYY-MM-DD)."`
 	DateTo           string   `json:"date_to,omitempty" jsonschema:"Only sessions on or before this date (YYYY-MM-DD)."`
 	Limit            int      `json:"limit,omitempty" jsonschema:"Max matches, default 10, max 50."`
 	Cursor           int      `json:"cursor,omitempty" jsonschema:"Pagination cursor from a previous next_cursor; also pass activity_cutoff when the recent-activity heuristic applies."`
 	ActivityCutoff   string   `json:"activity_cutoff,omitempty" jsonschema:"RFC3339 cutoff returned by the previous page. Required with a positive cursor when the recent-activity heuristic applies."`
-	IncludeActive    bool     `json:"include_active,omitempty" jsonschema:"Include sessions active in the last 10 minutes in pattern and concept searches. Default false to exclude the current conversation."`
-	IncludeOneShot   bool     `json:"include_one_shot,omitempty" jsonschema:"Include one-shot sessions in pattern and concept searches. Default false."`
-	IncludeAutomated bool     `json:"include_automated,omitempty" jsonschema:"Include automated sessions in pattern and concept searches. Default false."`
+	IncludeActive    bool     `json:"include_active,omitempty" jsonschema:"Include sessions active in the last 10 minutes in searches. Default false to exclude the current conversation."`
+	IncludeOneShot   bool     `json:"include_one_shot,omitempty" jsonschema:"Include one-shot sessions in searches. Default false."`
+	IncludeAutomated bool     `json:"include_automated,omitempty" jsonschema:"Include automated sessions in searches. Default false."`
 	ExcludeSystem    *bool    `json:"exclude_system,omitempty" jsonschema:"Drop system messages such as hook output. Default true."`
 	Context          int      `json:"context,omitempty" jsonschema:"Messages of context before/after each match (max 10)."`
 }
@@ -1312,20 +1427,35 @@ func validateSearchDates(from, to string) error {
 	return nil
 }
 
+// searchPattern returns the text to search for, sent as pattern or query.
+func searchPattern(in searchContentIn) (string, error) {
+	if in.Pattern != nil && in.Query != nil && *in.Pattern != *in.Query {
+		return "", fmt.Errorf("pattern %q and query %q differ: pass only one", *in.Pattern, *in.Query)
+	}
+	pattern := *cmp.Or(in.Pattern, in.Query, new(""))
+	if len(in.Concepts) > 0 && strings.TrimSpace(pattern) != "" {
+		return "", errors.New("query/pattern and concepts are mutually exclusive")
+	}
+	return pattern, nil
+}
+
 func (t *toolset) searchContent(
 	ctx context.Context, _ *mcp.CallToolRequest, in searchContentIn,
 ) (*mcp.CallToolResult, searchContentOut, error) {
 	if in.Cursor < 0 {
 		return nil, searchContentOut{}, errors.New("cursor must not be negative")
 	}
-	listing := strings.TrimSpace(in.Pattern) == "" && len(in.Concepts) == 0 && in.SessionID != ""
+	pattern, err := searchPattern(in)
+	if err != nil {
+		return nil, searchContentOut{}, err
+	}
+	listing := strings.TrimSpace(pattern) == "" && len(in.Concepts) == 0 && in.SessionID != ""
 	if listing {
-		in.Pattern, in.Mode = "^", "regex"
+		pattern, in.Mode = "^", "regex"
 		in.IncludeActive, in.IncludeOneShot, in.IncludeAutomated = true, true, true
-	} else if strings.TrimSpace(in.Pattern) == "" && len(in.Concepts) == 0 {
+	} else if strings.TrimSpace(pattern) == "" && len(in.Concepts) == 0 {
 		return nil, searchContentOut{}, errors.New("pattern or concepts required")
 	}
-	var err error
 	in.SessionID, err = t.resolveOptionalSessionID(ctx, in.SessionID)
 	if err != nil {
 		return nil, searchContentOut{}, err
@@ -1333,7 +1463,7 @@ func (t *toolset) searchContent(
 	limit := clampLimit(in.Limit, defaultSearchLimit, maxContentSearchLimit)
 	excludeSystem := in.ExcludeSystem == nil || *in.ExcludeSystem
 	normalized, err := service.NormalizeContentSearchRequest(service.ContentSearchRequest{
-		Pattern: in.Pattern, Concepts: in.Concepts, Mode: in.Mode,
+		Pattern: pattern, Concepts: in.Concepts, Mode: in.Mode,
 		Limit: limit, Cursor: in.Cursor,
 	})
 	if err != nil {
@@ -1380,7 +1510,7 @@ func (t *toolset) searchContent(
 		uniqueSessions = *in.UniqueSessions
 	}
 	req := service.ContentSearchRequest{
-		Pattern:            in.Pattern,
+		Pattern:            pattern,
 		Concepts:           in.Concepts,
 		Mode:               mode,
 		KeywordFallback:    mode == "hybrid",
@@ -1557,22 +1687,38 @@ func isContentSearchTimeout(err error) bool {
 // --- get_usage_summary ---
 
 type usageSummaryIn struct {
-	From    string `json:"from,omitempty" jsonschema:"Range start date (YYYY-MM-DD)."`
-	To      string `json:"to,omitempty" jsonschema:"Range end date (YYYY-MM-DD)."`
-	Project string `json:"project,omitempty" jsonschema:"Filter by project."`
-	Agent   string `json:"agent,omitempty" jsonschema:"Filter by agent."`
-	Machine string `json:"machine,omitempty" jsonschema:"Exact ID or alias, comma-separated IDs or aliases, or one unique whole display name. IDs and aliases take precedence; unknown or ambiguous selectors return an error."`
+	From      string `json:"from,omitempty" jsonschema:"Range start date (YYYY-MM-DD)."`
+	To        string `json:"to,omitempty" jsonschema:"Range end date (YYYY-MM-DD)."`
+	Project   string `json:"project,omitempty" jsonschema:"Filter by project."`
+	Agent     string `json:"agent,omitempty" jsonschema:"Filter by agent."`
+	Machine   string `json:"machine,omitempty" jsonschema:"Exact ID or alias, comma-separated IDs or aliases, or one unique whole display name. IDs and aliases take precedence; unknown or ambiguous selectors return an error."`
+	GitBranch string `json:"git_branch,omitempty" jsonschema:"Filter by git branch name. Requires project; the branch is scoped to that project."`
+	ByBranch  bool   `json:"by_branch,omitempty" jsonschema:"Add cost per (project, branch) in branchTotals and each day's branchBreakdowns."`
 }
 
 func (t *toolset) usageSummary(
 	ctx context.Context, _ *mcp.CallToolRequest, in usageSummaryIn,
 ) (*mcp.CallToolResult, *service.UsageSummaryResult, error) {
+	// The usage filter accepts a comma-separated project list, but a branch
+	// token binds to exactly one project; encoding a CSV project into the
+	// token would AND contradictory predicates and silently return zeros.
+	if in.GitBranch != "" && strings.Contains(in.Project, ",") {
+		return nil, nil, errors.New(
+			"git_branch requires a single project, not a comma-separated list")
+	}
+	gitBranch, err := mcpBranchToken(in.Project, in.GitBranch)
+	if err != nil {
+		return nil, nil, err
+	}
 	res, err := t.svc.UsageSummary(ctx, service.UsageRequest{
-		From:    in.From,
-		To:      in.To,
-		Project: in.Project,
-		Agent:   in.Agent,
-		Machine: in.Machine,
+		From:      in.From,
+		To:        in.To,
+		Project:   in.Project,
+		Agent:     in.Agent,
+		Machine:   in.Machine,
+		GitBranch: gitBranch,
+		// Unset keeps the per-branch lists empty, which is the service default.
+		BranchBreakdowns: new(in.ByBranch),
 		// The usage summary surface counts one-shot sessions by default
 		// (matching the REST endpoint), since cost analysis wants every
 		// session, not just multi-turn ones.
@@ -1598,20 +1744,53 @@ func (t *toolset) fileReferences(ctx context.Context, _ *mcp.CallToolRequest, in
 }
 
 type compactionSummariesIn struct {
-	SessionID   string `json:"session_id,omitempty" jsonschema:"Full session ID or unique raw UUID."`
-	ActiveSince string `json:"active_since,omitempty" jsonschema:"RFC3339 timestamp."`
-	Cursor      string `json:"cursor,omitempty" jsonschema:"Session cursor; resume with the same active_since."`
-	Limit       uint   `json:"limit,omitempty" jsonschema:"Sessions per page; 0 uses the default 20, max 100."`
+	SessionID        string   `json:"session_id,omitempty" jsonschema:"Full session ID or unique raw UUID."`
+	ActiveSince      string   `json:"active_since,omitempty" jsonschema:"RFC3339 timestamp."`
+	Cursor           string   `json:"cursor,omitempty" jsonschema:"Session cursor; resume with the same active_since."`
+	Limit            uint     `json:"limit,omitempty" jsonschema:"Sessions per page; 0 uses the default 20, max 100."`
+	IncludeAutomated *bool    `json:"include_automated,omitempty" jsonschema:"Include automated runs (default true)."`
+	IncludeOneShot   *bool    `json:"include_one_shot,omitempty" jsonschema:"Include single-prompt sessions (default true)."`
+	IncludeChildren  *bool    `json:"include_children,omitempty" jsonschema:"Include child sessions (default true)."`
+	ExcludeLabels    []string `json:"exclude_labels,omitempty" jsonschema:"Skip sessions with any of these exact labels."`
+	LatestOnly       *bool    `json:"latest_only,omitempty" jsonschema:"Return just the newest valid summary per session."`
+	MaxBytes         *int     `json:"max_bytes,omitempty" jsonschema:"JSON byte budget (0: unlimited). Always returns the first session with summaries."`
 }
 
-func (t *toolset) compactionSummaries(ctx context.Context, _ *mcp.CallToolRequest, in compactionSummariesIn) (*mcp.CallToolResult, service.CompactionSummariesResult, error) {
-	if in.SessionID != "" && in.ActiveSince == "" {
+func (t *toolset) compactionSummaries(ctx context.Context, call *mcp.CallToolRequest, in compactionSummariesIn) (*mcp.CallToolResult, service.CompactionSummariesResult, error) {
+	req := service.CompactionSummariesRequest{
+		SessionID: in.SessionID, ActiveSince: in.ActiveSince, Cursor: in.Cursor,
+		Limit:            int(min(in.Limit, service.MaxCompactionSessionLimit)),
+		IncludeAutomated: in.IncludeAutomated, IncludeOneShot: in.IncludeOneShot,
+		IncludeChildren: in.IncludeChildren, ExcludeLabels: in.ExcludeLabels,
+	}
+	if in.LatestOnly != nil {
+		req.LatestOnly = *in.LatestOnly
+	}
+	if in.MaxBytes != nil {
+		req.MaxBytes = *in.MaxBytes
+	}
+	if err := req.Validate(); err != nil {
+		return nil, service.CompactionSummariesResult{}, err
+	}
+	// The typed input loses the distinction between null and an absent key.
+	args, err := toolArguments(call)
+	if err != nil {
+		return nil, service.CompactionSummariesResult{}, err
+	}
+	if _, ok := args["session_id"]; ok {
+		for _, name := range []string{"include_automated", "include_one_shot", "include_children", "exclude_labels", "latest_only", "max_bytes"} {
+			if _, present := args[name]; present {
+				return nil, service.CompactionSummariesResult{}, fmt.Errorf("%s requires active_since", name)
+			}
+		}
+	}
+	if in.SessionID != "" {
 		detail, err := t.resolveSession(ctx, in.SessionID)
 		if err != nil {
 			return nil, service.CompactionSummariesResult{}, err
 		}
-		in.SessionID = detail.ID
+		req.SessionID = detail.ID
 	}
-	out, err := service.CompactionSummaries(ctx, t.svc, service.CompactionSummariesRequest{SessionID: in.SessionID, ActiveSince: in.ActiveSince, Cursor: in.Cursor, Limit: int(min(in.Limit, service.MaxCompactionSessionLimit))})
+	out, err := service.CompactionSummaries(ctx, t.svc, req)
 	return nil, out, err
 }

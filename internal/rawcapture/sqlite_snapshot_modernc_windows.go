@@ -3,6 +3,7 @@ package rawcapture
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -13,18 +14,18 @@ import (
 func sqliteSnapshotModerncConnectionIdentity(
 	tls *libc.TLS, database, name uintptr,
 ) (string, error) {
-	argumentSize := int(unsafe.Sizeof(uintptr(0)))
-	argument := tls.Alloc(argumentSize)
-	defer tls.Free(argumentSize)
-	*(*uintptr)(unsafe.Pointer(argument)) = 0
+	// SQLite receives the output address as a uintptr for this synchronous call.
+	var file windows.Handle
+	var pinner runtime.Pinner
+	pinner.Pin(&file)
+	defer pinner.Unpin()
 	result := sqlite3.Xsqlite3_file_control(
 		tls, database, name,
-		int32(sqlite3.SQLITE_FCNTL_WIN32_GET_HANDLE), argument,
+		int32(sqlite3.SQLITE_FCNTL_WIN32_GET_HANDLE), uintptr(unsafe.Pointer(&file)),
 	)
 	if result != sqlite3.SQLITE_OK {
 		return "", fmt.Errorf("rawcapture: inspect SQLite source identity: result %d", result)
 	}
-	file := windows.Handle(*(*uintptr)(unsafe.Pointer(argument)))
 	if file == 0 || file == windows.InvalidHandle {
 		return "", errors.New("rawcapture: SQLite source has no open file")
 	}

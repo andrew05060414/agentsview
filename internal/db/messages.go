@@ -22,6 +22,13 @@ import (
 
 var claudeHookSubtypeSQL = "('" + strings.Join(parser.ClaudeHookSubtypes(), "', '") + "')"
 
+// CountsAsPromptSQL excludes tool results and harness deliveries from the
+// messages Activity counts as typed. subtypeColumn is a trusted SQL column
+// reference, optionally qualified.
+func CountsAsPromptSQL(subtypeColumn string) string {
+	return subtypeColumn + " NOT IN ('tool_result', '" + parser.SourceSubtypeHarnessMessage + "')"
+}
+
 // ExcludeClaudeHooksSQL excludes imported hooks while retaining other system rows.
 // subtypeColumn is a trusted SQL column reference, optionally qualified.
 func ExcludeClaudeHooksSQL(subtypeColumn string) string {
@@ -1955,9 +1962,6 @@ func (db *DB) writeSessionIncremental(ctx context.Context,
 	if err := db.checkArchiveSessionProvenanceTx(ctx, tx, SessionBatchWrite{Session: Session{ID: sessionID}}); err != nil {
 		return false, err
 	}
-	if err := promoteIncrementalRepositoryTouches(contextTransaction{ctx, tx}, sessionID, rawMessages); err != nil {
-		return false, err
-	}
 
 	var replaced *messageRangeTotals
 	var pendingRecallRevocations recallEvidenceRevocationEvents
@@ -2829,6 +2833,7 @@ func sessionAutomationStateTx(
 	var (
 		firstMessage     sql.NullString
 		firstUserMessage sql.NullString
+		firstUserSubtype sql.NullString
 		userMsgCount     int
 		sessionKind      string
 		entrypoint       string
@@ -2840,25 +2845,27 @@ func sessionAutomationStateTx(
 			s.first_message,
 			s.user_message_count,
 			s.is_automated,
-			(
-				SELECT m.content
-				FROM messages m
-				WHERE m.session_id = s.id
-				  AND m.role = 'user'
-				  AND m.source_subtype <> 'tool_result'
-				  AND m.is_system = 0
-				  AND TRIM(m.content) <> ''
-				ORDER BY m.ordinal
-				LIMIT 1
-			) AS first_user_message
+			first_user.content,
+			first_user.source_subtype
 		FROM sessions s
+		LEFT JOIN messages first_user ON first_user.id = (
+			SELECT m.id
+			FROM messages m
+			WHERE m.session_id = s.id
+			  AND m.role = 'user'
+			  AND m.source_subtype <> 'tool_result'
+			  AND m.is_system = 0
+			  AND TRIM(m.content) <> ''
+			ORDER BY m.ordinal
+			LIMIT 1
+		)
 		WHERE s.id = ?`,
 		sessionID,
 	).Scan(
 		&sessionKind,
 		&entrypoint,
 		&firstMessage, &userMsgCount,
-		&rowAutomated, &firstUserMessage,
+		&rowAutomated, &firstUserMessage, &firstUserSubtype,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, false, false, nil
@@ -2871,7 +2878,10 @@ func sessionAutomationStateTx(
 	}
 
 	want = IsAutomatedSessionMetadata(sessionKind, entrypoint) ||
-		isAutomatedFromTextCandidates(userMsgCount, firstUserMessage, firstMessage)
+		IsAutomatedFromTextCandidates(
+			userMsgCount, firstUserMessage, firstMessage,
+			firstUserSubtype.String == parser.SourceSubtypeAcceptedPlan,
+		)
 	return want, rowAutomated, true, nil
 }
 

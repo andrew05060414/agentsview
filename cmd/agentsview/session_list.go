@@ -29,6 +29,7 @@ const machineFilterHelp = "Exact machine IDs or aliases (comma-separated), or on
 func newSessionListCommand() *cobra.Command {
 	var (
 		project, excludeProject, machine, account, agent string
+		branch                                           string
 		date, dateFrom, dateTo, activeSince              string
 		since                                            string
 		minMessages, maxMessages                         int
@@ -67,11 +68,17 @@ func newSessionListCommand() *cobra.Command {
 			}
 			activeSince = resolvedActiveSince
 
+			gitBranch, err := branchFilterToken(project, branch)
+			if err != nil {
+				return err
+			}
+
 			f := service.ListFilter{
 				Project:            project,
 				ExcludeProject:     excludeProject,
 				Machine:            machine,
 				Account:            account,
+				GitBranch:          gitBranch,
 				Agent:              agent,
 				Date:               date,
 				DateFrom:           dateFrom,
@@ -187,6 +194,8 @@ func newSessionListCommand() *cobra.Command {
 	flags.StringVar(&account, "account", "", "Filter by web account ID or alias")
 	flags.StringVar(&machine, "machine", "",
 		machineFilterHelp)
+	flags.StringVar(&branch, "branch", "",
+		"Filter by git branch name (requires --project)")
 	flags.StringVar(&agent, "agent", "",
 		"Filter by agent (claude, codex, cursor, ...)")
 	flags.StringVar(&date, "date", "",

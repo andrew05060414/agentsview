@@ -39,7 +39,7 @@ var errHTTPNotImplemented = errors.New("http: not implemented")
 // notImplementedBodyError wraps errHTTPNotImplemented with the 501 response's
 // error message, so callers that need cause-specific detail — e.g.
 // SearchContent's "index is building: N% complete" or "index is stale ...
-// --full-rebuild" remediation — can recover it instead of seeing only the
+// index embeddings build" remediation — can recover it instead of seeing only the
 // bare sentinel. errors.Is(err, errHTTPNotImplemented) still holds for every
 // caller that only cares about the status.
 type notImplementedBodyError struct {
@@ -377,7 +377,7 @@ func (b *httpBackend) List(
 		if err := b.requireAPIVersion(ctx, service.SessionModelFilterAPIVersion, "the session model filter"); err != nil {
 			return nil, err
 		}
-	} else if len(f.Labels) > 0 || f.PR != "" {
+	} else if f.RequireLabels || len(f.Labels) > 0 || f.PR != "" {
 		if err := b.requireAPIVersion(ctx, service.SessionAnnotationsAPIVersion, "session labels, parent links, or their filters"); err != nil {
 			return nil, err
 		}
@@ -717,16 +717,19 @@ func (b *httpBackend) Sync(
 		return nil, err
 	}
 	detail := response.JSON200
-	if response.StatusCode == http.StatusNotImplemented {
-		return nil, fmt.Errorf("sync: daemon at %s: %w", b.baseURL, db.ErrReadOnly)
-	}
 	if err := serviceResponseError(response.HTTPResponse, response.Body, err); err != nil {
+		if response.StatusCode == http.StatusNotImplemented || response.StatusCode == http.StatusForbidden {
+			return nil, fmt.Errorf("%w: %w", db.ErrReadOnly, err)
+		}
 		if response.StatusCode == http.StatusConflict {
 			var body struct {
 				Code string `json:"code"`
 			}
 			if json.Unmarshal(response.Body, &body) == nil && body.Code == service.SessionRefreshNotStartedCode {
 				return nil, &sessionRefreshNotStartedError{err}
+			}
+			if body.Code == service.SessionNotFoundCode {
+				return nil, fmt.Errorf("%w: %w", service.ErrSessionNotFound, err)
 			}
 		}
 		return nil, err
@@ -1055,8 +1058,8 @@ func (b *httpBackend) SearchContent(
 // wrapSemanticUnavailable turns a search/content 501 response's error
 // message into an error wrapping ErrSemanticUnavailable, preserving
 // whatever cause-specific remediation text the server attached (e.g. "index
-// is building: N% complete" or "... run 'agentsview embeddings build
-// --full-rebuild'") instead of discarding it for the bare sentinel.
+// is building: N% complete" or "... run 'agentsview index embeddings
+// build'") instead of discarding it for the bare sentinel.
 // errors.Is(result, ErrSemanticUnavailable) always holds. When message is
 // empty or is exactly the sentinel's own text (no extra cause), the bare
 // sentinel is returned rather than duplicating it.
@@ -1093,6 +1096,12 @@ func wrapSemanticTransient(message string) error {
 func (b *httpBackend) UsageSummary(
 	ctx context.Context, req service.UsageRequest,
 ) (*service.UsageSummaryResult, error) {
+	// An older server would ignore the request and return empty branch totals.
+	if req.BranchBreakdowns != nil && *req.BranchBreakdowns {
+		if err := b.requireAPIVersion(ctx, service.UsageBranchBreakdownsAPIVersion, "usage totals by branch"); err != nil {
+			return nil, err
+		}
+	}
 	q := &apiclient.GetAPIV1UsageSummaryQuery{}
 	if req.GroupModels {
 		q.GroupModels = new(true)
@@ -1125,6 +1134,9 @@ func (b *httpBackend) UsageSummary(
 	}
 	if req.GitBranch != "" {
 		q.GitBranch = new(req.GitBranch)
+	}
+	if req.SelectedGitBranch != "" {
+		q.SelectedGitBranch = new(req.SelectedGitBranch)
 	}
 	if req.ExcludeProject != "" {
 		q.ExcludeProject = new(req.ExcludeProject)
@@ -1163,6 +1175,9 @@ func (b *httpBackend) UsageSummary(
 	if req.Breakdowns != nil {
 		q.Breakdowns = new(*req.Breakdowns)
 	}
+	if req.BranchBreakdowns != nil {
+		q.BranchBreakdowns = new(*req.BranchBreakdowns)
+	}
 	if req.SessionCounts != nil {
 		q.SessionCounts = new(*req.SessionCounts)
 	}
@@ -1197,6 +1212,7 @@ func (b *httpBackend) UsageSummary(
 		Pricing: wire.Pricing, Projects: wire.Projects, From: wire.From, To: wire.To,
 		Totals: wire.Totals, Daily: wire.Daily, ProjectTotals: wire.ProjectTotals,
 		ModelTotals: wire.ModelTotals, AgentTotals: wire.AgentTotals,
+		BranchTotals:  wire.BranchTotals,
 		SessionCounts: wire.SessionCounts, CacheStats: wire.CacheStats,
 		UnsupportedUsage: wire.UnsupportedUsage,
 		ModelAliases:     wire.ModelAliases,
@@ -1328,6 +1344,9 @@ func (b *httpBackend) UsagePairwiseComparison(
 	}
 	if req.GitBranch != "" {
 		q.GitBranch = new(req.GitBranch)
+	}
+	if req.SelectedGitBranch != "" {
+		q.SelectedGitBranch = new(req.SelectedGitBranch)
 	}
 	if req.ExcludeProject != "" {
 		q.ExcludeProject = new(req.ExcludeProject)

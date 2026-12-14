@@ -236,7 +236,7 @@ func rawJSONContentRevision(structure any) (string, error) {
 
 var (
 	rawSessionType         = reflect.TypeFor[db.Session]()
-	rawPostV1SessionFields = map[string]bool{"PRLinks": true, "Labels": true, "Account": true}
+	rawPostV1SessionFields = map[string]bool{"PRLinks": true, "Labels": true, "Account": true, "ForkedFromSessionID": true}
 )
 
 func rawCanonicalValue(v reflect.Value, field string) (any, error) {
