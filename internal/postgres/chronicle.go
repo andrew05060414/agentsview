@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"time"
@@ -112,7 +113,7 @@ func (s *Sync) chronicleRoute(ctx context.Context, opts storage.PushOptions, pro
 	if opts.Full || opts.FullVectors || len(opts.FullVectorSessions) > 0 || s.vectorSource != nil {
 		return empty, true, errors.New("chronicle owns this archive; full or vector push requires reconciliation")
 	}
-	r, err := s.pushChronicle(ctx, *state, progress)
+	r, err := s.pushChronicle(ctx, *state, progress, opts.SkipMaintenance)
 	if err != nil && r.SessionsPushed+r.SkippedUnchanged > 0 {
 		err = chronicleProgressError{err}
 	}
@@ -180,7 +181,7 @@ func (s *Sync) initChronicle(ctx context.Context, state db.ChronicleState, marke
 	return s.local.BindChronicleEpoch(ctx, state, epoch)
 }
 
-func (s *Sync) pushChronicle(ctx context.Context, state db.ChronicleState, progress func(storage.PushProgress)) (storage.PushResult, error) {
+func (s *Sync) pushChronicle(ctx context.Context, state db.ChronicleState, progress func(storage.PushProgress), skipMaintenance bool) (storage.PushResult, error) {
 	var r storage.PushResult
 	if progress != nil {
 		progress(storage.PushProgress{Phase: "preparing"})
@@ -220,13 +221,17 @@ func (s *Sync) pushChronicle(ctx context.Context, state db.ChronicleState, progr
 		return r, err
 	}
 	done := 0
+	var previousHigh int64
 	var firstErr error
 	var races chronicleRaces
 	for turn := 0; ; turn++ {
 		if err = ctx.Err(); err != nil {
 			return r, err
 		}
-		entries, e := s.chroniclePage(ctx, turn)
+		entries, e := s.chroniclePage(ctx, turn, previousHigh)
+		for _, q := range entries {
+			previousHigh = max(previousHigh, q.Seq)
+		}
 		if e != nil {
 			return r, e
 		}
@@ -300,21 +305,35 @@ func (s *Sync) pushChronicle(ctx context.Context, state db.ChronicleState, progr
 	} else if n != 0 {
 		return r, errors.New("chronicle has outstanding receipts")
 	}
+	if skipMaintenance {
+		return r, nil
+	}
 	return r, s.chronicleMaintenance(ctx, state, marker)
 }
 
-func (s *Sync) chroniclePage(ctx context.Context, turn int) ([]db.ChronicleEntry, error) {
-	if turn%5 == 4 {
-		entries, err := s.local.ChroniclePending(ctx, "baseline", 16)
-		if err != nil || len(entries) != 0 {
-			return entries, err
+// Only one writer seals a session. Re-evaluate priority after every
+// transaction, including during initial backfill and catch-up.
+func (s *Sync) chroniclePage(ctx context.Context, turn int, previousHigh int64) ([]db.ChronicleEntry, error) {
+	live, err := s.local.ChronicleLivePage(ctx, 16, true)
+	if err != nil {
+		return nil, err
+	}
+	if len(live) == 0 {
+		return s.local.ChroniclePending(ctx, "baseline", 4)
+	}
+	// Keep first visibility independent of the cost of replaying a large
+	// backlog. Serve older work too when live changes arrive continuously.
+	if len(live) > 2 && (turn == 0 || live[0].Seq > previousHigh && turn%2 == 1) {
+		live = live[:2]
+	}
+	if turn%8 == 7 {
+		old, err := s.local.ChroniclePending(ctx, "baseline", 1)
+		if err != nil {
+			return nil, err
 		}
+		live = append(live, old...)
 	}
-	entries, err := s.local.ChronicleLivePage(ctx, 32, turn%5 == 1 || turn%5 == 3)
-	if err != nil || len(entries) != 0 || turn%5 == 4 {
-		return entries, err
-	}
-	return s.local.ChroniclePending(ctx, "baseline", 16)
+	return live, nil
 }
 
 type chronicleRaces struct {
@@ -472,9 +491,11 @@ prepare:
 		}
 		b.entries = append(b.entries, q)
 	}
+	prepared := time.Now()
 	if err := s.local.SealChronicle(ctx, state, b.entries); err != nil {
 		return r, 0, err
 	}
+	sealed := time.Now()
 	s.chronicleBatch = b
 	defer func() { s.chronicleBatch = nil }()
 	var pushed []db.Session
@@ -490,8 +511,10 @@ prepare:
 			return r, 0, err
 		}
 	}
+	committed := time.Now()
 	if err := s.local.AckChronicle(ctx, state, b.entries); err != nil {
 		return r, 0, err
 	}
+	log.Printf("chronicle delivery lane=%s sessions=%d messages=%d prepare_ms=%d seal_ms=%d remote_ms=%d ack_ms=%d", b.entries[0].Lane, len(b.entries), r.messages, prepared.Sub(started).Milliseconds(), sealed.Sub(prepared).Milliseconds(), committed.Sub(sealed).Milliseconds(), time.Since(committed).Milliseconds())
 	return r, len(b.entries), nil
 }

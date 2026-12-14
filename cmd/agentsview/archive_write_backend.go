@@ -556,6 +556,9 @@ func (b daemonArchiveWriteBackend) ReplicaPushWatch(
 					return storage.PushResult{}, storage.PushNotStartedError{Err: err}
 				}
 				defer cleanup()
+				if !full && ready && (reason == reasonArchiveChange || reason == reasonChange) {
+					pctx = context.WithValue(pctx, journalWakeKey{}, true)
+				}
 				return writer.ReplicaPush(
 					pctx, backend, target, pushCfg, projects, exclude,
 				)

@@ -206,6 +206,39 @@ func TestChroniclePriorityAndCheckpoint(t *testing.T) {
 	require.Equal(t, "active,new", chronicleRead(t, s.pg, "recent"))
 }
 
+func TestChroniclePageAlwaysChecksLiveBeforeBaseline(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	local := testDB(t)
+	chronicleSave(t, local, "old", "archive")
+	s := chronicleTestSync(t, local, testPGSchemaURL(t, pgPushTestSchema))
+	_, err := local.StartChronicle(ctx, s.targetFingerprint)
+	require.NoError(t, err)
+	chronicleSave(t, local, "recent", "live")
+	page, err := s.chroniclePage(ctx, 4, 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, page)
+	require.Equal(t, "recent", page[0].ID)
+	page, err = s.chroniclePage(ctx, 7, 0)
+	require.NoError(t, err)
+	require.Len(t, page, 2)
+	require.Equal(t, "recent", page[0].ID)
+	require.Equal(t, "old", page[1].ID)
+	_, err = s.PushWithOptions(ctx, storage.PushOptions{SkipMaintenance: true}, nil)
+	require.NoError(t, err)
+	state, err := local.ChronicleState(ctx)
+	require.NoError(t, err)
+	key := "chronicle_maintenance_v1:" + state.Generation
+	stamp, err := s.effectiveSyncState().GetSyncState(ctx, key)
+	require.NoError(t, err)
+	require.Empty(t, stamp)
+	_, err = s.Push(ctx, false, nil)
+	require.NoError(t, err)
+	stamp, err = s.effectiveSyncState().GetSyncState(ctx, key)
+	require.NoError(t, err)
+	require.NotEmpty(t, stamp)
+}
+
 func TestChronicleRefusesAmbiguousReplay(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS chronicle_outbox (
 );
 CREATE INDEX IF NOT EXISTS chronicle_by_session ON chronicle_outbox(session_id,source_seq);
 CREATE INDEX IF NOT EXISTS chronicle_by_lane ON chronicle_outbox(lane,source_seq);
+-- The daemon's one-second journal wake probe filters ready live rows before
+-- checking per-session ordering. Keep that probe bounded during backfill.
+CREATE INDEX IF NOT EXISTS chronicle_live_wake ON chronicle_outbox(lane,retry_at,source_seq,session_id);
 CREATE TABLE IF NOT EXISTS chronicle_versions (
     session_id TEXT PRIMARY KEY,
     source_seq INTEGER NOT NULL,

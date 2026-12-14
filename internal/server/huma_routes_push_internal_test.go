@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -1358,9 +1359,80 @@ func TestChronicleJournalDoesNotWaitForBackgroundPricing(t *testing.T) {
 		recorder := httptest.NewRecorder()
 		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/push/pg", nil)
 		request.Header.Set("Accept", "text/event-stream")
+		if noSourceSync {
+			request.Header.Set("X-Agentsview-Archive-Watch", "live")
+		}
 		stream.Body(humago.NewContext(&huma.Operation{}, request, recorder))
 		require.NotContains(t, recorder.Body.String(), "event: error")
 	}
 	require.Len(t, got, 2)
 	require.Zero(t, prices)
+	require.False(t, got[0].SkipMaintenance)
+	require.True(t, got[1].SkipMaintenance)
+}
+
+func TestChronicleWakeWithoutBroadcast(t *testing.T) {
+	f := newSyncRouteFixture(t)
+	ctx := t.Context()
+	_, err := f.db.StartChronicle(ctx, "target")
+	require.NoError(t, err)
+	now := time.Now()
+	var w journalWake
+	require.False(t, w.due(ctx, f.db, now))
+	add := func(id string) {
+		require.NoError(t, f.db.Update(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, "INSERT INTO chronicle_enqueue VALUES(?,'1','upsert')", id)
+			return err
+		}))
+	}
+	add("active")
+	require.True(t, w.due(ctx, f.db, now))
+	require.False(t, w.due(ctx, f.db, now.Add(time.Second)))
+	require.True(t, w.due(ctx, f.db, now.Add(6*time.Second)))
+	add("active")
+	require.True(t, w.due(ctx, f.db, now.Add(7*time.Second)))
+	require.NoError(t, f.db.Update(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "UPDATE chronicle_outbox SET digest='sealed'")
+		return err
+	}))
+	add("active")
+	require.False(t, w.due(ctx, f.db, now.Add(8*time.Second)))
+	add("independent")
+	require.NoError(t, f.db.Update(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<20) INSERT INTO chronicle_outbox(session_id,revision,op,retry_at) SELECT 'held-'||x,'1','upsert',unixepoch()+600 FROM n")
+		return err
+	}))
+	require.True(t, w.due(ctx, f.db, now.Add(9*time.Second)))
+}
+
+type countedJournalPusher struct {
+	failingPusher
+	closed int
+}
+
+func (p *countedJournalPusher) Close() error { p.closed++; return nil }
+
+func TestChronicleWarmConnectionBoundaries(t *testing.T) {
+	var slot journalPusherSlot
+	key := journalTarget{scope: "a", aliases: map[string]string{"one": "first"}}
+	a := new(countedJournalPusher)
+	slot.put(key, a)
+	require.Same(t, a, slot.take(key))
+	require.Nil(t, slot.take(key))
+	slot.put(key, a)
+	key.aliases["one"] = "second"
+	require.Nil(t, slot.take(key))
+	require.Equal(t, 1, a.closed)
+	b := new(countedJournalPusher)
+	slot.put(key, b)
+	key.target.Schema = "new"
+	require.Nil(t, slot.take(key))
+	require.Equal(t, 1, b.closed)
+	c := new(countedJournalPusher)
+	slot.put(key, c)
+	slot.close()
+	require.Equal(t, 1, c.closed)
+	d := new(countedJournalPusher)
+	slot.put(key, d)
+	require.Equal(t, 1, d.closed)
 }
