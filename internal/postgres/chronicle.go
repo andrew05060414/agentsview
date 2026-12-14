@@ -321,17 +321,18 @@ func (s *Sync) chroniclePage(ctx context.Context, turn int, previousHigh int64) 
 	if len(live) == 0 {
 		return s.local.ChroniclePending(ctx, "baseline", 4)
 	}
+	// Reserve a single standalone transaction. An item appended to a
+	// live page may never fit its preparation time or byte budget.
+	if turn%8 == 7 {
+		old, err := s.local.ChroniclePending(ctx, "baseline", 1)
+		if err != nil || len(old) != 0 {
+			return old, err
+		}
+	}
 	// Keep first visibility independent of the cost of replaying a large
 	// backlog. Serve older work too when live changes arrive continuously.
 	if len(live) > 2 && (turn == 0 || live[0].Seq > previousHigh && turn%2 == 1) {
 		live = live[:2]
-	}
-	if turn%8 == 7 {
-		old, err := s.local.ChroniclePending(ctx, "baseline", 1)
-		if err != nil {
-			return nil, err
-		}
-		live = append(live, old...)
 	}
 	return live, nil
 }

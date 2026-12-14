@@ -1665,7 +1665,7 @@ func (s *Sync) pushBatchAttempt(
 	comparisons := (*pushMessageComparison)(nil)
 	if preloadComparisons && len(sessionIDs) > 0 {
 		comparisonsBatch, err := readPushSessionMessageComparisonsWithConn(
-			ctx, conn, tx, sessionIDs, true,
+			ctx, conn, tx, sessionIDs, true, s.chronicleBatch != nil,
 		)
 		if err != nil {
 			_ = tx.Rollback()
@@ -3597,6 +3597,15 @@ func (s *Sync) pushSnapshotMessages(ctx context.Context, tx *sql.Tx, snapshot *d
 		usageChanged, err = replaceUsageEvents(ctx, tx, snapshot, sessionID)
 		if err != nil {
 			return 0, false, err
+		}
+	}
+	// A small early correction should not rebuild thousands of unchanged
+	// tool results and their search indexes. Preserve the established
+	// suffix path for pins, full copies, dense changes and truncations.
+	if s.chronicleBatch != nil && !rewriteTranscripts && len(savedPins) == 0 && len(snapshot.Messages) >= 32 {
+		if delta, ok := comparisons.journalDelta(snapshot, boundary); ok {
+			count, err = writeJournalDelta(ctx, tx, sessionID, delta)
+			return count, err == nil, err
 		}
 	}
 	count, changed, err = s.copySessionMessages(ctx, tx, sessionID, snapshot, boundary)
