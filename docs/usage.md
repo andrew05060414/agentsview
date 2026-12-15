@@ -80,8 +80,11 @@ or worktrees count once, and each commit counts once across their branches.
 
 To include opened and merged pull request totals:
 
-1. Configure GitHub in **Settings**.
-2. Choose **Include pull requests**.
+- With no GitHub token yet, choose **Add GitHub token** in the **Outcomes**
+  panel and save a token. The panel starts loading pull request totals right
+  away.
+- With a token already added, in the panel or in **Settings**, choose **Include
+  pull requests**.
 
 AgentsView then requests GitHub data for each repository, which can take
 minutes. A **Not counted** list names any repository operations that failed, so
@@ -365,8 +368,9 @@ Each session item shows:
   [Session status indicator](#session-status-indicator) for the full state set.
 - **Session name.** The name you gave the session in AgentsView comes first. If
   there is none, AgentsView uses the agent's own title for it, and if there is
-  no title, the first message. As of 0.33.0, labels are no longer hard-truncated
-  at 50 characters and instead clip to fit the sidebar width.
+  no title, the first message. Titles render as one line of inline Markdown
+  (with inline code, emphasis, and skill/command chips) and clip to fit the
+  sidebar width.
 - **Agent-provided session names.** AgentsView shows the title each agent keeps
   for a session. When an agent records both a name you chose (for example, with
   `/rename`) and a title it generated, your name wins. Agents with titles:
@@ -384,8 +388,9 @@ Each session item shows:
   names, and keeping titles out of the first message are included in 0.45.0.
 - **Star button.** Click the star icon or press `s` to star a session. Starred
   sessions are stored in the SQLite database so they survive server restarts.
-- **Agent tag.** The agent name on the right side, tinted with the agent's
-  accent color.
+- **Agent logo.** Each row shows the agent's brand logo (or a letter tile when
+  the agent has no logo). Collapsed groups show up to three agent logos and a
+  `+N` tile for the rest.
 - **Machine label.** In shared multi-host deployments using
   [PostgreSQL sync](/docs/pg-sync/), sessions from other machines show a machine
   name tag.
@@ -583,6 +588,12 @@ To open a session directly without changing your sidebar filters:
 
 If the UUID matches more than one session, use its full ID with the provider
 prefix, such as `codex:550e8400-e29b-41d4-a716-446655440000`.
+
+On the machine that runs T3 Code, you can also paste a T3 Code thread link or
+thread ID. AgentsView reads T3 Code's `statev2.sqlite` and opens the session
+that ran in that thread, or the latest one when a delegated thread was resumed.
+A `/sessions/` URL accepts a bare thread ID, or a link percent-encoded as one
+path segment.
 
 ![Open a session by ID or UUID](/docs/assets/generated/screenshots/open-session.png)
 
@@ -785,7 +796,8 @@ timestamps.
 
 Consecutive tool-only assistant messages collapse into compact "N tool calls"
 sections with a gear icon and timestamp. Click a group to expand its individual
-tool blocks.
+tool blocks. Long runs show the first 8 calls with buttons to **show 8 more**,
+**show all**, or **show fewer**; in-session find still searches hidden calls.
 
 ![Tool call groups](/docs/assets/generated/screenshots/tool-groups.png)
 
@@ -1202,8 +1214,8 @@ Select a session and open **Resume** in the detail header. For supported local
 agents, you can launch the configured terminal, use the default terminal, or
 copy the exact resume command. Cursor resume resolves the original workspace
 path and passes it as `--workspace` to `cursor agent --resume`. From the same
-menu, you can copy the session directory and open it in detected editors or file
-browsers.
+menu, you can copy the session directory and open it in detected editors, file
+browsers, or Windows Terminal.
 
 Pi sessions use `pi --session` with the transcript path when available, or the
 native session ID. For Pi, **Copy command** includes the working directory so

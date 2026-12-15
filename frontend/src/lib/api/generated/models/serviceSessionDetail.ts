@@ -8,6 +8,7 @@ import type { ParserPRLink } from "./parserPRLink.ts";
 import type { ServiceSessionDetailHealthPenalties } from "./serviceSessionDetailHealthPenalties.ts";
 
 export interface ServiceSessionDetail {
+  account?: string;
   agent: string;
   agent_label?: string;
   capture_coverage?: DbCaptureCoverageView;
@@ -33,6 +34,7 @@ export interface ServiceSessionDetail {
   final_failure_streak: number;
   /** @nullable */
   first_message: string | null;
+  forked_from_session_id?: string;
   git_branch?: string;
   group_key?: string;
   has_peak_context_tokens: boolean;

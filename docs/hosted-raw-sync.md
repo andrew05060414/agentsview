@@ -144,7 +144,8 @@ then run these statements as the owner before starting the runtime:
 ```sql
 GRANT USAGE ON SCHEMA hosted_sessions TO hosted_runtime;
 GRANT SELECT ON ALL TABLES IN SCHEMA hosted_sessions TO hosted_runtime;
-GRANT UPDATE (dialogue_text) ON hosted_sessions.messages TO hosted_runtime;
+GRANT UPDATE (dialogue_text, dialogue_is_content)
+  ON hosted_sessions.messages TO hosted_runtime;
 
 GRANT INSERT ON hosted_sessions.raw_device_tokens,
   hosted_sessions.raw_manifest_entries, hosted_sessions.raw_manifest_objects,
@@ -190,11 +191,11 @@ GRANT USAGE ON SEQUENCE hosted_sessions.raw_ingest_jobs_id_seq,
 
 For an existing deployment, run
 `agentsview replica pg hosted-provision provision` first, then apply the
-`raw_message_dialogue`, `UPDATE (dialogue_text)`, and pricing grants above as
-the owner. `ON ALL TABLES` grants cover only tables that existed when they ran,
-and the runtime fails startup until provisioning and the required raw sync
-grants are complete. The pricing grants are optional; they enable automatic
-price refresh.
+`raw_message_dialogue`, `UPDATE (dialogue_text, dialogue_is_content)`, and
+pricing grants above as the owner. `ON ALL TABLES` grants cover only tables that
+existed when they ran, and the runtime fails startup until provisioning and the
+required raw sync grants are complete. The pricing grants are optional; they
+enable automatic price refresh.
 
 Hosted servers refresh prices at startup and daily. The runtime role needs the
 pricing grants above to save them. Without those grants, the server logs the
@@ -1097,19 +1098,47 @@ browsers keep using the normal viewer listener.
 Create private key and replay files in an isolated operator-owned directory:
 
 ```sh
+mkdir -m 700 /srv/agentsview-signing
 agentsview signing keygen /srv/agentsview-signing/device-signing.key
 agentsview signing init-replay /srv/agentsview-signing/request-replay.db
 ```
 
 These commands create new files exclusively. They never overwrite a key or
 replay database and never print the key. A key contains 64 random bytes encoded
-as base64. Key and policy files must be private regular files. Unix-like systems
-reject group and other access, and macOS also rejects extended ACL grants to
-anyone other than the current user or root. If a new file inherits an untrusted
-grant, creation fails before writing any key or replay data. Windows applies a
-private ACL when creating the file and accepts grants only for the current user,
-SYSTEM, and built-in Administrators. Do not pass secret values as command
-arguments or place them in ordinary AgentsView configuration.
+as base64.
+
+Key files, the policy file, and the replay database must be private regular
+files:
+
+- Linux and macOS: key and policy files have mode `0600` or `0400`, with no
+  group or other access, and no folder on their path may be writable by others.
+  The replay database must be your own, with mode `0600`.
+- macOS: the files must have no access control list.
+- Linux: files with any access control list are refused, as are network and FUSE
+  filesystems.
+- Windows: the file's permissions must not be inherited from its folder, and may
+  grant access only to you, SYSTEM, and Administrators. The two commands above
+  do this. For a policy or key file you wrote by hand, run both commands; the
+  first removes access granted to other users:
+
+  ```bat
+  icacls policy.json /reset
+  icacls policy.json /inheritance:r /grant:r "%USERNAME%:F"
+  ```
+
+When upgrading an existing deployment, run `chmod go-w` on any folder that holds
+a key or policy file, and on any parent of it, that group or others can write to.
+Also check:
+
+- Key and policy files must be owned by the service user or root, and the replay
+  database by the service user. Folders and symlinks on the way to a key or
+  policy file must be owned by one of the two.
+- On Linux, remove access control lists from these files with `setfacl -b FILE`.
+- On Windows, a key or policy file cannot be a symlink. Run the `icacls` commands
+  above on copied key files, `policy.json`, and a copied replay database.
+
+Do not pass secret values as command arguments or place them in ordinary
+AgentsView configuration.
 
 Supply a private JSON policy file. The neutral example below shows a contributor
 grant; use an enrolled immutable device ID. Always use absolute paths, because

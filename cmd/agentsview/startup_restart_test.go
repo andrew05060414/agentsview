@@ -193,8 +193,8 @@ func TestServeRestartServesSessionsBeforeStartupSync(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 			var seed bytes.Buffer
 			require.NoError(t, runSyncWorkerContext(t.Context(), cfg, syncWorkerRequest{Mode: "startup"}, &seed))
-			require.NotEmpty(t, db.ScopedDataVersionProviders(scopedUpgradeFixtureVersion, db.CurrentDataVersion()),
-				"fixture must exercise a scoped parser upgrade")
+			require.Contains(t, db.ScopedDataVersionProviders(scopedUpgradeFixtureVersion, db.CurrentDataVersion()),
+				parser.AgentClaude, "fixture must exercise a scoped upgrade that reparses Claude")
 			conn, err := sql.Open("sqlite3", cfg.DBPath)
 			require.NoError(t, err)
 			_, err = conn.ExecContext(t.Context(), `UPDATE messages SET content='old transcript' WHERE session_id IN (SELECT id FROM sessions WHERE agent='claude') AND content LIKE 'visible-seed-%'`)
@@ -421,6 +421,8 @@ func TestServeResumesPendingStartupWithoutWorker(t *testing.T) {
 			isolateServeTestHome(t)
 			var cfg config.Config
 			var opts serveOptions
+			releaseWatchers := func() {}
+			defer func() { releaseWatchers() }()
 			var targetEntered <-chan struct{}
 			var releaseTarget func()
 			if tc.firstImport {
@@ -459,6 +461,15 @@ func TestServeResumesPendingStartupWithoutWorker(t *testing.T) {
 					liveEntered:     entered,
 					liveRelease:     release,
 				}}
+				// Keep the watcher from importing the fixture before startup does.
+				watchersRelease := make(chan struct{})
+				releaseWatchers = sync.OnceFunc(func() { close(watchersRelease) })
+				opts.configureIngestion = func(d *daemonIngestion) {
+					d.startWatchersFn = func(c config.Config) *ingestionWatchers {
+						<-watchersRelease
+						return d.startWatchers(c)
+					}
+				}
 			}
 			launched := make(chan struct{}, 1)
 			restore := stubLaunchSyncWorker(t, func(context.Context, config.Config, syncWorkerRequest, func(workerLine)) (workerResult, error) {
@@ -493,6 +504,7 @@ func TestServeResumesPendingStartupWithoutWorker(t *testing.T) {
 				}
 				require.NoError(t, scanner.Err())
 				assert.True(t, found, "in-process startup should emit sync progress")
+				releaseWatchers()
 			}
 			require.Eventually(t, func() bool {
 				return strings.Contains(restartGet(t, base+"/api/v1/sync/status"), `"startup_pending":false`)

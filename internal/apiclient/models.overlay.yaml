@@ -126,6 +126,12 @@ actions:
       x-go-type-import:
         path: go.kenn.io/agentsview/internal/service
         name: service
+  - target: $.components.schemas.ServiceProjectResolution
+    update:
+      x-go-type: service.ProjectResolution
+      x-go-type-import:
+        path: go.kenn.io/agentsview/internal/service
+        name: service
   - target: $.components.schemas.ServiceRecallQueryResult
     update:
       x-go-type: service.RecallQueryResult
@@ -183,6 +189,12 @@ actions:
   - target: $.components.schemas.AgentTotal
     update:
       x-go-type: service.AgentTotal
+      x-go-type-import:
+        path: go.kenn.io/agentsview/internal/service
+        name: service
+  - target: $.components.schemas.BranchTotal
+    update:
+      x-go-type: service.BranchTotal
       x-go-type-import:
         path: go.kenn.io/agentsview/internal/service
         name: service

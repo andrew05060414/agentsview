@@ -40,9 +40,11 @@ func sqliteSnapshotConnectionIdentity(connection *sql.Conn) (string, error) {
 		if database == 0 || tls == nil {
 			return errors.New("rawcapture: SQLite source driver has no open database")
 		}
-		name := tls.Alloc(5)
-		defer tls.Free(5)
-		copy(unsafe.Slice((*byte)(unsafe.Pointer(name)), 5), "main\x00")
+		name, err := libc.CString("main")
+		if err != nil {
+			return fmt.Errorf("rawcapture: allocate SQLite database name: %w", err)
+		}
+		defer libc.Xfree(nil, name)
 		var identityErr error
 		identity, identityErr = sqliteSnapshotModerncConnectionIdentity(
 			tls, database, name,

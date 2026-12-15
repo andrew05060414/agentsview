@@ -12,11 +12,15 @@ export type GetApiV1SessionsSidebarIndexParams = {
    */
   exclude_project?: string;
   /**
+   * Web account ID or alias
+   */
+  account?: string;
+  /**
    * Exact machine ID or alias, comma-separated IDs or aliases, or a unique whole display label (case-sensitive). Blank means all machines; unknown or ambiguous values return HTTP 400.
    */
   machine?: string;
   /**
-   * Filter by git branch; opaque (project, branch) tokens from the /branches endpoint
+   * Filter by branch name; multiple names use the branch list separator, and legacy project-qualified values remain accepted
    */
   git_branch?: string;
   /**

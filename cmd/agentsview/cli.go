@@ -29,6 +29,25 @@ const (
 	groupMeta  = "meta"
 )
 
+// projectBranchFilter returns the git_branch filter for --branch. A
+// --project-key already selects one project, so the plain branch name narrows
+// that project to the branch; otherwise --branch needs --project.
+func projectBranchFilter(project, projectKey, branch string) (string, error) {
+	// The service trims the key, so a blank key selects no project.
+	if project == "" && strings.TrimSpace(projectKey) != "" {
+		return branch, nil
+	}
+	return branchFilterToken(project, branch)
+}
+
+func branchFilterToken(project, branch string) (string, error) {
+	tok, err := db.BranchFilterToken(project, branch)
+	if errors.Is(err, db.ErrBranchWithoutProject) {
+		return "", errors.New("--branch requires --project")
+	}
+	return tok, err
+}
+
 type cliExitError struct {
 	code   int
 	err    error
@@ -782,6 +801,7 @@ func newActivityReportCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.Timezone, "timezone", "", "IANA timezone for range bucketing")
 	cmd.Flags().StringVar(&cfg.Bucket, "bucket", "", "Bucket size: 5m, 15m, 1h, 1d, 1w")
 	cmd.Flags().StringVar(&cfg.Project, "project", "", "Filter by project")
+	cmd.Flags().StringVar(&cfg.Branch, "branch", "", "Filter by git branch name (requires --project)")
 	cmd.Flags().StringVar(&cfg.Agent, "agent", "", "Filter by agent name")
 	cmd.Flags().StringVar(&cfg.Machine, "machine", "", machineFilterHelp)
 	registerRemoteReadFlags(cmd, cmd.Flags())

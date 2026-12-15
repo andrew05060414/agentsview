@@ -324,14 +324,28 @@ func (s VectorEmbeddingsServerConfig) FillShape() (batchSize, concurrency int) {
 }
 
 const (
+	defaultModel            = embedlocal.Granite30MModel
 	defaultNomicModel       = "nomic-embed-text"
 	nomicMaxInputChars      = 4000
+	graniteMaxInputChars    = 1500
 	nomicModelContextTokens = 2048
 	nomicQueryPrefix        = "search_query: "
 	nomicDocumentPrefix     = "search_document: "
 	geminiQueryPrefix       = "task: search result | query: "
 	geminiDocumentPrefix    = "title: none | text: "
 )
+
+// BuiltinModel returns the model selected for local discovery.
+func (c VectorEmbeddingsConfig) BuiltinModel() string {
+	if c.Model == "" {
+		return defaultModel
+	}
+	return c.Model
+}
+
+func hasImplicitNomicRecipe(defined func(string) bool) bool {
+	return slices.ContainsFunc([]string{"dimension", "request_dimensions", "max_input_chars", "model_context_tokens", "query_prefix", "document_prefix", "input_suffix"}, defined)
+}
 
 func isNomicModel(model string) bool {
 	return model == defaultNomicModel || model == "nomic-embed-text:latest" || model == "nomic-embed-text:v1.5"
@@ -342,9 +356,9 @@ func hasNomicDefaults(model string) bool {
 }
 
 // ServerNames returns the available server names, including automatic
-// discovery when an untagged Nomic recipe has no configured server table.
+// discovery when a built-in default or untagged Nomic recipe has no server table.
 func (c VectorEmbeddingsConfig) ServerNames() []string {
-	if c.Servers == nil && c.Model == defaultNomicModel {
+	if c.Servers == nil && (c.Model == defaultModel || c.Model == defaultNomicModel) {
 		return []string{"automatic"}
 	}
 	return sortedServerNames(c.Servers)
@@ -371,7 +385,7 @@ func (c VectorEmbeddingsConfig) Server(name string) (string, VectorEmbeddingsSer
 		name = c.ResolvedDefaultServer()
 	}
 	s, ok := c.Servers[name]
-	if !ok && name == "automatic" && c.Servers == nil && c.Model == defaultNomicModel {
+	if !ok && name == "automatic" && c.Servers == nil && (c.Model == defaultModel || c.Model == defaultNomicModel) {
 		return name, normalizedEmbeddingsServers(map[string]VectorEmbeddingsServerConfig{"automatic": {}}, toml.MetaData{})[name], nil
 	}
 	if !ok {
@@ -702,20 +716,25 @@ func (c VectorEmbeddingsConfig) validateServers() error {
 	}
 	local := c.Servers == nil
 	for _, name := range sortedServerNames(c.Servers) {
-		if c.Servers[name].Local && !isNomicModel(c.Model) {
-			return fmt.Errorf("[vector.embeddings.servers.%s] local requires nomic-embed-text; changing models requires rebuilding the index", name)
+		if _, ok := embedlocal.TextInfoFor(c.Model); c.Servers[name].Local && !ok {
+			return fmt.Errorf("[vector.embeddings.servers.%s] local requires a supported built-in model", name)
 		}
 		local = local || c.Servers[name].Local
 		if err := c.Servers[name].validate(name, c.ModelContextTokens); err != nil {
 			return err
 		}
 	}
-	if local {
+	if local && isNomicModel(c.Model) {
 		if c.Dimension > 768 {
 			return fmt.Errorf("[vector.embeddings] dimension must be at most 768 for local %q, got %d", c.Model, c.Dimension)
 		}
 		if c.Dimension < 768 && !c.RequestDimensions {
 			return errors.New("[vector.embeddings] request_dimensions must be true for local Nomic dimensions below 768")
+		}
+	} else if local {
+		info, ok := embedlocal.TextInfoFor(c.Model)
+		if !ok || c.Dimension != info.Dimensions {
+			return fmt.Errorf("[vector.embeddings] dimension must match the built-in model width for local %q; set model = \"nomic-embed-text\" to keep Nomic", c.Model)
 		}
 	}
 	return nil
@@ -788,8 +807,7 @@ func (c VectorEmbedConfig) RunAfterSyncEnabled() bool {
 
 // AutomatedConfig holds user-supplied additions to the
 // automated-session classifier. Parse-only; all semantic
-// normalization (trim, dedupe, length cap, built-in overlap
-// drop) happens inside the db setters.
+// normalization (trim, dedupe, length cap) happens inside the db setters.
 type AutomatedConfig struct {
 	Prefixes     []string `toml:"prefixes" json:"prefixes,omitempty"`
 	Substrings   []string `toml:"substrings" json:"substrings,omitempty"`
@@ -1233,52 +1251,55 @@ type Config struct {
 	ClaudeAI ClaudeAIConfig `json:"-" toml:"-"`
 	// ChatGPT is the [agents.chatgpt] table of saved Projects, read from
 	// config.toml and written by UpdateChatGPT.
-	ChatGPT              ChatGPTConfig               `json:"-" toml:"-"`
-	Host                 string                      `json:"host" toml:"host"`
-	Port                 int                         `json:"port" toml:"port"`
-	ChartPalette         ChartPalette                `json:"chart_palette" toml:"chart_palette"`
-	ZoomLevel            *ZoomLevel                  `json:"zoom_level,omitempty" toml:"zoom_level,omitempty"`
-	DataDir              string                      `json:"data_dir" toml:"data_dir"`
-	DBPath               string                      `json:"-" toml:"-"`
-	PublicURL            string                      `json:"public_url,omitempty" toml:"public_url"`
-	PublicOrigins        []string                    `json:"public_origins,omitempty" toml:"public_origins"`
-	Proxy                ProxyConfig                 `json:"proxy,omitempty" toml:"proxy"`
-	WatchExcludePatterns []string                    `json:"watch_exclude_patterns,omitempty" toml:"watch_exclude_patterns"`
+	ChatGPT ChatGPTConfig `json:"-" toml:"-"`
+	// T3StateDB is the path of T3 Code's state database. Empty turns off
+	// T3 thread lookups.
+	T3StateDB              string                      `json:"-" toml:"-"`
+	Host                   string                      `json:"host" toml:"host"`
+	Port                   int                         `json:"port" toml:"port"`
+	ChartPalette           ChartPalette                `json:"chart_palette" toml:"chart_palette"`
+	ZoomLevel              *ZoomLevel                  `json:"zoom_level,omitempty" toml:"zoom_level,omitempty"`
+	DataDir                string                      `json:"data_dir" toml:"data_dir"`
+	DBPath                 string                      `json:"-" toml:"-"`
+	PublicURL              string                      `json:"public_url,omitempty" toml:"public_url"`
+	PublicOrigins          []string                    `json:"public_origins,omitempty" toml:"public_origins"`
+	Proxy                  ProxyConfig                 `json:"proxy,omitempty" toml:"proxy"`
+	WatchExcludePatterns   []string                    `json:"watch_exclude_patterns,omitempty" toml:"watch_exclude_patterns"`
 	DefaultExcludeProjects []string                    `json:"default_exclude_projects,omitempty" toml:"default_exclude_projects"`
-	DisabledAgents       []parser.AgentType          `json:"disabled_agents,omitempty" toml:"disabled_agents"`
-	CursorSecret         string                      `json:"cursor_secret" toml:"cursor_secret"`
-	CursorAdminAPIKey    string                      `json:"cursor_admin_api_key,omitempty" toml:"cursor_admin_api_key"`
-	CursorAdminEmail     string                      `json:"cursor_admin_email,omitempty" toml:"cursor_admin_email"`
-	CursorAdminUserID    string                      `json:"cursor_admin_user_id,omitempty" toml:"cursor_admin_user_id"`
-	ResolvePushLinks     bool                        `json:"resolve_push_links" toml:"resolve_push_links"`
-	GithubToken          string                      `json:"github_token,omitempty" toml:"github_token"`
-	Terminal             TerminalConfig              `json:"terminal,omitempty" toml:"terminal"`
-	AuthToken            string                      `json:"auth_token,omitempty" toml:"auth_token"`
-	RequireAuth          bool                        `json:"require_auth" toml:"require_auth"`
-	AcceptSessionPush    bool                        `json:"-" toml:"accept_session_push"`
-	NoBrowser            bool                        `json:"no_browser" toml:"no_browser"`
-	DisableUpdateCheck   bool                        `json:"disable_update_check" toml:"disable_update_check"`
-	PersistentDaemon     bool                        `json:"-" toml:"-"`
-	NoSync               bool                        `json:"-" toml:"-"`
-	SkipInitialSync      bool                        `json:"-" toml:"-"`
-	CollectOnNoSync      bool                        `json:"-" toml:"-"`
-	ArchiveContent       ArchiveContent              `json:"archive_content" toml:"archive_content"`
-	PG                   PGConfig                    `json:"pg,omitempty" toml:"pg"`
-	DefaultPG            string                      `json:"default_pg,omitempty" toml:"default_pg"`
-	PGTargets            map[string]PGConfig         `json:"-" toml:"-"`
-	ClickHouse           ClickHouseConfig            `json:"clickhouse,omitempty" toml:"clickhouse"`
-	DefaultClickHouse    string                      `json:"default_clickhouse,omitempty" toml:"default_clickhouse"`
-	ClickHouseTargets    map[string]ClickHouseConfig `json:"-" toml:"-"`
-	Vector               VectorConfig                `json:"vector,omitempty" toml:"vector"`
-	Recall               RecallConfig                `json:"recall,omitempty" toml:"recall"`
-	ImageText            ImageTextConfig             `json:"image_text,omitempty" toml:"image_text"`
-	Integrations         IntegrationsConfig          `json:"integrations,omitempty" toml:"integrations"`
-	Insights             InsightsConfig              `json:"insights,omitempty" toml:"insights"`
-	Kata                 KataConfig                  `json:"-" toml:"kata"`
-	Friction             FrictionConfig              `json:"friction,omitempty" toml:"friction"`
-	Automated            AutomatedConfig             `json:"automated,omitempty" toml:"automated"`
-	Agent                map[string]AgentConfig      `json:"agent,omitempty" toml:"agent"`
-	WriteTimeout         time.Duration               `json:"-" toml:"-"`
+	DisabledAgents         []parser.AgentType          `json:"disabled_agents,omitempty" toml:"disabled_agents"`
+	CursorSecret           string                      `json:"cursor_secret" toml:"cursor_secret"`
+	CursorAdminAPIKey      string                      `json:"cursor_admin_api_key,omitempty" toml:"cursor_admin_api_key"`
+	CursorAdminEmail       string                      `json:"cursor_admin_email,omitempty" toml:"cursor_admin_email"`
+	CursorAdminUserID      string                      `json:"cursor_admin_user_id,omitempty" toml:"cursor_admin_user_id"`
+	ResolvePushLinks       bool                        `json:"resolve_push_links" toml:"resolve_push_links"`
+	GithubToken            string                      `json:"github_token,omitempty" toml:"github_token"`
+	Terminal               TerminalConfig              `json:"terminal,omitempty" toml:"terminal"`
+	AuthToken              string                      `json:"auth_token,omitempty" toml:"auth_token"`
+	RequireAuth            bool                        `json:"require_auth" toml:"require_auth"`
+	AcceptSessionPush      bool                        `json:"-" toml:"accept_session_push"`
+	NoBrowser              bool                        `json:"no_browser" toml:"no_browser"`
+	DisableUpdateCheck     bool                        `json:"disable_update_check" toml:"disable_update_check"`
+	PersistentDaemon       bool                        `json:"-" toml:"-"`
+	NoSync                 bool                        `json:"-" toml:"-"`
+	SkipInitialSync        bool                        `json:"-" toml:"-"`
+	CollectOnNoSync        bool                        `json:"-" toml:"-"`
+	ArchiveContent         ArchiveContent              `json:"archive_content" toml:"archive_content"`
+	PG                     PGConfig                    `json:"pg,omitempty" toml:"pg"`
+	DefaultPG              string                      `json:"default_pg,omitempty" toml:"default_pg"`
+	PGTargets              map[string]PGConfig         `json:"-" toml:"-"`
+	ClickHouse             ClickHouseConfig            `json:"clickhouse,omitempty" toml:"clickhouse"`
+	DefaultClickHouse      string                      `json:"default_clickhouse,omitempty" toml:"default_clickhouse"`
+	ClickHouseTargets      map[string]ClickHouseConfig `json:"-" toml:"-"`
+	Vector                 VectorConfig                `json:"vector,omitempty" toml:"vector"`
+	Recall                 RecallConfig                `json:"recall,omitempty" toml:"recall"`
+	ImageText              ImageTextConfig             `json:"image_text,omitempty" toml:"image_text"`
+	Integrations           IntegrationsConfig          `json:"integrations,omitempty" toml:"integrations"`
+	Insights               InsightsConfig              `json:"insights,omitempty" toml:"insights"`
+	Kata                   KataConfig                  `json:"-" toml:"kata"`
+	Friction               FrictionConfig              `json:"friction,omitempty" toml:"friction"`
+	Automated              AutomatedConfig             `json:"automated,omitempty" toml:"automated"`
+	Agent                  map[string]AgentConfig      `json:"agent,omitempty" toml:"agent"`
+	WriteTimeout           time.Duration               `json:"-" toml:"-"`
 	// InstallationID identifies this data directory independently of its label.
 	InstallationID string `json:"-" toml:"-"`
 	// InstallationCreatedAt is when InstallationID was created, or zero for
@@ -1706,6 +1727,7 @@ func Default() (Config, error) {
 	}
 
 	return Config{
+		T3StateDB:                      T3CodeStateDB(home),
 		Host:                           "127.0.0.1",
 		Port:                           8080,
 		ChartPalette:                   DefaultChartPalette,
@@ -2543,22 +2565,30 @@ func (c *Config) applyConfigTOML(data string) error {
 	if meta.IsDefined("vector", "embeddings", "servers") {
 		c.Vector.Embeddings.Servers = normalizedEmbeddingsServers(file.Vector.Embeddings.Servers, meta)
 	}
-	if c.Vector.Enabled && c.Vector.Embeddings.Model == "" && !meta.IsDefined("vector", "embeddings", "servers") {
-		c.Vector.Embeddings.Model = defaultNomicModel
+	nomic := hasImplicitNomicRecipe(func(key string) bool { return meta.IsDefined("vector", "embeddings", key) })
+	if (c.Vector.Enabled || nomic) && c.Vector.Embeddings.Model == "" && !meta.IsDefined("vector", "embeddings", "servers") {
+		c.Vector.Embeddings.Model = defaultModel
+		if nomic {
+			c.Vector.Embeddings.Model = defaultNomicModel
+		}
+		info, _ := embedlocal.TextInfoFor(c.Vector.Embeddings.Model)
 		if !meta.IsDefined("vector", "embeddings", "dimension") {
-			c.Vector.Embeddings.Dimension = 768
+			c.Vector.Embeddings.Dimension = info.Dimensions
 		}
 		if !meta.IsDefined("vector", "embeddings", "max_input_chars") {
-			c.Vector.Embeddings.MaxInputChars = nomicMaxInputChars
+			c.Vector.Embeddings.MaxInputChars = graniteMaxInputChars
+			if nomic {
+				c.Vector.Embeddings.MaxInputChars = nomicMaxInputChars
+			}
 		}
 		if !meta.IsDefined("vector", "embeddings", "model_context_tokens") {
-			c.Vector.Embeddings.ModelContextTokens = nomicModelContextTokens
+			c.Vector.Embeddings.ModelContextTokens = info.MaxTokens
 		}
 		if !meta.IsDefined("vector", "embeddings", "query_prefix") {
-			c.Vector.Embeddings.QueryPrefix = nomicQueryPrefix
+			c.Vector.Embeddings.QueryPrefix = info.QueryPrefix
 		}
 		if !meta.IsDefined("vector", "embeddings", "document_prefix") {
-			c.Vector.Embeddings.DocumentPrefix = nomicDocumentPrefix
+			c.Vector.Embeddings.DocumentPrefix = info.DocumentPrefix
 		}
 	}
 	if file.Vector.Embed.RunAfterSync != nil {
@@ -4787,7 +4817,8 @@ func (c *Config) vectorEmbeddingsServerCandidate(
 		embeddings, _ := section["embeddings"].(map[string]any)
 		oldModel, _ := embeddings["model"].(string)
 		_, hasServers := embeddings["servers"]
-		preserveDefaultModelConfig := oldModel == "" && !hasServers && model == defaultNomicModel
+		nomic := hasImplicitNomicRecipe(func(key string) bool { _, ok := embeddings[key]; return ok })
+		preserveDefaultModelConfig := oldModel == "" && !hasServers && (model == defaultModel && !nomic || model == defaultNomicModel && nomic)
 		if oldModel == model {
 			servers, _ := embeddings["servers"].(map[string]any)
 			name, _ := embeddings["default_server"].(string)
@@ -4822,6 +4853,14 @@ func (c *Config) vectorEmbeddingsServerCandidate(
 				if oldModel != model {
 					defaults["max_input_chars"] = nomicMaxInputChars
 					defaults["model_context_tokens"] = nomicModelContextTokens
+				}
+			} else if model == defaultModel {
+				info, _ := embedlocal.TextInfoFor(model)
+				defaults["query_prefix"] = info.QueryPrefix
+				defaults["document_prefix"] = info.DocumentPrefix
+				if oldModel != model {
+					defaults["max_input_chars"] = graniteMaxInputChars
+					defaults["model_context_tokens"] = info.MaxTokens
 				}
 			} else if model == "gemini-embedding-2" || model == "gemini-embedding-2-preview" {
 				defaults["query_prefix"] = geminiQueryPrefix

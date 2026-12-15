@@ -30,7 +30,9 @@ func newSessionSearchCommand() *cobra.Command {
 		in, scope                                string
 		excludeSystem, reveal, failed            bool
 		project, excludeProject, agent, tool     string
-		machine, account, date, dateFrom, dateTo string
+		machine, account, branch                 string
+		date, dateFrom, dateTo                   string
+		projectKey                               string
 		activeSince, since                       string
 		includeChildren, includeAutomated        bool
 		includeOneShot                           bool
@@ -73,6 +75,10 @@ func newSessionSearchCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			gitBranch, err := projectBranchFilter(project, projectKey, branch)
+			if err != nil {
+				return err
+			}
 			svc, cleanup, err := resolveSavedReadService(cmd)
 			if err != nil {
 				return err
@@ -89,9 +95,11 @@ func newSessionSearchCommand() *cobra.Command {
 				Tool:              tool,
 				Reveal:            reveal,
 				Project:           project,
+				ProjectKey:        projectKey,
 				ExcludeProject:    excludeProject,
 				Machine:           machine,
 				Account:           account,
+				GitBranch:         gitBranch,
 				Agent:             agent,
 				Date:              date,
 				DateFrom:          dateFrom,
@@ -155,9 +163,11 @@ func newSessionSearchCommand() *cobra.Command {
 		"Search only tool inputs and results of calls with this exact tool name (substring or regex)")
 	flags.BoolVar(&reveal, "reveal", false, "Show full secret values (unredacted)")
 	flags.StringVar(&project, "project", "", "Filter by project name")
+	flags.StringVar(&projectKey, "project-key", "", "Filter by project key from 'agentsview project resolve' (cannot be combined with --project)")
 	flags.StringVar(&excludeProject, "exclude-project", "", "Exclude project")
 	flags.StringVar(&account, "account", "", "Filter by web account ID or alias")
 	flags.StringVar(&machine, "machine", "", machineFilterHelp)
+	flags.StringVar(&branch, "branch", "", "Filter by git branch name (requires --project or --project-key)")
 	flags.StringVar(&agent, "agent", "", "Filter by agent")
 	flags.StringVar(&date, "date", "", "Sessions active on YYYY-MM-DD")
 	flags.StringVar(&dateFrom, "date-from", "", "Sessions active on or after YYYY-MM-DD")

@@ -352,7 +352,7 @@ syncing while idle, set `sync_idle_after` to `"0"` and restart the server.
 | `[pg]`                              | PostgreSQL sync configuration — see [PostgreSQL Sync](/docs/pg-sync/)                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `[clickhouse]`                      | ClickHouse sync configuration — see [ClickHouse Sync](/docs/clickhouse-sync/)                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `[vector]`                          | Opt-in semantic-search index; model settings live in `[vector.embeddings]`, named endpoints in `[vector.embeddings.servers.<name>]`, embedding schedule in `[vector.embed]` — see [Semantic Search](/docs/semantic-search/#enabling-vector) for every key                                                                                                                                                                                                                        |
-| `[recall.extract]`                  | Opt-in model-backed recall extraction; named endpoints in `[recall.extract.servers.<name>]`, prompt selection in `[recall.extract.prompts]`, request overrides in `[recall.extract.request]` — see [Recall](/docs/recall/#automatic-extraction)                                                                                                                                                                                                                                  |
+| `[recall.extract]`                  | Opt-in model-backed recall extraction, set up from **Settings → Recall** or by hand; named endpoints in `[recall.extract.servers.<name>]`, prompt selection in `[recall.extract.prompts]`, request overrides in `[recall.extract.request]` — see [Recall](/docs/recall/#automatic-extraction)                                                                                                                                                                                                                                  |
 | `[integrations.docbank]` | Optional lookup of transcript image digests in Docbank; see [Find transcript images in Docbank](/docs/configuration/#find-transcript-images-in-docbank) |
 | `[image_text]` | Opt-in search of text inside tool-result images; see [Image text](/docs/configuration/#image-text) |
 | `[insights]`                        | Optional generated-insights endpoint and model, plus `default_agent`, the agent CLI new reports start with; local loopback HTTP is allowed, remote plaintext requires `allow_http = true`, and endpoint failures do not retry through a CLI — see [Recall](/docs/recall/#current-surface)                                                                                                                                                                                        |
@@ -2351,8 +2351,9 @@ user message:
 | `exact_matches` | trims the first user message, then compares the whole string |
 
 AgentsView trims and deduplicates entries, and drops any entry longer than 1024
-bytes. Entries that duplicate a built-in pattern in the same category are
-silently dropped.
+bytes. AgentsView skips every built-in pattern for sessions
+started by accepting a Claude plan, so your own copy of a built-in pattern is
+kept and still hides them.
 
 **Reclassification on config change.** AgentsView stores a hash of the active
 classifier (built-in patterns plus your configured patterns) in the database.
@@ -2782,7 +2783,9 @@ build digests either way. When enabled:
 - A PostgreSQL push reviews every waiting session first so the mirror receives
   current findings, holding sync until that finishes.
 - Sessions over 2,000 message, tool-call, and result-event rows or 4 MiB of
-  stored text are marked skipped instead of reviewed.
+  stored text are marked skipped instead of reviewed. A new or rebuilt digest
+  lists these sessions separately. They do not count toward sessions scanned
+  or keep the date pending. Older digests have no skip list until rebuilt.
 - A daemon without automatic sync does not review in the background, including a
   daemon started with `--no-sync` and one serving a seeded or restored
   archive-only database. Its sessions are reviewed before a PostgreSQL push, and

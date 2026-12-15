@@ -79,7 +79,7 @@ type VersionInfo struct {
 // Bump it when a client-visible contract cannot be decoded safely by an older
 // CLI or daemon.
 const (
-	APIVersion = 59
+	APIVersion = 73
 	// SyncPendingAPIVersion reports catch-up in sync status.
 	SyncPendingAPIVersion = 15
 	// UsageWaitAPIVersion supports bounded usage waits and safe refresh retries.
@@ -89,6 +89,9 @@ const (
 	ArchiveWatchPushAPIVersion = 27
 	// KataAPIVersion is the first daemon API that serves /api/v1/kata/status.
 	KataAPIVersion = 14
+	// FrictionRunDateAPIVersion is the first daemon API whose settings update
+	// accepts friction_run_date.
+	FrictionRunDateAPIVersion = 64
 	// FrictionAPIVersion is the first daemon API that serves
 	// /api/v1/friction digests, findings, patterns and runs.
 	FrictionAPIVersion = 13
@@ -123,6 +126,7 @@ type Server struct {
 	cfg                     config.Config
 	activeDisabledAgents    []parser.AgentType
 	activeArchiveContent    config.ArchiveContent
+	activeRecallExtract     config.RecallExtractConfig
 	activeCwdPrefixes       []string
 	activeBlockedCategories []string
 	// ingestionReloader applies saved provider settings to the running
@@ -312,11 +316,14 @@ func New(
 		service.WithModelGroups(modelGroups), service.WithConfiguredDocbank(cfg),
 		service.WithAccountAliases(cfg.AccountAliases),
 		service.WithDefaultExcludeProjects(cfg.DefaultExcludeProjects),
+		service.WithLocalMachine(cfg.LocalSessionMachine()),
 	}
 	var sessions service.SessionService
 	if local, ok := database.(*db.DB); ok {
 		local.SetArchiveContent(cfg.ArchiveContent)
-		sessions = service.NewDirectBackend(local, engine, backendOptions...)
+		sessions = service.NewDirectBackend(
+			local, engine, append(backendOptions, service.WithT3Code(cfg.T3StateDB))...,
+		)
 	} else {
 		sessions = service.NewReadOnlyBackend(database, backendOptions...)
 	}
@@ -327,6 +334,7 @@ func New(
 		modelGroups:               modelGroups,
 		activeDisabledAgents:      append([]parser.AgentType(nil), cfg.DisabledAgents...),
 		activeArchiveContent:      cfg.ArchiveContent,
+		activeRecallExtract:       cloneRecallExtract(cfg.Recall.Extract),
 		activeCwdPrefixes:         append([]string{}, cfg.SyncIncludeCwdPrefixes...),
 		activeBlockedCategories:   append([]string{}, cfg.ResultContentBlockedCategories...),
 		db:                        database,
@@ -1999,6 +2007,12 @@ func WithRawSyncTenant(tenant string) Option { return func(s *Server) { s.rawSyn
 // WithDaemonPersistence installs the writable local daemon's lifetime publisher.
 func WithDaemonPersistence(publish func() error) Option {
 	return func(s *Server) { s.persistDaemon = publish }
+}
+
+// WithChromeSetup installs the Chrome setup that the Import window runs. It
+// writes Chrome's files and returns the extension folder.
+func WithChromeSetup(setup func() (folder string, err error)) Option {
+	return func(s *Server) { s.chrome.setup = setup }
 }
 
 // WithDaemonRestart installs the background daemon's restart launcher.

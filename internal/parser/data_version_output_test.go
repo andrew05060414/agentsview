@@ -48,6 +48,10 @@ func storedFields(v reflect.Value, root string) any {
 			if field.Name == "LaunchedRuns" && v.Field(i).Len() == 0 {
 				continue
 			}
+			// Sessions without a fork source keep the digests recorded before the field existed.
+			if field.Name == "ForkedFromSessionID" && v.Field(i).Len() == 0 {
+				continue
+			}
 			// Session.Models is derived from messages and usage events when sessions are listed.
 			if field.Name == "Models" && v.Type() == reflect.TypeFor[db.Session]() {
 				continue
@@ -181,9 +185,10 @@ func outputDigest(providers map[string]map[string]string) (string, string, error
 }
 
 func TestParsedOutputMatchesDataVersion(t *testing.T) {
-	local := time.Local                      //nolint:forbidigo // Pin local parser timestamps for a stable digest.
-	time.Local = time.UTC                    //nolint:forbidigo // Pin local parser timestamps for a stable digest.
-	t.Cleanup(func() { time.Local = local }) //nolint:forbidigo // Restore the test process timezone.
+	// Stored-output digests depend on the zone of local wall-clock timestamps.
+	if !parser.InPinnedZone(t, 0) {
+		return
+	}
 	providers := make(map[string]map[string]string)
 	for _, factory := range parser.ProviderFactories() {
 		agent := factory.Definition().Type
