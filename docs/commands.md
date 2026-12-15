@@ -2012,6 +2012,42 @@ agentsview project identities --out FILE
 
 ______________________________________________________________________
 
+<a id="agentsview-project-resolve"></a>
+
+### `agentsview project resolve`
+
+Print the project that sessions started in a directory are recorded under,
+along with its project key. Without a path, the command resolves the current
+directory. A linked Git worktree resolves to its repository's project, and a
+project mapping rule on this machine takes precedence over the repository. Pass
+the key to `session list` or `session search` with `--project-key`. Like those
+commands, it follows the configured default remote unless you pass `--local`,
+so the key matches the archive they read. The command fails when the selected
+archive is a read-only mirror, or when the selected daemon runs on another
+machine, because the path belongs to this machine.
+
+```bash
+agentsview project resolve [path] [flags]
+```
+
+| Flag                  | Default | Description                                                   |
+| --------------------- | ------- | ------------------------------------------------------------- |
+| `--format`            | `human` | Output format: `human` or `json`                              |
+| `--json`              | `false` | Alias for `--format json`                                     |
+| `--local`             | `false` | Read the local archive instead of the saved remote            |
+| `--server`            |         | Remote daemon URL                                             |
+| `--server-token-file` |         | File containing bearer token for explicit `--server` requests |
+
+**Examples:**
+
+```bash
+agentsview project resolve
+key=$(agentsview project resolve --json | jq -r .project_key)
+agentsview session search "flaky test" --project-key "$key" --json
+```
+
+______________________________________________________________________
+
 <a id="agentsview-health"></a>
 
 ### `agentsview session health`
@@ -2391,6 +2427,7 @@ agentsview export hour 2026-07-28-13
 agentsview export day 2026-07-28
 agentsview export day --schema-version 5 --bucket 1m 2026-07-28
 agentsview export day --schema-version 5 --by-machine 2026-07-28
+agentsview export day --schema-version 9 --by-machine --mark-start-folder /path/to/folder 2026-07-28
 agentsview export digest --from 2026-06-28 --to 2026-07-27
 ```
 
@@ -2404,6 +2441,8 @@ repositories that share a project name separate. Version 5 also accepts
 repeatable `--project-key` filters and a `--bucket` duration such as `1m`,
 `5m`, or `15m`, which must be a positive whole-minute divisor of one hour;
 version 3 rejects both options. Versions 1, 2, and 4 are no longer available.
+For schema 9 exports, repeat `--mark-start-folder PATH` with `--by-machine` to mark projects whose contributing work started in the specified local folders and was charged to its own project. Paths must match exactly, including case and trailing slashes. The folders change hour and day digests, so pass the same ones to `hour`, `day`, and `digest`.
+Start-folder evidence currently comes from Claude Code and Codex sessions. Projects with contributions from other agents or sessions without stored start folders, including older sessions awaiting reparse, remain unmarked.
 Validate your chosen `schema_version` and content digest before accepting a
 document, and refresh saved digests whenever you change versions.
 
@@ -2806,12 +2845,14 @@ Install the conversation search skill, a SessionStart hook, and the focused
 MCP profile for installed Claude Code and Codex clients:
 
 ```bash
-agentsview agent setup [--agent claude|codex]... [--check] [--force] [--mcp=false] [--print] [--format json]
+agentsview agent setup [--agent claude|codex]... [--check] [--replace] [--force] [--mcp=false] [--print] [--format json]
 ```
 
-Setup refuses to replace a different `agentsview` MCP entry unless you pass
-`--force`, and leaves other entries intact. Pass `--force` to replace the
-entry and overwrite edited skill files. `--check` makes no changes, `--print`
+Pass `--replace` to replace a different `agentsview` MCP entry or foreign
+hooks while preserving edited skill files. Setup reports edited skills and
+leaves them unchanged unless you pass `--force`. You can also use `--force`
+to replace a different MCP entry. Setup leaves other MCP entries intact.
+`--check` makes no changes, `--print`
 shows the MCP commands to run by hand, and `--mcp=false` installs or checks
 the skill without inspecting or changing the MCP entry.
 

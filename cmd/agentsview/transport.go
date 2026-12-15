@@ -628,6 +628,7 @@ func newService(ctx context.Context,
 			service.WithConfiguredDocbank(cfg), service.WithAccountAliases(cfg.AccountAliases),
 			service.WithDefaultExcludeProjects(cfg.DefaultExcludeProjects),
 			service.WithT3Code(cfg.T3StateDB),
+			service.WithLocalMachine(cfg.LocalSessionMachine()),
 		), cleanup, nil
 	}
 }

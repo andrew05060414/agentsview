@@ -120,9 +120,10 @@ type listSessionsInput struct {
 	Flat            bool              `query:"flat" doc:"Match child sessions individually when include_children is true"`
 	ExclusionCounts optionalBoolParam `query:"exclusion_counts" doc:"Include default-exclusion counts; true also samples hidden children, false counts only one-shot and automated sessions. First page only."`
 	SessionListFilters
-	Model  string `query:"model" doc:"Keep sessions with a message or usage event recorded under this exact model name at any time in the session; date filters select sessions by activity, not by when the model was used; applies to /api/v1/sessions, not /api/v1/sessions/sidebar-index"`
-	IDs    string `query:"ids" doc:"Comma-separated list of 1 to 100 session IDs. Quote IDs containing commas or line breaks with RFC 4180 CSV quoting; IDs containing CRLF are rejected. Raw IDs include host copies; tilde-qualified IDs match exactly. Explicit filters intersect the selection; discovery exclusions do not apply."`
-	IDsSet bool
+	ProjectKey string `query:"project_key" doc:"Filter by an opaque project key from /api/v1/projects/resolve; cannot be combined with project"`
+	Model      string `query:"model" doc:"Keep sessions with a message or usage event recorded under this exact model name at any time in the session; date filters select sessions by activity, not by when the model was used; applies to /api/v1/sessions, not /api/v1/sessions/sidebar-index"`
+	IDs        string `query:"ids" doc:"Comma-separated list of 1 to 100 session IDs. Quote IDs containing commas or line breaks with RFC 4180 CSV quoting; IDs containing CRLF are rejected. Raw IDs include host copies; tilde-qualified IDs match exactly. Explicit filters intersect the selection; discovery exclusions do not apply."`
+	IDsSet     bool
 }
 
 func (in *listSessionsInput) Resolve(ctx huma.Context) []error {
@@ -164,6 +165,7 @@ func parseSessionIDs(raw string) ([]string, error) {
 }
 
 type messageListInput struct {
+	IncludeDialogue  bool             `query:"include_dialogue" doc:"Include classified dialogue text keyed by message ordinal"`
 	CompactBoundary  bool             `query:"compact_boundary" doc:"Only compact boundary messages"`
 	ID               string           `path:"id" required:"true" doc:"Session ID"`
 	Limit            int              `query:"limit" minimum:"0" doc:"Maximum number of messages"`
@@ -311,6 +313,7 @@ func (s *Server) humaListSessions(
 	}
 	filter.Flat = in.Flat
 	filter.Model = in.Model
+	filter.ProjectKey = in.ProjectKey
 	filter.ExclusionCounts = optionalBoolValue(in.ExclusionCounts)
 	if in.IDsSet {
 		filter.IDs, err = parseSessionIDs(in.IDs)
@@ -324,6 +327,9 @@ func (s *Server) humaListSessions(
 			return nil, apiError(http.StatusBadRequest, "invalid cursor")
 		}
 		if errors.Is(err, db.ErrInvalidPRFilter) || errors.Is(err, db.ErrSessionLabelsInvalid) {
+			return nil, apiError(http.StatusBadRequest, err.Error())
+		}
+		if _, ok := errors.AsType[*service.ProjectFilterError](err); ok {
 			return nil, apiError(http.StatusBadRequest, err.Error())
 		}
 		return nil, serverError(err)
@@ -453,6 +459,14 @@ func (s *Server) humaGetMessages(
 		}
 		return nil, serverError(err)
 	}
+	if in.IncludeDialogue {
+		list.DialogueText = make(map[int]string)
+		for _, m := range list.Messages {
+			if m.DialogueText != nil {
+				list.DialogueText[m.Ordinal] = *m.DialogueText
+			}
+		}
+	}
 	return &jsonOutput[*service.MessageList]{Body: list}, nil
 }
 
@@ -558,7 +572,7 @@ func collectSessionToolSequences(ctx context.Context, store db.Store, id string)
 	if err != nil || session == nil {
 		return nil, err
 	}
-	response := buildSessionToolSequences(session, ingest.ExtractToolCallRows(messages))
+	response := buildSessionToolSequences(session, signals.ProviderCalls(ingest.ExtractToolCallRows(messages)))
 	// The checked read guarantees a revision; returning it lets the client tell these sequences from the transcript it shows.
 	response.TranscriptRevision = *session.TranscriptRevision
 	return &response, nil

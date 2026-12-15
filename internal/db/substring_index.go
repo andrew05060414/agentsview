@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/json/v2"
 	"fmt"
 	"log"
 	"slices"
@@ -652,15 +653,19 @@ func substringIndexQuery(literals ...string) (string, bool) {
 
 // substringFilter is an optional SQL condition and its arguments.
 type substringFilter struct {
-	sql   string
-	args  []any
-	empty bool
+	sql      string
+	args     []any
+	sessions string
+	ids      string
+	rows     int64
+	empty    bool
 }
 
 // substringCandidateFilters limit content search branches to indexed candidates.
 type substringCandidateFilters struct {
 	message, thinking, toolInput, toolResult, toolEvent substringFilter
-	sessions                                            []contentSession
+	sessions                                            *contentSessions
+	narrow                                              func(context.Context, *sql.Tx, []string) ([]contentSession, bool, error)
 }
 
 // substringIndexMaxShare is the largest fraction, as 1/n, of source rows in
@@ -682,13 +687,15 @@ const toolSubstringGrowthFactor = 16
 // literals, ignoring case. A branch scans when its index is unavailable, the
 // literal is too short, candidates exceed a quarter of its scoped rows, or a
 // tool candidate list exceeds toolLimit (4 million in production).
+// Message candidates above limit are walked unfiltered even if they are under
+// a quarter of the scope, avoiding a count of the whole scope.
 // Candidate counts use the whole index; tool thresholds use the session scope.
 // The limits are parameters so tests can exercise sizing with small fixtures.
 func (db *DB) substringCandidates(
 	ctx context.Context, tx *sql.Tx, f ContentSearchFilter, literals []string, limit, toolLimit, initialToolLimit int64,
 ) (substringCandidateFilters, error) {
 	var out substringCandidateFilters
-	sessions, err := listContentSessions(ctx, tx, f)
+	sessions, err := newContentSessions(ctx, tx, f)
 	if err != nil {
 		return out, err
 	}
@@ -700,17 +707,17 @@ func (db *DB) substringCandidates(
 	if !ok {
 		return out, nil
 	}
-	ids := make([]string, 0, len(sessions))
-	var scopeMessages int64
-	for _, session := range sessions {
-		ids = append(ids, session.id)
-		scopeMessages += int64(session.messages)
-	}
-	sessionScope, sessionArgs, err := contentSessionScope(ids)
-	if err != nil {
-		return out, err
-	}
 	messageIndex := (hasSource(f, "messages") || hasSource(f, "thinking")) && db.hasSubstringIndex(ctx, tx)
+	branchLimit := limit
+	if messageIndex {
+		scopeMessages, exact, err := sessions.messagesAtLeast(ctx, limit*substringIndexMaxShare)
+		if err != nil {
+			return out, err
+		}
+		if exact {
+			branchLimit = min(limit, scopeMessages/substringIndexMaxShare)
+		}
+	}
 	for _, branch := range []struct {
 		table  string
 		temp   string
@@ -723,7 +730,6 @@ func (db *DB) substringCandidates(
 		if !messageIndex || !hasSource(f, branch.source) {
 			continue
 		}
-		branchLimit := min(limit, scopeMessages/substringIndexMaxShare)
 		n, err := materializeSubstringCandidates(ctx, tx, branch.table, branch.temp, query, branchLimit)
 		if err != nil {
 			return out, err
@@ -733,15 +739,7 @@ func (db *DB) substringCandidates(
 			continue
 		}
 		if n <= branchLimit {
-			*branch.filter = candidateFilter(branch.temp, "m", n, substringCandidateBatchThreshold)
-		} else if branchLimit < scopeMessages/substringIndexMaxShare {
-			selective, err := db.substringIndexSelective(ctx, tx, branch.table, query, scopeMessages)
-			if err != nil {
-				return out, err
-			}
-			if selective {
-				*branch.filter = substringFilter{sql: " AND +m.id IN (SELECT rowid FROM " + branch.table + " WHERE " + branch.table + " MATCH ?)", args: []any{query}}
-			}
+			*branch.filter = candidateFilter(branch.temp, "m", "messages", n, substringCandidateBatchThreshold)
 		}
 	}
 	if hasToolSubstringIndex(ctx, tx) {
@@ -796,19 +794,17 @@ func (db *DB) substringCandidates(
 					}
 				}
 				if count.rows < required && !count.complete {
-					scope := `SELECT 1 FROM ` + branch.field.source + ` WHERE ` + sessionScope + ` LIMIT ?`
-					err = tx.QueryRowContext(ctx, `SELECT count(*) FROM (`+scope+`)`, append(sessionArgs, required)...).Scan(&count.rows)
+					count.rows, count.complete, err = sessions.rowsAtLeast(ctx, branch.field.source, required)
 					if err != nil {
-						return out, fmt.Errorf("sizing tool substring scope: %w", err)
+						return out, err
 					}
-					count.complete = count.rows < required
 					counts[branch.field.source] = count
 				}
 				if count.rows < n*substringIndexMaxShare {
 					break
 				}
 				if !growing {
-					*branch.filter = candidateFilter(branch.temp, branch.alias, n, limit)
+					*branch.filter = candidateFilter(branch.temp, branch.alias, branch.field.source, n, limit)
 					break
 				}
 				if count.complete {
@@ -821,6 +817,7 @@ func (db *DB) substringCandidates(
 			}
 		}
 	}
+	out.narrow = out.sessionNarrower(f, literals, db.readAhead)
 	return out, nil
 }
 
@@ -839,12 +836,121 @@ func materializeSubstringCandidates(ctx context.Context, tx *sql.Tx, table, temp
 	return res.RowsAffected()
 }
 
-func candidateFilter(temp, alias string, n, threshold int64) substringFilter {
+func candidateFilter(temp, alias, table string, n, threshold int64) substringFilter {
 	prefix := ""
 	if n > threshold {
 		prefix = "+"
 	}
-	return substringFilter{sql: " AND " + prefix + alias + ".id IN (SELECT id FROM " + temp + ")"}
+	filter := substringFilter{sql: " AND " + prefix + alias + ".id IN (SELECT id FROM " + temp + ")", sessions: "SELECT session_id FROM " + table + " WHERE id IN (SELECT id FROM " + temp + ")", rows: n}
+	if table == "messages" {
+		filter.ids = "SELECT id FROM " + temp
+	}
+	return filter
+}
+
+// sessionNarrower is available only when every searched branch has a bounded candidate set.
+func (c substringCandidateFilters) sessionNarrower(f ContentSearchFilter, literals []string, readAhead func(context.Context, messageRowsQuerier, string, ...any)) func(context.Context, *sql.Tx, []string) ([]contentSession, bool, error) {
+	var queries, idQueries []string
+	var count int64
+	branches := []struct {
+		read   bool
+		filter substringFilter
+	}{
+		{hasSource(f, "messages"), c.message},
+		{hasSource(f, "thinking"), c.thinking},
+		{hasSource(f, "tool_input"), c.toolInput},
+		{hasSource(f, "tool_result") && f.toolResultLegacyBranches(), c.toolResult},
+		{hasSource(f, "tool_result"), c.toolEvent},
+	}
+	for _, branch := range branches {
+		if !branch.read || branch.filter.empty {
+			continue
+		}
+		if branch.filter.sessions == "" {
+			return nil
+		}
+		count += branch.filter.rows
+		if count > substringMaterializeLimit {
+			return nil
+		}
+		queries = append(queries, branch.filter.sessions)
+		if branch.filter.ids != "" {
+			idQueries = append(idQueries, branch.filter.ids)
+		}
+	}
+	images := hasSource(f, "tool_result") && f.imageTextBranches()
+	return func(ctx context.Context, tx *sql.Tx, visited []string) ([]contentSession, bool, error) {
+		for _, query := range idQueries {
+			readAhead(ctx, tx, query)
+		}
+		parts := append([]string(nil), queries...)
+		var args []any
+		if images {
+			conditions := []string{"c.succeeded = 1"}
+			for _, literal := range capRegexLiterals(literals) {
+				conditions = append(conditions, "instr(lower(c.text), lower(?)) > 0")
+				args = append(args, literal)
+			}
+			conditions = append(conditions, "EXISTS (SELECT 1 FROM sessions WHERE id = o.session_id AND ("+c.sessions.where+"))")
+			args = append(args, c.sessions.args...)
+			parts = append(parts, "SELECT o.session_id FROM image_text_cache c JOIN image_text_occurrences o ON o.image_hash = c.image_hash WHERE "+strings.Join(conditions, " AND "))
+		}
+		if len(parts) == 0 {
+			return nil, true, nil
+		}
+		rows, err := tx.QueryContext(ctx, strings.Join(parts, " UNION ALL "), args...)
+		if err != nil {
+			return nil, false, fmt.Errorf("listing candidate sessions: %w", err)
+		}
+		defer rows.Close()
+		ids := make(map[string]struct{})
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return nil, false, fmt.Errorf("scanning candidate session: %w", err)
+			}
+			ids[id] = struct{}{}
+			if int64(len(ids)) > substringMaterializeLimit {
+				return nil, false, nil
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, false, fmt.Errorf("listing candidate sessions: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, false, err
+		}
+		for _, id := range visited {
+			delete(ids, id)
+		}
+		if len(ids) == 0 {
+			return nil, true, nil
+		}
+		candidateIDs := make([]string, 0, len(ids))
+		for id := range ids {
+			candidateIDs = append(candidateIDs, id)
+		}
+		list, err := json.Marshal(candidateIDs)
+		if err != nil {
+			return nil, false, err
+		}
+		args = append([]any{string(list)}, c.sessions.args...)
+		query := "SELECT id, message_count FROM sessions WHERE id IN (SELECT value FROM json_each(?)) AND (" + c.sessions.where + ") ORDER BY " + contentSessionRecencyOrder
+		matched, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, false, fmt.Errorf("listing narrowed sessions: %w", err)
+		}
+		defer matched.Close()
+		var kept []contentSession
+		for matched.Next() {
+			var session contentSession
+			if err := matched.Scan(&session.id, &session.messages); err != nil {
+				return nil, false, fmt.Errorf("scanning narrowed session: %w", err)
+			}
+			kept = append(kept, session)
+		}
+		return kept, true, matched.Err()
+	}
 }
 
 // substringIndexSelective reports whether table lists at most a

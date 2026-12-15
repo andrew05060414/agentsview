@@ -114,9 +114,22 @@ func responseBudget(ctx context.Context) int {
 	return responseBudgetFor(ctx, responseBudgetBytes)
 }
 
-// messageResponseBudget reserves space for warnings within the message byte budget.
+type largeMessageBudgetKey struct{}
+
+// withLargeMessageBudget lets get_messages use messageResponseBudgetBytes.
+// The memory profile reads transcripts as evidence, so it fits more
+// messages per call; other profiles keep the search byte budget.
+func withLargeMessageBudget(ctx context.Context) context.Context {
+	return context.WithValue(ctx, largeMessageBudgetKey{}, true)
+}
+
+// messageResponseBudget reserves space for warnings within the get_messages
+// byte budget.
 func messageResponseBudget(ctx context.Context) int {
-	return responseBudgetFor(ctx, messageResponseBudgetBytes)
+	if large, _ := ctx.Value(largeMessageBudgetKey{}).(bool); large {
+		return responseBudgetFor(ctx, messageResponseBudgetBytes)
+	}
+	return responseBudget(ctx)
 }
 
 // fitsResponse reports whether the encoded response fits the search byte budget.

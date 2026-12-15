@@ -3,8 +3,10 @@
  */
 import type { DbSession } from "./dbSession.ts";
 import type { DbSessionExclusionCounts } from "./dbSessionExclusionCounts.ts";
+import type { ServiceSessionListAccountAliases } from "./serviceSessionListAccountAliases.ts";
 
 export interface ServiceSessionList {
+  account_aliases?: ServiceSessionListAccountAliases;
   exclusion_counts?: DbSessionExclusionCounts;
   models_available?: boolean;
   next_cursor?: string;

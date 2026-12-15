@@ -20,6 +20,7 @@ from prepare import build, capture_source, inventory, immutable_image
 import timing
 
 ROOT = Path(__file__).resolve().parent
+MAX_RETAINED_DIFF_IMAGES = 10
 
 
 def step(text):
@@ -97,14 +98,70 @@ def run_together(task, items):
         signal.signal(signal.SIGTERM, previous)
 
 
+def is_file_record(value):
+    return isinstance(value, dict) and ("sha256" in value or "link" in value)
+
+
+def differing_keys(first, second, prefix=""):
+    """Name the entries of two receipts that differ or exist in only one.
+
+    Nested mappings, such as the frontend file inventory in a build receipt,
+    are named by path; a file record counts as a single entry.
+    """
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return []
+    names = []
+    for key in sorted(first.keys() | second.keys()):
+        a, b = first.get(key), second.get(key)
+        if a == b:
+            continue
+        if (isinstance(a, dict) and isinstance(b, dict)
+                and not is_file_record(a) and not is_file_record(b)):
+            names += differing_keys(a, b, f"{prefix}{key}/")
+        else:
+            names.append(f"{prefix}{key}")
+    return names
+
+
+def retain_differing_images(first, second, output, limit=MAX_RETAINED_DIFF_IMAGES):
+    """Copy up to `limit` differing run-1/run-2 PNG pairs under `output/logs/diffs/`."""
+    names = differing_keys(first.get("images"), second.get("images"))
+    if not names or limit <= 0:
+        return []
+    retained = []
+    diffs = output / "logs/diffs"
+    for name in names:
+        if len(retained) >= limit:
+            break
+        rel = Path(name)
+        if rel.is_absolute() or ".." in rel.parts:
+            continue
+        copied = False
+        for run_number in (1, 2):
+            source = output / f"run-{run_number}/capture/assets" / rel
+            if source.is_symlink() or not source.is_file():
+                continue
+            target = diffs / f"run-{run_number}" / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+            copied = True
+        if copied:
+            retained.append(name)
+    return retained
+
+
 def compare(first, second):
+    # Report every difference at once: a failed job keeps logs (plus a bounded
+    # set of differing PNG pairs) rather than either run's full output tree.
+    problems = []
     for field in ("build", "images", "runtime", "capture_files"):
         if first[field] != second[field]:
-            names = sorted(name for name in first[field].keys() | second[field].keys()
-                           if first[field].get(name) != second[field].get(name))
-            raise ValueError(f"independent captures differ: {field}: {', '.join(names)}")
+            names = differing_keys(first[field], second[field])
+            problems.append(f"{field} ({', '.join(names)})" if names else field)
     if first["preview"]["generated_asset_commit"] != second["preview"]["generated_asset_commit"]:
-        raise ValueError("independent generated asset commits differ")
+        problems.append("generated asset commit")
+    if problems:
+        raise ValueError("independent captures differ: " + "; ".join(problems))
 
 
 def run(args):
@@ -159,7 +216,11 @@ def attempts(args, corpus, manifest, prepared, inputs, output, spans):
     # Each still builds, imports, and captures from the sealed inputs on its own.
     receipts = run_together(attempt, (1, 2))
     step("Checking that both runs match")
-    compare(*receipts)
+    try:
+        compare(*receipts)
+    except ValueError:
+        retain_differing_images(*receipts, output)
+        raise
     receipt = {
         "schema": 1, "corpus_sha256": args.corpus_sha256,
         "prepared_sha256": args.prepared_sha256, "runs": receipts,

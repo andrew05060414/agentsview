@@ -8,6 +8,7 @@ import type { ParserPRLink } from "./parserPRLink.ts";
 import type { ServiceSessionDetailHealthPenalties } from "./serviceSessionDetailHealthPenalties.ts";
 
 export interface ServiceSessionDetail {
+  account?: string;
   agent: string;
   agent_label?: string;
   capture_coverage?: DbCaptureCoverageView;

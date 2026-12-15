@@ -50,9 +50,17 @@ export type GetApiV1SearchContentParams = {
    */
   project?: string;
   /**
+   * Filter by an opaque project key from /api/v1/projects/resolve; cannot be combined with project
+   */
+  project_key?: string;
+  /**
    * Exclude a project
    */
   exclude_project?: string;
+  /**
+   * Web account ID or alias
+   */
+  account?: string;
   /**
    * Exact machine ID or alias, comma-separated IDs or aliases, or a unique whole display label (case-sensitive). Blank means all machines; unknown or ambiguous values return HTTP 400.
    */
@@ -109,6 +117,14 @@ export type GetApiV1SearchContentParams = {
    * Include one-shot sessions
    */
   include_one_shot?: boolean;
+  /**
+   * Deduplicate matches to at most one per session
+   */
+  unique_sessions?: boolean;
+  /**
+   * Include projects excluded by default_exclude_projects
+   */
+  include_noise?: boolean;
   /**
    * Session IDs to exclude; repeatable
    */

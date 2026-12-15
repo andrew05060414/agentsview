@@ -5,6 +5,8 @@ import type { DbConceptEvidence } from "./dbConceptEvidence.ts";
 import type { DbMessage } from "./dbMessage.ts";
 
 export interface DbContentMatch {
+  account?: string;
+  account_alias?: string;
   agent: string;
   concept_evidence?: DbConceptEvidence[];
   context_after?: DbMessage[];

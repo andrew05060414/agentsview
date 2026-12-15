@@ -243,7 +243,8 @@ func scanSessionRowWithSource(rs rowScanner, includeSource bool) (Session, error
 // Version 7 stops calls without retained input from counting as retries.
 // Version 8 skips token-drop compaction heuristics on stateless direct-api
 // sessions and adds 2026 model context windows.
-const CurrentQualitySignalVersion = 8
+// Version 9 excludes Codex patch presentation rows from compaction windows.
+const CurrentQualitySignalVersion = 9
 
 // QualitySignals groups persisted deterministic quality-signal
 // columns for API callers while keeping the database representation
@@ -1020,7 +1021,7 @@ func buildSidebarPredicates(f SessionFilter) sidebarPredicates {
 }
 
 func sidebarUseRecentRoots(f SessionFilter) bool {
-	return f.Cursor == "" && !f.Starred && f.IDs == nil && f.SessionID == "" &&
+	return !f.Starred && f.IDs == nil && f.SessionID == "" &&
 		f.Project == "" && f.ProjectLabels == nil && f.ExcludeProject == "" && f.Machine == "" &&
 		len(f.StartFolders) == 0 && f.GitBranch == "" && f.GitBranchExact == "" && f.Agent == "" &&
 		f.Date == "" && f.DateFrom == "" && f.DateTo == "" && f.ActiveSince == "" &&
@@ -1090,9 +1091,15 @@ func sidebarRecentWhere(f SessionFilter) string {
 // ancestor. Keep up on the outside and seek sessions by primary key.
 func sidebarRecentRootsQuery(f SessionFilter, predicates sidebarPredicates, window int) string {
 	activity := SQLiteQueryDialect().cursorActivityExpr
+	bound, recentBound, rootBound := "", "", ""
+	if f.Cursor != "" {
+		bound = "bound(activity, id) AS (SELECT ?, ?),"
+		recentBound = " AND " + activity + " <= (SELECT activity FROM bound)"
+		rootBound = " AND (root_activity.activity, root_activity.id) < (SELECT activity, id FROM bound)"
+	}
 	return fmt.Sprintf(`
-		WITH RECURSIVE recent(src_id, src_activity) AS MATERIALIZED (
-			SELECT id, %s FROM sessions WHERE %s
+		WITH RECURSIVE %s recent(src_id, src_activity) AS MATERIALIZED (
+			SELECT id, %s FROM sessions WHERE %s%s
 			ORDER BY %s DESC, id DESC LIMIT %d
 		),
 		boundary(activity) AS (
@@ -1124,17 +1131,22 @@ func sidebarRecentRootsQuery(f SessionFilter, predicates sidebarPredicates, wind
 			GROUP BY t.root_id
 		)
 		SELECT root_activity.id, root_activity.activity, boundary.activity IS NULL
-		FROM boundary LEFT JOIN root_activity ON boundary.activity IS NULL OR root_activity.activity > boundary.activity
-		ORDER BY root_activity.activity DESC, root_activity.id DESC`, activity, sidebarRecentWhere(f), activity, window, window,
+		FROM boundary LEFT JOIN root_activity ON (boundary.activity IS NULL OR root_activity.activity > boundary.activity)%s
+		ORDER BY root_activity.activity DESC, root_activity.id DESC`, bound, activity, sidebarRecentWhere(f), recentBound, activity, window, window,
 		predicates.treeMemberWhere, predicates.rootWhere, predicates.canonicalRootWhere,
-		predicates.treeMemberWhere, sidebarActivityExprSQLiteS)
+		predicates.treeMemberWhere, sidebarActivityExprSQLiteS, rootBound)
 }
 
 // A nil result asks the caller to use the full root query after two probes.
-func (db *DB) sidebarFirstRootPage(ctx context.Context, f SessionFilter, predicates sidebarPredicates, window int) ([]sidebarRootRow, error) {
+func (db *DB) sidebarFirstRootPage(ctx context.Context, f SessionFilter, cur SessionCursor, predicates sidebarPredicates, window int) ([]sidebarRootRow, error) {
+	args := []any{}
+	if f.Cursor != "" {
+		args = append(args, cur.EndedAt, cur.ID)
+	}
+	args = append(args, predicates.rootArgs...)
 	for range 2 {
 		roots, short, err := func() ([]sidebarRootRow, bool, error) {
-			rows, err := db.getReader().QueryContext(ctx, sidebarRecentRootsQuery(f, predicates, window), predicates.rootArgs...)
+			rows, err := db.getReader().QueryContext(ctx, sidebarRecentRootsQuery(f, predicates, window), args...)
 			if err != nil {
 				return nil, false, fmt.Errorf("querying recent sidebar roots: %w", err)
 			}
@@ -1277,7 +1289,7 @@ func (db *DB) getSidebarSessionIndexPage(
 	group.Go(func() error {
 		if sidebarUseRecentRoots(f) {
 			var err error
-			roots, err = db.sidebarFirstRootPage(groupCtx, f, predicates, 4*(f.Limit+1))
+			roots, err = db.sidebarFirstRootPage(groupCtx, f, cur, predicates, 4*(f.Limit+1))
 			if err != nil || roots != nil {
 				return err
 			}
@@ -3624,6 +3636,7 @@ type IncrementalInfo struct {
 	PeakContextTokens    int
 	HasTotalOutputTokens bool
 	HasPeakContextTokens bool
+	IsTruncated          bool
 	// PendingUsageOrdinal is the newest usage-less non-reasoning assistant in the current turn.
 	// Reasoning can take usage only while it is the newest assistant; see CodexCollectingSink.
 	PendingUsageOrdinal *int
@@ -3748,12 +3761,13 @@ func (db *DB) GetSessionForIncremental(ctx context.Context,
 			message_count, user_message_count,
 			first_message,
 			total_output_tokens, peak_context_tokens,
-			has_total_output_tokens, has_peak_context_tokens, s.data_version,
+			has_total_output_tokens, has_peak_context_tokens, s.is_truncated, s.data_version,
 			(SELECT m.ordinal
 			 FROM messages m
 			 WHERE m.session_id = s.id
 			   AND m.role = 'assistant'
 			   AND m.is_system = 0
+			   AND m.source_subtype <> '`+parser.SourceSubtypeCodexPatchEvent+`'
 			   AND NOT (m.has_thinking = 1 AND m.has_tool_use = 0)
 			   AND (m.token_usage IS NULL OR length(m.token_usage) = 0)
 			   AND m.ordinal > COALESCE((SELECT ordinal FROM turn_boundary), -1)
@@ -3762,7 +3776,7 @@ func (db *DB) GetSessionForIncremental(ctx context.Context,
 			(SELECT ordinal FROM (
 			 SELECT m.ordinal, m.has_thinking, m.has_tool_use, m.token_usage
 			 FROM messages m
-			 WHERE m.session_id = s.id AND m.role = 'assistant' AND m.is_system = 0
+			 WHERE m.session_id = s.id AND m.role = 'assistant' AND m.is_system = 0 AND m.source_subtype <> '`+parser.SourceSubtypeCodexPatchEvent+`'
 			   AND m.ordinal > COALESCE((SELECT ordinal FROM turn_boundary), -1)
 			 ORDER BY m.ordinal DESC LIMIT 1
 			) WHERE has_thinking = 1 AND has_tool_use = 0
@@ -3785,7 +3799,7 @@ func (db *DB) GetSessionForIncremental(ctx context.Context,
 		&info.MsgCount, &info.UserMsgCount,
 		&firstMsg,
 		&info.TotalOutputTokens, &info.PeakContextTokens,
-		&info.HasTotalOutputTokens, &info.HasPeakContextTokens, &storedDataVersion,
+		&info.HasTotalOutputTokens, &info.HasPeakContextTokens, &info.IsTruncated, &storedDataVersion,
 		&pendingUsageOrdinal, &reasoningOrdinal,
 	)
 	if err != nil {
@@ -6541,6 +6555,24 @@ func (db *DB) GetProjects(
 	ctx context.Context,
 	excludeOneShot, excludeAutomated bool,
 ) ([]ProjectInfo, error) {
+	rows, err := db.getReader().QueryContext(ctx, projectsSQL(excludeOneShot, excludeAutomated))
+	if err != nil {
+		return nil, fmt.Errorf("querying projects: %w", err)
+	}
+	defer rows.Close()
+
+	var projects []ProjectInfo
+	for rows.Next() {
+		var p ProjectInfo
+		if err := rows.Scan(&p.Name, &p.SessionCount); err != nil {
+			return nil, fmt.Errorf("scanning project: %w", err)
+		}
+		projects = append(projects, p)
+	}
+	return projects, rows.Err()
+}
+
+func projectsSQL(excludeOneShot, excludeAutomated bool) string {
 	q := `SELECT project, COUNT(*) as session_count
 		FROM sessions
 		WHERE message_count > 0
@@ -6556,22 +6588,8 @@ func (db *DB) GetProjects(
 	if excludeAutomated {
 		q += " AND is_automated = 0"
 	}
-	q += " GROUP BY project ORDER BY project"
-	rows, err := db.getReader().QueryContext(ctx, q)
-	if err != nil {
-		return nil, fmt.Errorf("querying projects: %w", err)
-	}
-	defer rows.Close()
-
-	var projects []ProjectInfo
-	for rows.Next() {
-		var p ProjectInfo
-		if err := rows.Scan(&p.Name, &p.SessionCount); err != nil {
-			return nil, fmt.Errorf("scanning project: %w", err)
-		}
-		projects = append(projects, p)
-	}
-	return projects, rows.Err()
+	// The project index avoids sorting but requires a table read for every row.
+	return q + " GROUP BY +project ORDER BY +project"
 }
 
 // GetActiveProjectLabels returns every project attached to a non-deleted
@@ -6610,6 +6628,24 @@ func (db *DB) GetAgents(
 	ctx context.Context,
 	excludeOneShot, excludeAutomated bool,
 ) ([]AgentInfo, error) {
+	rows, err := db.getReader().QueryContext(ctx, agentsSQL(excludeOneShot, excludeAutomated))
+	if err != nil {
+		return nil, fmt.Errorf("querying agents: %w", err)
+	}
+	defer rows.Close()
+
+	agents := []AgentInfo{}
+	for rows.Next() {
+		var a AgentInfo
+		if err := rows.Scan(&a.Name, &a.SessionCount); err != nil {
+			return nil, fmt.Errorf("scanning agent: %w", err)
+		}
+		agents = append(agents, a)
+	}
+	return agents, rows.Err()
+}
+
+func agentsSQL(excludeOneShot, excludeAutomated bool) string {
 	q := `SELECT agent, COUNT(*) as session_count
 		FROM sessions
 		WHERE message_count > 0 AND agent <> ''
@@ -6625,22 +6661,8 @@ func (db *DB) GetAgents(
 	if excludeAutomated {
 		q += " AND is_automated = 0"
 	}
-	q += " GROUP BY agent ORDER BY agent"
-	rows, err := db.getReader().QueryContext(ctx, q)
-	if err != nil {
-		return nil, fmt.Errorf("querying agents: %w", err)
-	}
-	defer rows.Close()
-
-	agents := []AgentInfo{}
-	for rows.Next() {
-		var a AgentInfo
-		if err := rows.Scan(&a.Name, &a.SessionCount); err != nil {
-			return nil, fmt.Errorf("scanning agent: %w", err)
-		}
-		agents = append(agents, a)
-	}
-	return agents, rows.Err()
+	// The agent index avoids sorting but requires a table read for every row.
+	return q + " GROUP BY +agent ORDER BY +agent"
 }
 
 // AgentInfo holds an agent name and its session count.
