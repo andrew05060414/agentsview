@@ -30,10 +30,21 @@ type chromeHost struct {
 	syncMu     sync.Mutex
 	mu         sync.Mutex
 	connection *chromeConnection
+	events     chan string
+	webStatus  map[string]chromeWebSyncStatus
 	// stop closes the endpoint and removes its files; nil until served.
 	stop   func()
 	closed bool
 	setup  func() (string, error)
+}
+
+type chromeWebSyncStatus struct {
+	State       string    `json:"state"`
+	LastAttempt time.Time `json:"last_attempt,omitempty"`
+	LastSuccess time.Time `json:"last_success,omitempty"`
+	NextRetry   time.Time `json:"next_retry,omitempty"`
+	Failures    int       `json:"failures"`
+	ErrorClass  string    `json:"error_class,omitempty"`
 }
 
 // ServeChromeHost binds the private endpoint before starting its accept loop.
@@ -75,9 +86,14 @@ func (s *Server) ServeChromeHost(ctx context.Context, socketPath string) error {
 		removeChromeHostFiles(socketPath, createdDir)
 	})
 	s.chrome.stop = stop
+	if s.chrome.events == nil {
+		s.chrome.events = make(chan string, 128)
+	}
+	events := s.chrome.events
 	s.chrome.mu.Unlock()
 	context.AfterFunc(ctx, stop)
 	go s.acceptChromeHost(ctx, listener)
+	go s.runChromeChangeLoop(ctx, events)
 	return nil
 }
 
@@ -168,6 +184,8 @@ func (h *chromeHost) read(conn *chromeConnection) {
 		}
 		var reply struct {
 			Version     int    `json:"version"`
+			Kind        string `json:"kind"`
+			Platform    string `json:"platform"`
 			ID          string `json:"id"`
 			Status      int    `json:"status"`
 			Body        string `json:"body"`
@@ -181,6 +199,22 @@ func (h *chromeHost) read(conn *chromeConnection) {
 		if reply.Version != chromehost.Version {
 			disconnectErr = chromehost.ErrCompatibility
 			return
+		}
+		if reply.Kind == "conversation_changed" {
+			if reply.Platform != "chatgpt" || !validChatGPTConversationID(reply.ID) {
+				continue
+			}
+			h.mu.Lock()
+			events := h.events
+			h.mu.Unlock()
+			if events != nil {
+				select {
+				case events <- reply.ID:
+				default:
+					log.Printf("Chrome Sync: change queue full; scheduled import remains the fallback")
+				}
+			}
+			continue
 		}
 		if reply.Status < 0 || reply.Status > 599 {
 			disconnectErr = errors.New("invalid Chrome reply status")

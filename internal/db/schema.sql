@@ -926,6 +926,15 @@ CREATE TABLE IF NOT EXISTS local_session_source_baselines (
 CREATE INDEX IF NOT EXISTS idx_local_source_baselines_ownership
     ON local_session_source_baselines(machine, agent, file_path, session_id);
 
+-- Local discovery hints include non-winning copies. No entry grants deletion
+-- authority or parse freshness. A missing hint always requires live discovery.
+CREATE TABLE IF NOT EXISTS local_transcript_files (
+    agent TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    PRIMARY KEY (agent, identity, file_path)
+) WITHOUT ROWID;
+
 -- Local provenance for archived Claude subagent messages. A missing
 -- contributor must not turn a full refresh into a partial replacement.
 CREATE TABLE IF NOT EXISTS claude_subagent_sources (

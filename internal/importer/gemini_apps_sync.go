@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ import (
 // f.req argument and adds the page's request token, so the shapes are not
 // literal URLs.
 var geminiAppsRequests = browserRequests(parser.AgentGeminiApps)
+var geminiAccountFingerprint = regexp.MustCompile(`^[0-9a-f]{12}$`)
 
 const (
 	geminiListRequest = iota
@@ -144,42 +146,35 @@ func geminiListEntry(raw jsontext.Value) (geminiChat, bool) {
 	return chat, true
 }
 
-// syncGeminiApps imports new and changed Gemini Apps conversations from every
-// Google account signed in to the Chrome profile. Accounts live at /u/N/
-// slots; Sync starts at slot 0 and stops at the first slot with no new
-// account, up to ten accounts.
+// syncGeminiApps imports changed conversations from exactly one configured
+// account slot. It verifies the fingerprint before reading that account's chats.
 func syncGeminiApps(ctx context.Context, store BrowserSyncStore, fetch BrowserFetch, opts BrowserSyncOptions, cb *ImportCallbacks) (stats ImportStats, retErr error) {
 	platform := geminiAppsPlatform()
-	identities := make(map[string]struct{})
-	for index := range 10 {
-		accountFetch := func(ctx context.Context, path string) (BrowserResponse, error) {
-			return fetch(ctx, geminiAccountPath(path, index))
-		}
-		path := geminiRequest(geminiAccountRequest, "", "")
-		account, available := browserAccount(ctx, accountFetch, path)
-		_, duplicate := identities[account]
-		if index > 0 && (!available || account == "" || duplicate) {
-			break
-		}
-		identities[account] = struct{}{}
-		runner := newBrowserSync(store, platform, &stats, opts, cb)
-		runner.refused = errGeminiRejected
-		var ids []string
-		err := syncGeminiAccount(ctx, platform, runner, accountFetch, opts, &ids)
-		if httpErr, ok := errors.AsType[*browserHTTPError](err); ctx.Err() != nil || ok && httpErr.rateLimited {
-			return stats, errors.Join(retErr, err)
-		}
-		// Slot 0's sign-in error reaches the user; a later slot's means the
-		// slots are done, not that the whole sync failed.
-		if errors.Is(err, ErrBrowserAuthRequired) && index > 0 {
-			break
-		}
-		retErr = errors.Join(retErr, err)
-		if err == nil {
-			retErr = errors.Join(retErr, runner.confirmAccount(ctx, accountFetch, path, account, ids))
-		}
+	if opts.GeminiAccount == "" {
+		return stats, errors.New("Gemini Sync requires one selected account fingerprint and slot")
 	}
-	return stats, errors.Join(retErr, ctx.Err())
+	if !geminiAccountFingerprint.MatchString(opts.GeminiAccount) {
+		return stats, errors.New("Gemini account must be a 12-character lowercase SHA-256 fingerprint")
+	}
+	if opts.GeminiAccountSlot < 0 || opts.GeminiAccountSlot > 9 {
+		return stats, errors.New("Gemini account slot must be between 0 and 9")
+	}
+	accountFetch := func(ctx context.Context, path string) (BrowserResponse, error) {
+		return fetch(ctx, geminiAccountPath(path, opts.GeminiAccountSlot))
+	}
+	path := geminiRequest(geminiAccountRequest, "", "")
+	account, available := browserAccount(ctx, accountFetch, path)
+	if !available || account != opts.GeminiAccount {
+		return stats, errors.New("Gemini selected account verification failed; Sync stopped")
+	}
+	runner := newBrowserSync(store, platform, &stats, opts, cb)
+	runner.refused = errGeminiRejected
+	var ids []string
+	err := syncGeminiAccount(ctx, platform, runner, accountFetch, opts, &ids)
+	if err != nil {
+		return stats, err
+	}
+	return stats, errors.Join(runner.confirmAccount(ctx, accountFetch, path, account, ids), ctx.Err())
 }
 
 // syncGeminiAccount syncs one Google account slot's chat list into stats.

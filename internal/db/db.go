@@ -802,7 +802,7 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // Icodemate in place.)
 // (224: a Claude transcript ending in a "<synthetic>" stop_sequence marks
 // the session awaiting_user; reparse Claude in place.)
-// (225: reparse all available sources to recover exact project paths.)
+// (225: local Antigravity CLI metadata and Alma provider coverage.)
 // (226: verify Grok worktree repositories.)
 // (227: verify checkout roots recorded through symlinks.)
 // (228: add an Edit call per file a Codex code-mode script patches; reparse

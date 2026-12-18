@@ -1414,6 +1414,16 @@ func TestSyncEngineOpenCodeStorageSameMtimeContentChangeUsesFingerprint(
 
 func TestWatcherOverflowReverifiesSameStatOpenCodeStorage(t *testing.T) {
 	t.Parallel()
+	testWatcherOverflowSameStat(t, true)
+}
+
+func TestWatcherScopedOverflowReverifiesSameStatOpenCodeStorage(t *testing.T) {
+	t.Parallel()
+	testWatcherOverflowSameStat(t, false)
+}
+
+func testWatcherOverflowSameStat(t *testing.T, full bool) {
+	t.Helper()
 	env := setupSingleAgentTestEnv(t, parser.AgentOpenCode)
 	storage := createOpenCodeStorageFixture(t, env.opencodeDir)
 	storage.addSession(
@@ -1448,7 +1458,13 @@ func TestWatcherOverflowReverifiesSameStatOpenCodeStorage(t *testing.T) {
 	require.Equal(t, partInfo.Size(), rewrittenInfo.Size())
 	require.Equal(t, partInfo.ModTime(), rewrittenInfo.ModTime())
 
-	err = env.engine.ReconcileWatchRootsAfterLostEvents(t.Context(), nil, true)
+	if full {
+		err = env.engine.ReconcileWatchRootsAfterLostEvents(t.Context(), nil, true)
+	} else {
+		err = sync.ApplyWatchBatch(t.Context(), env.engine, sync.WatchBatch{
+			ReconcileRoots: []string{env.opencodeDir}, LostEvents: true,
+		}, nil)
+	}
 	require.NoError(t, err)
 	result := env.engine.LastReconciliationResult()
 	assert.True(t, result.Complete)

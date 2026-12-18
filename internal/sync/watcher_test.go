@@ -2966,3 +2966,40 @@ func TestWatcherDueRetryWaitsForFreshIndependentPaths(t *testing.T) {
 		assert.Contains(t, second.ReconcileRoots, "/other")
 	})
 }
+
+func TestWatcherLiveSuccessPreservesRetryBackoff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		backend := newFakeWatchBackend()
+		root := t.TempDir()
+		hot := filepath.Join(t.TempDir(), "hot.jsonl")
+		attempts := make(chan time.Time, 4)
+		hotDone := make(chan struct{}, 1)
+		release := make(chan struct{})
+		w, err := newLiveWatcherWithBackend(0, 20*time.Millisecond,
+			func(_ context.Context, b WatchBatch) error {
+				if slices.Contains(b.Paths, hot) {
+					hotDone <- struct{}{}
+					return nil
+				}
+				attempts <- time.Now()
+				<-release
+				return retryScopedWatchError{retry: WatchBatch{ReconcileRoots: []string{root}}}
+			}, backend, 8, 100_000)
+		require.NoError(t, err)
+		w.Start()
+		defer w.Stop()
+		backend.sendEvent(t, filepath.Join(root, "cold.jsonl"))
+		<-attempts
+		release <- struct{}{}
+		<-attempts
+		backend.sendEvent(t, hot)
+		<-hotDone
+		synctest.Wait()
+		second := time.Now()
+		release <- struct{}{}
+		third := <-attempts
+		close(release)
+		assert.Equal(t, 40*time.Millisecond, third.Sub(second))
+	})
+}

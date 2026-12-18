@@ -139,12 +139,19 @@ type pushErrorResponse struct {
 	// the request did not rebuild the archive, which makes every replica push
 	// in full on its own.
 	PushStarted bool `json:"push_started"`
+	// Only the Chronicle uploader can attest a durable receipt. Ordinary
+	// progress events describe attempts and are not evidence of a commit.
+	ChronicleAcknowledged bool `json:"chronicle_acknowledged,omitzero"`
 }
 
 func pushErrorBody(message string, err error) pushErrorResponse {
 	_, notStarted := errors.AsType[storage.PushNotStartedError](err)
 	_, rebuilt := errors.AsType[archiveRebuiltError](err)
-	return pushErrorResponse{Error: message, PushStarted: !notStarted || rebuilt}
+	var progress interface{ ChronicleAcknowledged() bool }
+	return pushErrorResponse{
+		Error: message, PushStarted: !notStarted || rebuilt,
+		ChronicleAcknowledged: !notStarted && errors.As(err, &progress) && progress.ChronicleAcknowledged(),
+	}
 }
 
 // logPushPhase logs a daemon push that has to wait for another push.
@@ -444,6 +451,7 @@ func (p *pushTurn) take(ctx context.Context, onWait func()) (func(), error) {
 type pushSyncScope struct {
 	full         bool
 	noSourceSync bool
+	journal      bool
 	batch        *syncpkg.WatchBatch
 	recovery     *syncpkg.WatchRecoveryScope
 }
@@ -519,8 +527,12 @@ func (s *Server) syncThenRunForPush(
 	if err != nil {
 		return markArchiveRebuilt(ctx, local, startDatabaseID, storage.PushNotStartedError{Err: err})
 	}
-	if err := engine.SettleForPush(ctx); err != nil {
-		return markArchiveRebuilt(ctx, local, startDatabaseID, storage.PushNotStartedError{Err: err})
+	// The journal publishes committed snapshots. A concurrent scan will
+	// enqueue any later change atomically, so it need not hold up delivery.
+	if !scope.journal || forceFull || rebuilt || local.NeedsResync() {
+		if err := engine.SettleForPush(ctx); err != nil {
+			return markArchiveRebuilt(ctx, local, startDatabaseID, storage.PushNotStartedError{Err: err})
+		}
 	}
 	pushErr := markArchiveRebuilt(ctx, local, startDatabaseID, work(forceFull))
 	if incomplete == nil {
@@ -688,6 +700,8 @@ func (s *Server) humaReplicaPush(
 	engine := s.syncEngineForLocal(ctx, local)
 	vectorSource := s.replicaPushVectorSource(target, in.Body.NoVectors)
 	body := in.Body
+	journal := name == "pg" && !body.Full && body.WatchBatch == nil && body.WatchRecovery == nil &&
+		!local.NeedsResync() && local.ChroniclePublishing(ctx)
 	return &huma.StreamResponse{Body: func(hctx huma.Context) {
 		runPushStream(hctx, func(
 			streamProgress, streamPhase func(storage.PushProgress),
@@ -704,9 +718,20 @@ func (s *Server) humaReplicaPush(
 			pushCtx := db.WithWriterWaitNotice(ctx, func() {
 				reportPhase(storage.PushPhaseWaitingForSync)
 			})
+			live := journal && hctx.Header("X-Agentsview-Archive-Watch") == "live"
+			reuse := live && vectorSource == nil && len(body.Projects)+len(body.ExcludeProjects) == 0
+			key := journalTarget{local, target, body.SyncStateTarget, body.MigrateLegacySyncState, s.cfg.AccountAliases}
+			var leased storage.Pusher
+			var reused bool
 			session := &archivepush.ReplicaSession{
 				Connect: func(c context.Context) (storage.Pusher, error) {
-					return replica.NewPusher(c, target, local, storage.PusherOptions{
+					if reuse {
+						if leased = s.journalPool.take(key); leased != nil {
+							reused = true
+							return leased, nil
+						}
+					}
+					p, e := replica.NewPusher(c, target, local, storage.PusherOptions{
 						AccountAliases:         s.cfg.AccountAliases,
 						Projects:               body.Projects,
 						ExcludeProjects:        body.ExcludeProjects,
@@ -714,24 +739,41 @@ func (s *Server) humaReplicaPush(
 						MigrateLegacySyncState: body.MigrateLegacySyncState,
 						VectorSource:           vectorSource,
 					})
+					leased = p
+					return p, e
 				},
 				EnsurePricing: func(c context.Context) error {
 					return s.ensurePricing(c, local)
 				},
 			}
-			if storage.StoresFriction(replica) {
+			if journal {
+				// The daemon already has a pricing refresh job. Waiting for its
+				// write lock here would queue receipt delivery behind an entire
+				// source scan or derived-index rebuild. Chronicle publishes the
+				// latest committed pricing in its periodic maintenance pass.
+				session.EnsurePricing = nil
+			} else if storage.StoresFriction(replica) {
 				session.FrictionReview = engine
 			}
 			var stage archivepush.Stage
+			start := time.Now()
+			var setup time.Duration
 			session.OnStage = func(s archivepush.Stage) func() {
 				stage = s
+				if s == archivepush.StagePush {
+					setup = time.Since(start)
+				}
 				return nil
 			}
-			defer session.Close()
+			defer func() {
+				if session != nil {
+					session.Close()
+				}
+			}()
 			var result storage.PushResult
 			// The push reuses the connection session.Open makes.
 			err := s.syncThenRunForPush(pushCtx, engine, local, pushSyncScope{
-				full: body.Full, noSourceSync: body.NoSourceSync,
+				full: body.Full, noSourceSync: body.NoSourceSync || journal, journal: journal,
 				batch: body.WatchBatch, recovery: body.WatchRecovery,
 			}, session.Open, reportPhase, func(forceFull bool) error {
 				var err error
@@ -742,6 +784,7 @@ func (s *Server) humaReplicaPush(
 					// batch or a copy-only request; its startup and
 					// interval pushes do not.
 					SkipIfUnchanged: body.WatchBatch != nil || body.NoSourceSync,
+					SkipMaintenance: live && !forceFull,
 					ScopeVectorsToChangedSessions: body.
 						ScopeVectorsToChangedSessions,
 					LastReconciledVectorGeneration: body.
@@ -753,6 +796,13 @@ func (s *Server) humaReplicaPush(
 				}
 				return err
 			})
+			if journal {
+				log.Printf("chronicle push live=%t reused=%t setup_ms=%d total_ms=%d ok=%t", live, reused, setup.Milliseconds(), time.Since(start).Milliseconds(), err == nil)
+			}
+			if reuse && err == nil && leased != nil {
+				s.journalPool.put(key, leased)
+				session = nil
+			}
 			return result, err
 		})
 	}}, nil

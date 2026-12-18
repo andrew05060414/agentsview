@@ -138,6 +138,7 @@ type Server struct {
 	onDemandReconfigureMu gosync.Mutex
 	// pushTurn lets one archive push run at a time.
 	pushTurn              pushTurn
+	journalPool           journalPusherSlot
 	db                    db.Store
 	activityReports       *activityReportCache
 	assetCache            *assetCache
@@ -1672,6 +1673,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		err = errors.Join(err, <-shutdownErrors)
 	}
 	s.chrome.shutdown()
+	s.journalPool.close()
 	s.mu.Lock()
 	engine := s.onDemandEngine
 	s.onDemandEngine = nil

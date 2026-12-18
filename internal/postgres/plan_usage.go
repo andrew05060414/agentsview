@@ -13,9 +13,8 @@ const planUsageColumns = db.SessionPlanUsageColumns
 // replacePlanUsage replaces a session's session_plan_usage row in PG with
 // the archive's row, or removes it when the archive has none. It reports
 // whether the PG table changed.
-func (s *Sync) replacePlanUsage(
-	ctx context.Context, tx pgSessionExecer, sessionID string,
-) (bool, error) {
+func replacePlanUsage(
+	ctx context.Context, tx pgSessionExecer, sessionID string, p *db.SessionPlanUsage) (bool, error) {
 	res, err := tx.ExecContext(ctx,
 		`DELETE FROM session_plan_usage WHERE session_id = $1`, sessionID,
 	)
@@ -25,10 +24,6 @@ func (s *Sync) replacePlanUsage(
 	deleted, err := res.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("counting deleted pg plan usage for %s: %w", sessionID, err)
-	}
-	p, err := s.local.GetSessionPlanUsage(ctx, sessionID)
-	if err != nil {
-		return false, fmt.Errorf("%w: reading local plan usage for %s: %w", errLocalPushRead, sessionID, err)
 	}
 	if p == nil {
 		return deleted > 0, nil

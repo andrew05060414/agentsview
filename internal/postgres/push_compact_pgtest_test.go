@@ -83,11 +83,10 @@ func TestPushCompactComparisons(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	snapshot, err := local.BeginMessageSnapshot(ctx)
+	snapshot, err := local.LoadSessionMirrorSnapshot(ctx, id)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, snapshot.Close()) }()
-	_, changed, err := pushSuffixBoundary(ctx, snapshot, id, compact.messageFields(id))
-	require.NoError(t, err)
+	require.NotNil(t, snapshot)
+	_, changed := pushSuffixBoundary(snapshot.Messages, compact.messageFields(id))
 	assert.False(t, changed, "empty fields and sanitized text must match the published rows")
 	for _, change := range []struct{ name, statement string }{
 		{"content", `UPDATE messages SET content = 'x' || substring(content from 2) WHERE session_id = $1`},
@@ -114,8 +113,7 @@ func TestPushCompactComparisons(t *testing.T) {
 				ctx, tx, []string{id}, true,
 			)
 			require.NoError(t, err)
-			_, differs, err := pushSuffixBoundary(ctx, snapshot, id, changed.messageFields(id))
-			require.NoError(t, err)
+			_, differs := pushSuffixBoundary(snapshot.Messages, changed.messageFields(id))
 			assert.True(t, differs)
 		})
 	}

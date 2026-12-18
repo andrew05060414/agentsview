@@ -264,7 +264,6 @@ type existingSessionBatch struct {
 	legacyMarkerMachines []string
 	externalParents      map[string]string
 	receivedByPush       map[string]bool
-	sessionUsageFP       map[string]string
 	eligible             map[string]bool
 
 	pgAliases        map[string][]string
@@ -273,12 +272,6 @@ type existingSessionBatch struct {
 	pgImageText      map[string][]db.ImageTextRow
 	pgPlanUsage      map[string]*db.SessionPlanUsage
 	pgSessionTotalFP map[string]string
-
-	localSecretFindings map[string][]db.SecretFinding
-	localCommitLinks    map[string][]db.CommitLinkRow
-	localImageText      map[string][]db.ImageTextRow
-	localPlanUsageFP    map[string]string
-	localSessionTotalFP map[string]string
 
 	writes []existingSessionWrite
 }
@@ -317,7 +310,6 @@ func (s *Sync) prepareExistingSessionBatch(
 	legacyMarkerMachines []string,
 	externalParents map[string]string,
 	receivedByPush map[string]bool,
-	sessionUsageFP map[string]string,
 ) (*existingSessionBatch, error) {
 	if s.local.ArchiveContent().UsageOnly() || comparisons == nil || len(comparisons.Owners) == 0 {
 		return nil, nil
@@ -505,37 +497,14 @@ func (s *Sync) prepareExistingSessionBatch(
 	}
 
 	eligible := make(map[string]bool, len(candidates))
-	eligibleIDs := make([]string, 0, len(candidates))
 	for _, sess := range candidates {
 		if hasPGExcludedSessionID(pgSessionTombstoneIDs(sess), excluded) {
 			continue
 		}
 		eligible[sess.ID] = true
-		eligibleIDs = append(eligibleIDs, sess.ID)
 	}
-	if len(eligibleIDs) == 0 {
+	if len(eligible) == 0 {
 		return nil, nil
-	}
-
-	localSecretFindings, err := s.local.SessionSecretFindingsBySession(ctx, eligibleIDs)
-	if err != nil {
-		return nil, wrapExistingSessionBatchErr(fmt.Errorf("reading local secret findings: %w", err))
-	}
-	localCommitLinks, err := s.local.SessionCommitLinkRowsBySession(ctx, eligibleIDs)
-	if err != nil {
-		return nil, wrapExistingSessionBatchErr(fmt.Errorf("reading local commit links: %w", err))
-	}
-	localImageText, err := s.local.SessionImageTextRowsBySession(ctx, eligibleIDs)
-	if err != nil {
-		return nil, wrapExistingSessionBatchErr(fmt.Errorf("reading local image text: %w", err))
-	}
-	localPlanUsageFP, err := s.local.PlanUsageFingerprints(ctx, eligibleIDs)
-	if err != nil {
-		return nil, wrapExistingSessionBatchErr(fmt.Errorf("reading local plan usage fingerprints: %w", err))
-	}
-	localSessionTotalFP, err := s.local.SessionUsageTotalFingerprints(ctx, eligibleIDs)
-	if err != nil {
-		return nil, wrapExistingSessionBatchErr(fmt.Errorf("reading local session total fingerprints: %w", err))
 	}
 
 	if s.beforeExistingSessionBatch != nil {
@@ -551,7 +520,6 @@ func (s *Sync) prepareExistingSessionBatch(
 		legacyMarkerMachines: legacyMarkerMachines,
 		externalParents:      externalParents,
 		receivedByPush:       receivedByPush,
-		sessionUsageFP:       sessionUsageFP,
 		eligible:             eligible,
 		pgAliases:            pgAliases,
 		pgSecretFindings:     pgSecretFindings,
@@ -559,57 +527,24 @@ func (s *Sync) prepareExistingSessionBatch(
 		pgImageText:          pgImageText,
 		pgPlanUsage:          pgPlanUsage,
 		pgSessionTotalFP:     pgSessionTotalFP,
-		localSecretFindings:  localSecretFindings,
-		localCommitLinks:     localCommitLinks,
-		localImageText:       localImageText,
-		localPlanUsageFP:     localPlanUsageFP,
-		localSessionTotalFP:  localSessionTotalFP,
 	}, nil
 }
 
 // canQueue reports whether sess is an eligible existing session whose local
 // transcript and usage events already match PG, so only session metadata (and
 // any differing child tables) need to be pipelined.
-func (b *existingSessionBatch) canQueue(ctx context.Context, sess db.Session) (ok bool, err error) {
-	if b == nil || !b.eligible[sess.ID] {
-		return false, nil
+func (b *existingSessionBatch) canQueue(snapshot *db.SessionMirrorSnapshot, usageFP string) bool {
+	id := snapshot.Session.ID
+	if b == nil || !b.eligible[id] {
+		return false
 	}
-	snapshot, err := b.sync.local.BeginMessageSnapshot(ctx)
-	if err != nil {
-		return false, wrapExistingSessionBatchErr(err)
-	}
-	defer func() {
-		if cerr := snapshot.Close(); cerr != nil {
-			err = errors.Join(err, wrapExistingSessionBatchErr(cerr))
-		}
-	}()
-	if b.sync.afterMessageSnapshot != nil {
-		b.sync.afterMessageSnapshot()
-	}
-	_, transcriptChanged, err := pushSuffixBoundary(
-		ctx, snapshot, sess.ID, b.comparisons.messageFields(sess.ID),
-	)
-	if err != nil {
-		return false, wrapExistingSessionBatchErr(err)
-	}
-	if transcriptChanged {
-		return false, nil
-	}
-	usageFP, known := b.sessionUsageFP[sess.ID]
-	if !known {
-		usageFP, err = localUsageEventPGFingerprint(ctx, snapshot, sess.ID)
-		if err != nil {
-			return false, wrapExistingSessionBatchErr(err)
-		}
-	}
-	if usageFP != b.comparisons.UsageEventFingerprint[sess.ID] {
-		return false, nil
-	}
-	return true, nil
+	_, changed := pushSuffixBoundary(snapshot.Messages, b.comparisons.messageFields(id))
+	return !changed && usageFP == b.comparisons.UsageEventFingerprint[id]
 }
 
-func (b *existingSessionBatch) queue(ctx context.Context, sess db.Session) error {
-	imageRows := b.localImageText[sess.ID]
+func (b *existingSessionBatch) queue(ctx context.Context, snapshot *db.SessionMirrorSnapshot) error {
+	sess := snapshot.Session
+	imageRows := snapshot.ImageText
 	mirrored := sess
 	mirrored.DataVersion = db.MirrorDataVersion(sess.DataVersion, len(imageRows) > 0)
 	query, args, err := pgSessionUpsert(mirrored, b.markerID, b.legacyMarkerMachines, pgSessionWriteOptions{
@@ -637,7 +572,7 @@ func (b *existingSessionBatch) queue(ctx context.Context, sess db.Session) error
 
 	childChanged := false
 
-	localFindings := b.localSecretFindings[sess.ID]
+	localFindings := snapshot.Findings
 	if !secretFindingsMatch(b.pgSecretFindings[sess.ID], localFindings) {
 		if _, err := b.exec.ExecContext(ctx, `DELETE FROM secret_findings WHERE session_id = $1`, sess.ID); err != nil {
 			return wrapExistingSessionBatchErr(fmt.Errorf("secret findings %s: %w", sess.ID, err))
@@ -650,7 +585,7 @@ func (b *existingSessionBatch) queue(ctx context.Context, sess db.Session) error
 		childChanged = true
 	}
 
-	localLinks := b.localCommitLinks[sess.ID]
+	localLinks := snapshot.CommitLinks
 	if !commitLinksMatch(b.pgCommitLinks[sess.ID], localLinks) {
 		if err := writeCommitLinks(ctx, b.exec, sess.ID, localLinks); err != nil {
 			return wrapExistingSessionBatchErr(fmt.Errorf("commit links %s: %w", sess.ID, err))
@@ -674,10 +609,7 @@ func (b *existingSessionBatch) queue(ctx context.Context, sess db.Session) error
 		if _, err := b.exec.ExecContext(ctx, `DELETE FROM friction_findings WHERE session_id = $1`, sess.ID); err != nil {
 			return wrapExistingSessionBatchErr(fmt.Errorf("friction findings %s: %w", sess.ID, err))
 		}
-		frictionRows, err := b.sync.local.SessionFrictionFindings(ctx, sess.ID)
-		if err != nil {
-			return wrapExistingSessionBatchErr(fmt.Errorf("friction findings %s: %w", sess.ID, err))
-		}
+		frictionRows := snapshot.Friction
 		if len(frictionRows) > 0 {
 			if err := insertPGFrictionFindings(ctx, b.exec, sess.ID, frictionRows, true); err != nil {
 				return wrapExistingSessionBatchErr(fmt.Errorf("friction findings %s: %w", sess.ID, err))
@@ -689,11 +621,7 @@ func (b *existingSessionBatch) queue(ctx context.Context, sess db.Session) error
 	}
 
 	pgPlan := b.pgPlanUsage[sess.ID]
-	if pgPlan != nil || b.localPlanUsageFP[sess.ID] != "" {
-		localPlan, err := b.sync.local.GetSessionPlanUsage(ctx, sess.ID)
-		if err != nil {
-			return wrapExistingSessionBatchErr(fmt.Errorf("plan usage %s: %w", sess.ID, err))
-		}
+	if localPlan := snapshot.PlanUsage; pgPlan != nil || localPlan != nil {
 		if !planUsageEqual(pgPlan, localPlan) {
 			if _, err := b.exec.ExecContext(ctx, `DELETE FROM session_plan_usage WHERE session_id = $1`, sess.ID); err != nil {
 				return wrapExistingSessionBatchErr(fmt.Errorf("plan usage %s: %w", sess.ID, err))
@@ -707,11 +635,12 @@ func (b *existingSessionBatch) queue(ctx context.Context, sess db.Session) error
 		}
 	}
 
-	if b.pgSessionTotalFP[sess.ID] != b.localSessionTotalFP[sess.ID] {
-		localTotal, err := b.sync.local.GetSessionUsageTotal(ctx, sess.ID)
-		if err != nil {
-			return wrapExistingSessionBatchErr(fmt.Errorf("session total %s: %w", sess.ID, err))
-		}
+	localTotal := snapshot.Total
+	totalFP, err := db.SessionUsageTotalFingerprint(localTotal)
+	if err != nil {
+		return wrapExistingSessionBatchErr(fmt.Errorf("session total %s: %w", sess.ID, err))
+	}
+	if b.pgSessionTotalFP[sess.ID] != totalFP {
 		if _, err := b.exec.ExecContext(ctx, `DELETE FROM session_usage_totals WHERE session_id = $1`, sess.ID); err != nil {
 			return wrapExistingSessionBatchErr(fmt.Errorf("session total %s: %w", sess.ID, err))
 		}

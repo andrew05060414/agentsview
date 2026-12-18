@@ -89,6 +89,7 @@ const (
 	AgentGptme          AgentType = "gptme"
 	AgentQoder          AgentType = "qoder"
 	AgentShelley        AgentType = "shelley"
+	AgentAlma           AgentType = "alma"
 	AgentAider          AgentType = "aider"
 	AgentReasonix       AgentType = "reasonix"
 	AgentEvener         AgentType = "evener"
@@ -1113,6 +1114,21 @@ var Registry = []AgentDef{
 		DefaultDirs: []string{".config/shelley"},
 		IDPrefix:    "shelley:",
 		FileBased:   true,
+	},
+	{
+		// Alma stores conversations in chat_threads.db alongside workspaces,
+		// provider credentials, and OAuth tokens. Conversations are addressed
+		// via "<db>#<threadID>" virtual paths while chat_threads.db stays
+		// excluded from remote sync.
+		Type:               AgentAlma,
+		DisplayName:        "Alma",
+		EnvVar:             "ALMA_DIR",
+		ConfigKey:          "alma_dirs",
+		DefaultDirs:        almaDefaultDirs(),
+		IDPrefix:           almaIDPrefix,
+		FileBased:          true,
+		PeriodicReconcile:  true,
+		RemoteSyncExcluded: true,
 	},
 	{
 		Type:        AgentVibe,

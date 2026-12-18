@@ -1,0 +1,26 @@
+{
+  "id": "t1--asst-1",
+  "role": "assistant",
+  "parts": [
+    {
+      "type": "step-start"
+    },
+    {
+      "type": "reasoning",
+      "text": "Checking schema before reading messages."
+    },
+    {
+      "type": "text",
+      "text": "Listing the workspace files now."
+    },
+    {
+      "type": "tool-Read",
+      "toolCallId": "call_1",
+      "state": "output-available",
+      "input": {
+        "file_path": "/workspace/app/main.go"
+      },
+      "output": "package main\n"
+    }
+  ]
+}

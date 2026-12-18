@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
 
@@ -18,6 +20,52 @@ import (
 	"go.kenn.io/agentsview/internal/server"
 	"go.kenn.io/agentsview/internal/storage"
 )
+
+func TestDaemonChronicleReceiptBackoff(t *testing.T) {
+	for _, mode := range []string{"application/json", "text/event-stream"} {
+		for _, tc := range []struct {
+			name string
+			body string
+			ack  bool
+		}{
+			{"confirmed", `{"error":"copy failed","push_started":true,"chronicle_acknowledged":true}`, true},
+			{"ordinary", `{"error":"copy failed","push_started":true,"sessions_done":90}`, false},
+			{"legacy", `{"error":"copy failed"}`, false},
+			{"not started", `{"error":"copy failed","push_started":false,"chronicle_acknowledged":true}`, false},
+			{"no start flag", `{"error":"copy failed","chronicle_acknowledged":true}`, false},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", mode)
+					if mode == "text/event-stream" {
+						_, _ = io.WriteString(w, "event: progress\ndata: {\"sessions_done\":90}\n\nevent: error\ndata: "+tc.body+"\n\n")
+					} else {
+						w.WriteHeader(http.StatusInternalServerError)
+						_, _ = io.WriteString(w, tc.body)
+					}
+				}))
+				t.Cleanup(ts.Close)
+				loop, _, _ := newTestLoop(func(ctx context.Context, _ pushReason) error {
+					_, err := postDaemonPush[storage.PushResult, storage.PushProgress](
+						ctx, transport{URL: ts.URL}, "", replicaPushOperations["pg"],
+						apiclient.DaemonPushRequest{}, nil,
+					)
+					require.ErrorContains(t, err, "copy failed")
+					return err
+				})
+				loop.debounce, loop.maxRetry = time.Second, 90*time.Second
+				loop.retry = loop.maxRetry
+				loop.NotifyDirty()
+				loop.runNextTask(t.Context(), false)
+				want := loop.maxRetry
+				if tc.ack {
+					want = loop.debounce
+				}
+				require.Equal(t, want, loop.retry)
+			})
+		}
+	}
+}
 
 func TestParseDaemonPushSSE(t *testing.T) {
 	stream := func(events ...string) string {

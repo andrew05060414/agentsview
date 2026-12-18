@@ -46,7 +46,7 @@ func newSessionMessagesCommand() *cobra.Command {
 				return err
 			}
 			if outputFormat(cmd) == "json" {
-				return json.MarshalEncode(jsontext.NewEncoder(cmd.OutOrStdout()), list)
+				return json.MarshalEncode(jsontext.NewEncoder(cmd.OutOrStdout()), list, json.WithMarshalers(messageOriginMarshaler))
 			}
 			return printMessagesHuman(cmd.OutOrStdout(), list)
 		},

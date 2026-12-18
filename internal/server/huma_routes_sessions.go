@@ -1614,9 +1614,22 @@ func (s *Server) humaEvents(ctx context.Context, in *eventsInput) (*huma.StreamR
 		ctx, cancel := context.WithCancel(hctx.Context())
 		defer cancel()
 		var sub <-chan Event
+		var wakes <-chan struct{}
+		var probe <-chan time.Time
+		var wake journalWake
+		local, isLocal := s.db.(*db.DB)
 		if s.broadcaster != nil {
 			var unsub func()
-			sub, unsub = s.broadcaster.Subscribe()
+			if len(in.Sessions) == 0 && hctx.Header("X-Agentsview-Archive-Watch") == "chronicle" &&
+				isLocal && local.ChroniclePublishing(ctx) {
+				wakes, unsub = s.broadcaster.SubscribeWakes()
+				// A journal commit can precede the end of a long scan.
+				ticker := time.NewTicker(time.Second)
+				defer ticker.Stop()
+				probe = ticker.C
+			} else {
+				sub, unsub = s.broadcaster.Subscribe()
+			}
 			defer unsub()
 			defer s.holdSyncInterval(syncpkg.LiveInterval)()
 		}
@@ -1670,6 +1683,23 @@ func (s *Server) humaEvents(ctx context.Context, in *eventsInput) (*huma.StreamR
 					return
 				}
 				stream.SendJSON("data_changed", map[string]string{"scope": ev.Scope})
+			case _, ok := <-wakes:
+				if !ok {
+					return
+				}
+				if !wake.due(ctx, local, time.Now()) {
+					continue
+				}
+				if !stream.SendJSON("data_changed", map[string]string{"scope": "sessions"}) {
+					return
+				}
+			case now := <-probe:
+				if !wake.due(ctx, local, now) {
+					continue
+				}
+				if !stream.SendJSON("data_changed", map[string]string{"scope": "sessions"}) {
+					return
+				}
 			case t := <-ticks:
 				if t.closed {
 					if !stream.Send("session_missing", t.id) {

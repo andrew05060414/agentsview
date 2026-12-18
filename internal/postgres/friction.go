@@ -67,6 +67,14 @@ func insertPGFrictionFindings(
 func (s *Sync) pushFrictionFindings(
 	ctx context.Context, tx pgSessionExecer, sessionID string,
 ) (bool, error) {
+	findings, err := s.local.SessionFrictionFindings(ctx, sessionID)
+	if err != nil {
+		return false, fmt.Errorf("reading local friction_findings for %s: %w", sessionID, err)
+	}
+	return replaceFrictionFindings(ctx, tx, sessionID, findings)
+}
+
+func replaceFrictionFindings(ctx context.Context, tx pgSessionExecer, sessionID string, findings []db.FrictionFinding) (bool, error) {
 	res, err := tx.ExecContext(ctx,
 		`DELETE FROM friction_findings WHERE session_id = $1`, sessionID)
 	if err != nil {
@@ -75,10 +83,6 @@ func (s *Sync) pushFrictionFindings(
 	deleted, err := res.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("counting deleted friction_findings for %s: %w", sessionID, err)
-	}
-	findings, err := s.local.SessionFrictionFindings(ctx, sessionID)
-	if err != nil {
-		return false, fmt.Errorf("%w: reading local friction_findings for %s: %w", errLocalPushRead, sessionID, err)
 	}
 	if len(findings) == 0 {
 		return deleted > 0, nil

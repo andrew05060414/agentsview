@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -47,6 +48,8 @@ func (s *Server) registerImportRoutes() {
 	registerRoute(group, http.MethodPost, "/claude-ai/chrome", "Set up Chrome Sync", s.humaChromeSetup,
 		func(op *huma.Operation) { op.Middlewares = append(op.Middlewares, localChrome) })
 	registerRoute(group, http.MethodGet, "/chatgpt/projects", "List saved ChatGPT Projects", s.humaListChatGPTProjects,
+		func(op *huma.Operation) { op.Middlewares = append(op.Middlewares, localChrome) })
+	registerRoute(group, http.MethodGet, "/chatgpt/web-sync", "Get ChatGPT web collection status", s.humaChromeWebStatus,
 		func(op *huma.Operation) { op.Middlewares = append(op.Middlewares, localChrome) })
 	registerRoute(group, http.MethodPost, "/chatgpt/projects", "Save a ChatGPT Project", s.humaSaveChatGPTProject,
 		func(op *huma.Operation) { op.Middlewares = append(op.Middlewares, localChrome) })
@@ -136,8 +139,11 @@ func (s *Server) humaChromeSetup(_ context.Context, _ *struct{}) (*chromeSetupOu
 }
 
 type browserSyncInput struct {
-	Platform string `path:"platform" doc:"Platform to sync, named by its agent type, such as claude-ai"`
-	Browser  string `query:"browser" enum:"chrome" doc:"Fetch through the Chrome extension. Required except for claude-ai, which a client can relay"`
+	Platform       string `path:"platform" doc:"Platform to sync, named by its agent type, such as claude-ai"`
+	Browser        string `query:"browser" enum:"chrome" doc:"Fetch through the Chrome extension. Required except for claude-ai, which a client can relay"`
+	ConversationID string `query:"conversation_id" format:"uuid" doc:"Refresh exactly this saved ChatGPT conversation UUID"`
+	GeminiAccount  string `query:"gemini_account" pattern:"^[0-9a-f]{12}$" doc:"Refresh only the Gemini account with this 12-character SHA-256 fingerprint"`
+	GeminiSlot     string `query:"gemini_slot" pattern:"^[0-9]$" doc:"The one Gemini /u/N account slot to verify and read"`
 }
 
 type browserSyncResultInput struct {
@@ -181,6 +187,7 @@ func (s *Server) humaSyncBrowser(ctx context.Context, in *browserSyncInput, resu
 	}
 	opts := importer.BrowserSyncOptions{Machine: s.cfg.InstallationID}
 	if platform.Agent == parser.AgentChatGPT {
+		opts.ChatGPTConversationID = in.ConversationID
 		s.mu.RLock()
 		chatGPT := s.cfg.ChatGPT
 		s.mu.RUnlock()
@@ -193,6 +200,22 @@ func (s *Server) humaSyncBrowser(ctx context.Context, in *browserSyncInput, resu
 			return nil, apiErrorWithCode(http.StatusConflict, "chatgpt_scope_empty",
 				"Select regular conversations or a saved ChatGPT Project, then Sync again")
 		}
+	}
+	if in.ConversationID != "" && platform.Agent != parser.AgentChatGPT {
+		return nil, apiError(http.StatusBadRequest, "conversation_id is supported only for ChatGPT")
+	}
+	if platform.Agent == parser.AgentGeminiApps {
+		if len(in.GeminiAccount) != 12 || in.GeminiSlot == "" {
+			return nil, apiError(http.StatusBadRequest, "gemini-apps Sync requires gemini_account and gemini_slot for one account")
+		}
+		slot, err := strconv.Atoi(in.GeminiSlot)
+		if err != nil || slot < 0 || slot > 9 {
+			return nil, apiError(http.StatusBadRequest, "gemini_slot must select exactly one slot from 0 through 9")
+		}
+		opts.GeminiAccount = in.GeminiAccount
+		opts.GeminiAccountSlot = slot
+	} else if in.GeminiAccount != "" || in.GeminiSlot != "" {
+		return nil, apiError(http.StatusBadRequest, "gemini_account and gemini_slot are supported only for Gemini")
 	}
 	if platform.Agent == parser.AgentClaudeAI {
 		if err := s.cfg.ClaudeAI.Err; err != nil {

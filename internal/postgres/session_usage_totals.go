@@ -28,9 +28,8 @@ CREATE TABLE IF NOT EXISTS session_usage_totals (
 // replaceSessionUsageTotal replaces a session's session_usage_totals row in
 // PG with the archive's row, or removes it when the archive has none. It
 // reports whether the PG table changed.
-func (s *Sync) replaceSessionUsageTotal(
-	ctx context.Context, tx pgSessionExecer, sessionID string,
-) (bool, error) {
+func replaceSessionUsageTotal(
+	ctx context.Context, tx pgSessionExecer, sessionID string, t *db.SessionUsageTotal) (bool, error) {
 	res, err := tx.ExecContext(ctx,
 		`DELETE FROM session_usage_totals WHERE session_id = $1`, sessionID,
 	)
@@ -40,10 +39,6 @@ func (s *Sync) replaceSessionUsageTotal(
 	deleted, err := res.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("counting deleted pg session total for %s: %w", sessionID, err)
-	}
-	t, err := s.local.GetSessionUsageTotal(ctx, sessionID)
-	if err != nil {
-		return false, fmt.Errorf("%w: reading local session total for %s: %w", errLocalPushRead, sessionID, err)
 	}
 	if t == nil {
 		return deleted > 0, nil

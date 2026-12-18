@@ -556,6 +556,9 @@ func (b daemonArchiveWriteBackend) ReplicaPushWatch(
 					return storage.PushResult{}, storage.PushNotStartedError{Err: err}
 				}
 				defer cleanup()
+				if !full && ready && (reason == reasonArchiveChange || reason == reasonChange) {
+					pctx = context.WithValue(pctx, journalWakeKey{}, true)
+				}
 				return writer.ReplicaPush(
 					pctx, backend, target, pushCfg, projects, exclude,
 				)
@@ -567,6 +570,10 @@ func (b daemonArchiveWriteBackend) ReplicaPushWatch(
 		}
 		return err
 	}
+	startNotifications := func(ctx context.Context, notify func()) (func(), func()) {
+		fast := backend.Name() == "pg" && debounce <= time.Second
+		return b.startArchiveNotifications(ctx, notify, fast)
+	}
 	return archivePushWatch{
 		hooks:              b.watchHooks,
 		appCfg:             b.appCfg,
@@ -575,7 +582,7 @@ func (b daemonArchiveWriteBackend) ReplicaPushWatch(
 		interval:           interval,
 		full:               cfg.Full,
 		push:               push,
-		startNotifications: b.startArchiveNotifications,
+		startNotifications: startNotifications,
 		wake:               cfg.LifecycleWake,
 	}.run(ctx)
 }

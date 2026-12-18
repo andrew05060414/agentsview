@@ -1891,6 +1891,15 @@ func (e *Engine) applyChangedPathSyncLocked(
 		stats.ProcessingComplete()
 	tombstoned := 0
 	var tombstoneErr error
+	if complete {
+		var inventory transcriptInventory
+		for _, file := range prepared.files {
+			if id := reconciliationReplacementIdentity(file.Agent, file.Path); id != "" && !isRemoteReconciliationRoot(file.Path) {
+				inventory.observe(ctx, e, reconciliationCandidate{Provider: file.Agent, Identity: id, Path: file.Path})
+			}
+		}
+		inventory.flush(ctx, e)
+	}
 	if complete && len(prepared.missingPaths) > 0 {
 		tombstoned, tombstoneErr = e.tombstoneMissingWatchSourcesLocked(
 			ctx, prepared.missingPaths, nil,
@@ -2743,6 +2752,8 @@ func providerDeletedPhysicalSQLiteSource(
 		return filepath.Base(path) == parser.GooseDBName
 	case parser.AgentShelley:
 		return filepath.Base(path) == shelleyDBFile
+	case parser.AgentAlma:
+		return filepath.Base(path) == parser.AlmaDBName
 	default:
 		return false
 	}
@@ -4940,7 +4951,7 @@ func (e *Engine) reconcileWatchRootsStreamedLocked(
 	if force {
 		preparation, _ := ctx.Value(recoveryCachePreparationKey{}).(*recoveryCachePreparation)
 		if preparation == nil || !preparation.prepared {
-			e.clearWatcherOverflowCaches(ctx)
+			e.clearRecoveryCaches(ctx, plans, fullCoverage)
 		}
 		if preparation != nil {
 			preparation.prepared = true
@@ -5308,6 +5319,7 @@ func (e *Engine) reconcileWatchRootsStreamedLocked(
 		}
 		incomplete := &incompleteReconciliationError{
 			failures:    failures,
+			interrupted: yielded,
 			deferred:    stats.Deferred,
 			roots:       retryRoots,
 			paths:       retryPaths,
@@ -5649,6 +5661,7 @@ func (e *Engine) streamReconciliationCandidates(
 	var permWarnings []string
 	var discoveryErr error
 	var incompleteScopes []reconciliationSourceScope
+	var inventory transcriptInventory
 	// Trusted containers stream the bounded watermark listing here for the
 	// same reason full discovery lists them that way: every candidate they
 	// spool will gate-skip, so the child digest would be archive-sized work
@@ -5804,6 +5817,7 @@ func (e *Engine) streamReconciliationCandidates(
 						candidate.Path,
 					)
 				}
+				inventory.observe(ctx, e, candidate)
 				spoolErr = spool.Add(ctx, candidate)
 				if spoolErr == nil {
 					replaced, replacedOK := spool.LastAddReplaced()
@@ -5928,6 +5942,7 @@ func (e *Engine) streamReconciliationCandidates(
 			return providers, completedScopes, failedRoots, failures, permWarnings, discoveryErr, err
 		}
 	}
+	inventory.flush(ctx, e)
 	slices.Sort(failedRoots)
 	failedRoots = slices.Compact(failedRoots)
 	return providers, completedScopes,
@@ -5998,16 +6013,17 @@ type reconciliationProviderScope struct {
 }
 
 type incompleteReconciliationError struct {
-	failures  int
-	deferred  int
-	roots     []string
-	paths     []string
-	overflow  bool
-	completed []reconciliationProviderScope
-	cause     error
-	deferOnly bool
-	yieldOnly bool
-	fileOnly  bool
+	interrupted bool
+	failures    int
+	deferred    int
+	roots       []string
+	paths       []string
+	overflow    bool
+	completed   []reconciliationProviderScope
+	cause       error
+	deferOnly   bool
+	yieldOnly   bool
+	fileOnly    bool
 	// retryCauses is a bounded sample of why results need retry.
 	retryCauses string
 }
@@ -6114,10 +6130,13 @@ func (e *Engine) reconciliationCandidate(ctx context.Context,
 	if identity == "" {
 		return reconciliationCandidate{}, false
 	}
-	root := reconciliationWatchRoot(path, watchRoots, roots)
-	preference1, preference2, preference3 := int64(0), int64(0), int64(0)
-	statPath := validatedProviderSourceStatPath(path)
 	claudeFormat := isClaudeFormatTranscript(agent, path)
+	statPath := path
+	if !claudeFormat {
+		statPath = validatedProviderSourceStatPath(path)
+	}
+	root := reconciliationWatchRootForPhysical(statPath, watchRoots, roots)
+	preference1, preference2, preference3 := int64(0), int64(0), int64(0)
 	if claudeFormat {
 		// This mirrors the duplicate-selection policy documented on
 		// claudeFormatTranscriptPreference. Claude ranks size, mtime, then
@@ -6140,8 +6159,8 @@ func (e *Engine) reconciliationCandidate(ctx context.Context,
 			fullID := applyIDPrefixToID(
 				e.idPrefix, claudeFormatArchiveSessionID(agent, identity),
 			)
-			storedPath := e.db.GetSessionFilePath(ctx, fullID)
 			if agent == parser.AgentIcodemate {
+				storedPath := e.db.GetSessionFilePath(ctx, fullID)
 				preferredAgainstStored := storedPath != "" &&
 					e.effectiveSourcePath(path) == storedPath
 				if !preferredAgainstStored && storedPath != "" {
@@ -6153,15 +6172,8 @@ func (e *Engine) reconciliationCandidate(ctx context.Context,
 				}
 				preference1 = boolPreference(preferredAgainstStored)
 			} else {
-				sourceSize, sourceMtime, sourceOK := claudeFormatFileSourceInfo(
-					parser.DiscoveredFile{Path: statPath, Agent: agent},
-				)
-				storedSize, storedMtime, stored := e.db.GetSessionFileInfo(ctx, fullID)
-				if sourceOK && stored && e.effectiveSourcePath(path) == storedPath &&
-					storedSize == sourceSize && storedMtime == sourceMtime &&
-					e.db.GetSessionDataVersion(ctx, fullID) >= db.CurrentDataVersion() {
-					preference3 = 1
-				}
+				preference3 = boolPreference(e.db.MatchesStoredTranscript(ctx, fullID,
+					e.effectiveSourcePath(path), transcriptSize, transcriptMtime))
 			}
 		}
 	}
@@ -6203,11 +6215,15 @@ func (e *Engine) reconciliationCandidate(ctx context.Context,
 			sourceState = state
 		}
 	}
+	storedPath := e.effectiveSourcePath(path)
+	if claudeFormat && e.pathRewriter == nil {
+		storedPath = canonicalReconciliationPath(storedPath)
+	} else {
+		storedPath = canonicalReconciliationSourceIdentity(storedPath)
+	}
 	return reconciliationCandidate{
 		Provider: agent, Identity: identity, Path: path,
-		StoredPath: canonicalReconciliationSourceIdentity(
-			e.effectiveSourcePath(path),
-		), MemberIdentity: source.ReconciliationIdentity, WatchRoot: root,
+		StoredPath: storedPath, MemberIdentity: source.ReconciliationIdentity, WatchRoot: root,
 		Machine: e.machineForProviderSource(agent, source, path),
 		Project: source.ProjectHint, SourceState: sourceState,
 		Preference1: preference1,
@@ -6303,10 +6319,7 @@ func isCodexFormatAgent(agent parser.AgentType) bool {
 	return parser.IsCodexFormatAgent(agent)
 }
 
-func reconciliationWatchRoot(
-	path string, watchRoots []parser.WatchRoot, configuredRoots []string,
-) string {
-	statPath := validatedProviderSourceStatPath(path)
+func reconciliationWatchRootForPhysical(statPath string, watchRoots []parser.WatchRoot, configuredRoots []string) string {
 	best := ""
 	for _, root := range watchRoots {
 		if samePathOrDescendant(statPath, root.Path) && len(root.Path) > len(best) {
@@ -6635,6 +6648,9 @@ func canonicalReconciliationPath(value string) string {
 }
 
 func sameReconciliationSourcePath(left, right string) bool {
+	if left == right {
+		return true
+	}
 	return canonicalReconciliationSourceIdentity(left) ==
 		canonicalReconciliationSourceIdentity(right)
 }
@@ -8191,6 +8207,9 @@ func discoveredFileMtime(ctx context.Context,
 			dbPath = p
 		}
 		return shelleyDBCompositeMtime(dbPath)
+	}
+	if file.Agent == parser.AgentAlma {
+		return parser.AlmaSourceMtime(ctx, file.Path)
 	}
 	if file.Agent == parser.AgentVSCopilot {
 		// Sessions are stored under a <traceFile>#<conversationID> virtual
@@ -14860,6 +14879,15 @@ func (e *Engine) SourceMtime(ctx context.Context, sessionID string) int64 {
 	if def.Type == parser.AgentShelley {
 		if _, _, ok := parser.ParseVirtualSourcePathForBase(path, shelleyDBFile); ok {
 			mtime, err := parser.ShelleySourceMtime(ctx, path)
+			if err != nil {
+				return 0
+			}
+			return mtime
+		}
+	}
+	if def.Type == parser.AgentAlma {
+		if _, _, ok := parser.ParseVirtualSourcePathForBase(path, parser.AlmaDBName); ok {
+			mtime, err := parser.AlmaSourceMtime(ctx, path)
 			if err != nil {
 				return 0
 			}

@@ -541,10 +541,10 @@ func (spool *reconciliationSpool) Page(
 		SELECT provider, identity, path, stored_path, member_identity, watch_root, machine, project,
 		       source_state_version, source_state, preference_1, preference_2, preference_3
 		FROM candidates
-		WHERE provider > ? OR (provider = ? AND identity > ?)
+		WHERE (provider, identity) > (?, ?)
 		ORDER BY provider, identity
 		LIMIT ?
-	`, string(after.Provider), string(after.Provider), after.Identity, limit)
+	`, string(after.Provider), after.Identity, limit)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr

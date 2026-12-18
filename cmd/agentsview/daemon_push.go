@@ -24,6 +24,8 @@ type daemonPushOperation func(
 	ctx context.Context, api *apiclient.Client, body *apiclient.DaemonPushRequest,
 ) (*http.Response, []byte, *runtime.Stream[[]byte], error)
 
+type journalWakeKey struct{}
+
 // replicaPushOperations maps a replica's Name() to its generated daemon push
 // operation. Adding a replica means regenerating the API client and adding
 // its entry here.
@@ -33,6 +35,12 @@ var replicaPushOperations = map[string]daemonPushOperation{
 	) (*http.Response, []byte, *runtime.Stream[[]byte], error) {
 		response, err := api.PostAPIV1PushPgStreamWithResponse(
 			ctx, &apiclient.PostAPIV1PushPgRequestOptions{Body: body},
+			func(c context.Context, req *http.Request) error {
+				if ctx.Value(journalWakeKey{}) == true {
+					req.Header.Set("X-Agentsview-Archive-Watch", "live")
+				}
+				return nil
+			},
 		)
 		if response == nil {
 			return nil, nil, nil, err
@@ -222,6 +230,14 @@ func consumeDaemonPushEvents[T, P any](stream *runtime.Stream[[]byte], onProgres
 	return result, nil
 }
 
+// A terminal daemon error can carry the same receipt evidence as a local
+// failure. Keep the original error intact for existing callers.
+type daemonChronicleFailure struct{ cause error }
+
+func (e daemonChronicleFailure) Error() string               { return e.cause.Error() }
+func (e daemonChronicleFailure) Unwrap() error               { return e.cause }
+func (e daemonChronicleFailure) ChronicleAcknowledged() bool { return true }
+
 // daemonPushError marks err as a push that never started when the daemon's
 // error body sets push_started to false. Older daemons omit the field; then
 // startedByDefault decides. A rejected request never started a push, and an
@@ -229,11 +245,15 @@ func consumeDaemonPushEvents[T, P any](stream *runtime.Stream[[]byte], onProgres
 // did.
 func daemonPushError(err error, body []byte, startedByDefault bool) error {
 	var status struct {
-		PushStarted *bool `json:"push_started"`
+		PushStarted           *bool `json:"push_started"`
+		ChronicleAcknowledged bool  `json:"chronicle_acknowledged"`
 	}
 	started := startedByDefault
 	if json.Unmarshal(body, &status) == nil && status.PushStarted != nil {
 		started = *status.PushStarted
+		if started && status.ChronicleAcknowledged {
+			return daemonChronicleFailure{err}
+		}
 	}
 	return startedIf(started, err)
 }

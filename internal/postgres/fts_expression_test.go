@@ -8,6 +8,18 @@ import (
 	"go.kenn.io/agentsview/internal/db"
 )
 
+func TestPGFTSDialoguePartialIndex(t *testing.T) {
+	f := db.ContentSearchFilter{
+		Pattern: "飞牛", Mode: "fts", ExcludeSystem: true, DialogueOnly: true,
+	}
+	var pb paramBuilder
+	query, err := pgMessagesBranch(f, escapeLike(f.Pattern), &pb)
+	require.NoError(t, err)
+	assert.Contains(t, query, "m.role IN ('user', 'assistant') AND NOT m.is_system")
+	assert.Contains(t, query, "COALESCE(m.dialogue_text, m.content) LIKE $1")
+	assert.Equal(t, []any{"%飞牛%"}, pb.args)
+}
+
 func TestPGFTSExpressionInputErrors(t *testing.T) {
 	for _, query := range []string{`"a" OR`, `"a" ("b")`, `"reader" OR broken"`, `"reader" OR ""`} {
 		t.Run(query, func(t *testing.T) {

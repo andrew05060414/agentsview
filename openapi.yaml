@@ -855,6 +855,33 @@ components:
       required:
         - connected
       type: object
+    ChromeWebStatusBody:
+      additionalProperties: false
+      properties:
+        error_class:
+          type: string
+        failures:
+          format: int64
+          type: integer
+        last_attempt:
+          format: date-time
+          type: string
+        last_success:
+          format: date-time
+          type: string
+        next_retry:
+          format: date-time
+          type: string
+        queued:
+          format: int64
+          type: integer
+        state:
+          type: string
+      required:
+        - state
+        - failures
+        - queued
+      type: object
     CodexcloudHomeStatus:
       additionalProperties: false
       properties:
@@ -17515,6 +17542,79 @@ paths:
       summary: Remove a saved ChatGPT Project
       tags:
         - Import
+  /api/v1/import/chatgpt/web-sync:
+    get:
+      operationId: get-api-v1-import-chatgpt-web-sync
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChromeWebStatusBody"
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorResponse"
+          description: Bad Request
+        "401":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorResponse"
+          description: Unauthorized
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorResponse"
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorResponse"
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorResponse"
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorResponse"
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorResponse"
+          description: Not Implemented
+        "502":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorResponse"
+          description: Bad Gateway
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorResponse"
+          description: Service Unavailable
+        "504":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorResponse"
+          description: Gateway Timeout
+      summary: Get ChatGPT web collection status
+      tags:
+        - Import
   /api/v1/import/claude-ai:
     post:
       operationId: post-api-v1-import-claude-ai
@@ -17880,6 +17980,30 @@ paths:
             description: Fetch through the Chrome extension. Required except for claude-ai, which a client can relay
             enum:
               - chrome
+            type: string
+        - description: Refresh exactly this saved ChatGPT conversation UUID
+          explode: false
+          in: query
+          name: conversation_id
+          schema:
+            description: Refresh exactly this saved ChatGPT conversation UUID
+            format: uuid
+            type: string
+        - description: Refresh only the Gemini account with this 12-character SHA-256 fingerprint
+          explode: false
+          in: query
+          name: gemini_account
+          schema:
+            description: Refresh only the Gemini account with this 12-character SHA-256 fingerprint
+            pattern: ^[0-9a-f]{12}$
+            type: string
+        - description: The one Gemini /u/N account slot to verify and read
+          explode: false
+          in: query
+          name: gemini_slot
+          schema:
+            description: The one Gemini /u/N account slot to verify and read
+            pattern: ^[0-9]$
             type: string
       responses:
         "200":

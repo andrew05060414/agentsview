@@ -46,7 +46,7 @@ func (db *DB) ClearHostSources(ctx context.Context) error {
 			`UPDATE commit_trailers SET repository=''`,
 			`DELETE FROM diagnostic_events`, `DELETE FROM git_cache`, `DELETE FROM friction_issue_links`, `DELETE FROM friction_filing_state`, `DELETE FROM artifact_imported_sessions`,
 			`DELETE FROM provider_freshness`, `DELETE FROM skipped_files`, `DELETE FROM source_failures`,
-			`DELETE FROM local_session_source_baselines`, `DELETE FROM claude_subagent_sources`,
+			`DELETE FROM local_transcript_files`, `DELETE FROM local_session_source_baselines`, `DELETE FROM claude_subagent_sources`,
 			`DELETE FROM remote_skipped_files`, `DELETE FROM parser_checkpoint_blobs`, `DELETE FROM parser_checkpoints`,
 			`DELETE FROM pg_sync_state WHERE key NOT GLOB 'machine_label:*' AND key NOT GLOB 'machine_alias:*' AND key NOT GLOB 'machine_origin:*'`, `DELETE FROM artifact_export_queue`, `DELETE FROM artifact_publications`,
 			`DELETE FROM artifact_publication_revisions`, `DELETE FROM artifact_checkpoint_heads`, `DELETE FROM artifact_checkpoint_floors`,

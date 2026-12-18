@@ -78,6 +78,7 @@ describe("agentLabel", () => {
   it("uses explicit labels when defined on an agent entry", () => {
     expect(agentLabel("vscode-copilot")).toBe("VS Code Copilot");
     expect(agentLabel("qwen")).toBe("Qwen Code");
+    expect(agentLabel("alma")).toBe("Alma");
     expect(agentLabel("iflow")).toBe("iFlow");
     expect(agentLabel("freebuff-desktop")).toBe("Freebuff Desktop");
   });

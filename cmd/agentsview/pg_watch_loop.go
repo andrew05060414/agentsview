@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sync"
 	"time"
@@ -317,6 +318,13 @@ func (l *pushLoop) runNextTask(ctx context.Context, final bool) {
 			log.Printf("%s: push (%s) failed: %v", l.label, claim.reason, err)
 			completePushWaiters(claim.waiters, err)
 		} else {
+			// A long catch-up can acknowledge many pages before failing.
+			// Keep the claim pending, but back off only for consecutive
+			// attempts without a durable acknowledgement.
+			var progress interface{ ChronicleAcknowledged() bool }
+			if errors.As(err, &progress) && progress.ChronicleAcknowledged() {
+				l.retry = 0
+			}
 			l.recordPushFailure()
 			log.Printf(
 				"%s: push (%s) failed: %v (next retry in %s)",

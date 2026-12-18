@@ -79,6 +79,31 @@ func writeChromeReply(t *testing.T, conn net.Conn, id string, status int, body s
 	require.NoError(t, chromehost.WriteFrame(conn, payload))
 }
 
+func TestChromeHostConversationChangedEventQueuesOnlyValidChatGPTIDs(t *testing.T) {
+	srv := testServer(t, 5*time.Second)
+	_, conn := testChromeConnection(t, srv)
+	queue := make(chan string, 4)
+	srv.chrome.mu.Lock()
+	srv.chrome.events = queue
+	srv.chrome.mu.Unlock()
+	for _, event := range []map[string]any{
+		{"version": chromehost.Version, "kind": "conversation_changed", "platform": "gemini-apps", "id": "22222222-2222-4222-8222-222222222222"},
+		{"version": chromehost.Version, "kind": "conversation_changed", "platform": "chatgpt", "id": "draft"},
+		{"version": chromehost.Version, "kind": "conversation_changed", "platform": "chatgpt", "id": "22222222-2222-4222-8222-222222222222"},
+	} {
+		payload, err := json.Marshal(event)
+		require.NoError(t, err)
+		require.NoError(t, chromehost.WriteFrame(conn, payload))
+	}
+	select {
+	case id := <-queue:
+		assert.Equal(t, "22222222-2222-4222-8222-222222222222", id)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "valid ChatGPT change event was not queued")
+	}
+	assert.Empty(t, queue, "wrong-platform and invalid IDs must not enter the refresh queue")
+}
+
 func TestChromeHostSyncPrivateReplies(t *testing.T) {
 	srv := testServer(t, 5*time.Second)
 	_, conn := testChromeConnection(t, srv)
@@ -95,6 +120,9 @@ func TestChromeHostSyncPrivateReplies(t *testing.T) {
 		{"/api/organizations/11111111-1111-4111-8111-111111111111/chat_conversations_v2?limit=50&offset=0", "list_all.json"},
 		{"/api/organizations/11111111-1111-4111-8111-111111111111/chat_conversations/22222222-2222-4222-8222-222222222222?tree=True&rendering_mode=messages&consistency=strong&render_all_tools=true&include_inline_comparison=true", "detail.json"},
 		{"/api/organizations/11111111-1111-4111-8111-111111111111/chat_conversations/22222222-2222-4222-8222-222222222223?tree=True&rendering_mode=messages&consistency=strong&render_all_tools=true&include_inline_comparison=true", "detail.json"},
+		// The importer verifies that the signed-in organizations did not
+		// change before it attaches the account to the imported chats.
+		{"/api/organizations", "organizations.json"},
 	} {
 		id, path := readChromeRequest(t, conn)
 		require.Equal(t, fixture.path, path)
@@ -165,6 +193,33 @@ func TestBrowserSyncRequiresChromeWithoutRelay(t *testing.T) {
 	srv.mux.ServeHTTP(response, req)
 	assert.Equal(t, http.StatusBadRequest, response.Code)
 	assert.Contains(t, response.Body.String(), "ChatGPT Sync requires browser=chrome")
+}
+
+func TestGeminiBrowserSyncRequiresExactlyOneAccount(t *testing.T) {
+	srv := testServer(t, 5*time.Second)
+	for _, tc := range []struct{ query, want string }{
+		{"browser=chrome", "gemini_account"},
+		{"browser=chrome&gemini_account=0123456789ab", "gemini_account"},
+		{"browser=chrome&gemini_account=0123456789ab&gemini_slot=99", "gemini_slot"},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/import/gemini-apps/sync?"+tc.query, nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		response := httptest.NewRecorder()
+		srv.mux.ServeHTTP(response, req)
+		assert.Contains(t, []int{http.StatusBadRequest, http.StatusUnprocessableEntity}, response.Code, tc.query)
+		assert.Contains(t, response.Body.String(), tc.want)
+	}
+}
+
+func TestChatGPTTargetedSyncRejectsOtherPlatform(t *testing.T) {
+	srv := testServer(t, 5*time.Second)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+		"/api/v1/import/claude-ai/sync?browser=chrome&conversation_id=22222222-2222-4222-8222-222222222222", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	response := httptest.NewRecorder()
+	srv.mux.ServeHTTP(response, req)
+	assert.Equal(t, http.StatusBadRequest, response.Code)
+	assert.Contains(t, response.Body.String(), "only for ChatGPT")
 }
 
 func TestClaudeAISyncRefusesInvalidOrganizations(t *testing.T) {

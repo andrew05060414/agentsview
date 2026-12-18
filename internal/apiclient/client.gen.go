@@ -4446,7 +4446,9 @@ func (c *Client) PostAPIV1ImportPlatformSyncStreamWithResponse(ctx context.Conte
 	var err error
 
 	queryEncoding := map[string]runtime.QueryEncoding{
-		"browser": {Style: "form", Explode: &[]bool{false}[0]},
+		"browser":         {Style: "form", Explode: &[]bool{false}[0]},
+		"conversation_id": {Style: "form", Explode: &[]bool{false}[0]},
+		"gemini_account":  {Style: "form", Explode: &[]bool{false}[0]},
 	}
 	reqParams := runtime.RequestOptionsParameters{
 		RequestURL:    c.apiClient.GetBaseURL() + "/api/v1/import/{platform}/sync",
@@ -26161,6 +26163,14 @@ type GetAPIV1FrictionPatternsQuery struct {
 type PostAPIV1ImportPlatformSyncQuery struct {
 	// Browser Fetch through the Chrome extension. Required except for claude-ai, which a client can relay
 	Browser *PostAPIV1ImportPlatformSyncQueryBrowser `json:"browser,omitempty"`
+
+	// ConversationID Refresh exactly this saved ChatGPT conversation UUID
+	ConversationID *uuid.UUID `json:"conversation_id,omitempty"`
+
+	// GeminiAccount Refresh only the Gemini account with this 12-character SHA-256 fingerprint
+	GeminiAccount *string `json:"gemini_account,omitempty"`
+	// GeminiSlot The one Gemini /u/N account slot to verify and read
+	GeminiSlot *string `json:"gemini_slot,omitempty"`
 }
 
 func (p PostAPIV1ImportPlatformSyncQuery) Validate() error {
@@ -26171,6 +26181,19 @@ func (p PostAPIV1ImportPlatformSyncQuery) Validate() error {
 				errors = errors.Append("Browser", err)
 			}
 		}
+	}
+	if p.ConversationID != nil {
+		if v, ok := any(p.ConversationID).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("ConversationID", err)
+			}
+		}
+	}
+	if err := runtime.ValidatePattern(p.GeminiAccount, `^[0-9a-f]{12}$`); err != nil {
+		errors = errors.Append("GeminiAccount", err)
+	}
+	if err := runtime.ValidatePattern(p.GeminiSlot, `^[0-9]$`); err != nil {
+		errors = errors.Append("GeminiSlot", err)
 	}
 	if len(errors) == 0 {
 		return nil

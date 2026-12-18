@@ -245,6 +245,8 @@ func isInsufficientPrivilege(err error) bool {
 // Sync manages push-only sync from local SQLite to a remote
 // PostgreSQL database.
 type Sync struct {
+	chronicleBatch         *chronicleBatch
+	afterChronicleCommit   func() error // failure injection between remote commit and local receipt
 	pg                     *sql.DB
 	local                  *db.DB
 	syncState              syncStateStore

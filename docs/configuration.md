@@ -827,6 +827,7 @@ keeps the default directories.
 | Amp (deprecated)      | `~/.local/share/amp/threads/`                                                                                                                                    | Historical local JSON thread files                                                                                                                            |
 | Antigravity (IDE)     | `~/.gemini/antigravity/`, `~/.gemini/antigravity-ide/`                                                                                                           | SQLite database per session, or the plaintext `brain/<uuid>/.system_generated/logs/transcript.jsonl` for a conversation with no database                      |
 | Antigravity CLI       | `~/.gemini/antigravity-cli/`, `~/.t3/userdata/providers/antigravity/` (or `$T3CODE_HOME/userdata/providers/antigravity/`)                                        | SQLite `conversations/<uuid>.db`, `<uuid>.trajectory.json` sidecars, or encrypted `.pb` files plus `brain/` and `history.jsonl`                               |
+| Alma                  | `~/AppData/Roaming/alma/` (Windows), `~/Library/Application Support/alma/` (macOS), `~/.local/share/alma/` (Linux)                                               | SQLite `chat_threads.db`, one session per non-incognito thread                                                                                                |
 | Augure Code           | `~/.augure/sessions/`                                                                                                                                            | Codex-format JSONL per session                                                                                                                                |
 | Augure Desktop 3 beta | (platform-specific, see below)                                                                                                                                   | Hermes-format `state.db` and `sessions/` transcripts                                                                                                          |
 | Claude Code           | `~/.claude/projects/`                                                                                                                                            | JSONL per session                                                                                                                                             |
@@ -1079,6 +1080,14 @@ already synced from it. HTTP remote sync stays disabled for Omnigent because
 edit made directly in `chat.db` can be deferred by the immediate
 filesystem-event sync and picked up by the next scheduled reconciliation pass or
 an explicit resync.
+
+**Alma.** AgentsView reads Alma top-level chat threads from `chat_threads.db`
+under `%APPDATA%/alma/` (Windows), `~/Library/Application Support/alma/` (macOS),
+or `~/.local/share/alma/` (Linux). To override the default directory, set
+`ALMA_DIR` or `agents.alma.dirs`. Incognito threads and internal subagent worker
+rows are excluded, while active branch messages, thinking blocks, tool calls/results,
+and per-message usage are preserved. Remote raw/file sync stays disabled for Alma
+because `chat_threads.db` co-locates provider credentials and OAuth tokens.
 
 **VS Code Copilot default directories.**
 

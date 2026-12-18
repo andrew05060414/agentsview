@@ -112,6 +112,18 @@ func TestBatchedDependencyFingerprintMatchesPerSession(t *testing.T) {
 				"dependency fingerprint %s (usageKnown=%t)", id, usageKnown)
 			byUsageKnown[usageKnown] = got
 		}
+		syncer := &Sync{local: local, machine: "test"}
+		snapshot, err := syncer.loadPushSnapshot(ctx, id)
+		if id == "dep-missing" {
+			require.ErrorContains(t, err, "disappeared")
+			continue
+		}
+		require.NoError(t, err)
+		usage := snapshotUsageFingerprint(snapshot.Usage)
+		require.Equal(t, usageFPs[id], usage)
+		actual, err := syncer.snapshotFingerprint(snapshot, nil, usage, "marker", state.externalParents[id])
+		require.NoError(t, err)
+		assert.Equal(t, syncer.mirrorFingerprint(snapshot.Session, usage, "marker", byUsageKnown[true], state.externalParents[id]), actual, "materialized and batched checkpoints must match for %s", id)
 		assert.Equal(t, byUsageKnown[true], byUsageKnown[false],
 			"usage fallback must match the prefetched fingerprint for %s", id)
 	}

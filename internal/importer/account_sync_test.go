@@ -44,7 +44,20 @@ func syncGrokTest(ctx context.Context, store BrowserSyncStore, fetch BrowserFetc
 }
 
 func syncGeminiTest(ctx context.Context, store BrowserSyncStore, fetch BrowserFetch, opts BrowserSyncOptions, cb *ImportCallbacks) (ImportStats, error) {
-	return syncGeminiApps(ctx, store, withoutAccount(fetch), opts, cb)
+	if opts.GeminiAccount == "" {
+		opts.GeminiAccount = "0123456789ab"
+	}
+	if opts.GeminiAccountSlot < 0 || opts.GeminiAccountSlot > 9 {
+		opts.GeminiAccountSlot = 0
+	}
+	base := withoutAccount(fetch)
+	fetch = func(ctx context.Context, path string) (BrowserResponse, error) {
+		if slot := geminiSlotPattern.FindStringSubmatch(path); slot != nil && slot[2] == geminiRequest(geminiAccountRequest, "", "") {
+			return accountReply(opts.GeminiAccount), nil
+		}
+		return base(ctx, path)
+	}
+	return syncGeminiApps(ctx, store, fetch, opts, cb)
 }
 
 // accountReply is the extension's answer to an identity request: the first
@@ -238,74 +251,71 @@ func (g *geminiAccounts) fetch(_ context.Context, path string) (BrowserResponse,
 }
 
 func TestSyncGeminiWalksSignedInAccounts(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		slots []BrowserResponse
-		want  []string // account label of each synced slot's chat
-		asked []int
-	}{
-		{
-			name:  "stops at the first slot without a token",
-			slots: []BrowserResponse{accountReply("00000000000a"), accountReply("00000000000b")},
-			want:  []string{"gemini-apps:00000000000a", "gemini-apps:00000000000b"},
-			asked: []int{0, 0, 1, 1, 2},
-		},
-		{
-			name:  "stops at a repeated identity",
-			slots: []BrowserResponse{accountReply("00000000000a"), accountReply("00000000000a")},
-			want:  []string{"gemini-apps:00000000000a"},
-			asked: []int{0, 0, 1},
-		},
-		{
-			name:  "stops at an unrecognized identity after the first slot",
-			slots: []BrowserResponse{accountReply("00000000000a"), accountReply("")},
-			want:  []string{"gemini-apps:00000000000a"},
-			asked: []int{0, 0, 1},
-		},
-		{
-			name:  "first slot syncs unlabelled without an identity",
-			slots: []BrowserResponse{accountReply("")},
-			want:  []string{""},
-			asked: []int{0, 1},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			d := testDB(t)
-			fake := &geminiAccounts{t: t, slots: tc.slots}
-			stats, err := syncGeminiApps(t.Context(), d, fake.fetch, BrowserSyncOptions{}, nil)
-			require.NoError(t, err)
-			assert.Equal(t, len(tc.want), stats.Imported)
-			for slot, want := range tc.want {
-				assert.Equal(t, want, sessionAccount(t, d, "gemini-apps:"+geminiSlotChat(slot)), "slot %d", slot)
-			}
-			assert.Equal(t, tc.asked, fake.asked)
-		})
-	}
+	d := testDB(t)
+	fake := &geminiAccounts{t: t, slots: []BrowserResponse{accountReply("000000000000"), accountReply("00000000000b")}}
+	_, err := syncGeminiApps(t.Context(), d, fake.fetch, BrowserSyncOptions{}, nil)
+	require.ErrorContains(t, err, "requires one selected account fingerprint and slot")
+	assert.Empty(t, fake.asked, "unscoped Sync must not inspect any Google account")
 }
 
-func TestSyncGeminiAccountLimit(t *testing.T) {
+func TestSyncGeminiSelectedAccountSlotChanges(t *testing.T) {
 	d := testDB(t)
-	slots := make([]BrowserResponse, 12)
-	for i := range slots {
-		slots[i] = accountReply(fmt.Sprintf("%012x", i+1))
-	}
-	fake := &geminiAccounts{t: t, slots: slots}
-	stats, err := syncGeminiApps(t.Context(), d, fake.fetch, BrowserSyncOptions{}, nil)
+	fake := &geminiAccounts{t: t, slots: []BrowserResponse{accountReply("00000000000a"), accountReply("00000000000b")}}
+	opts := BrowserSyncOptions{GeminiAccount: "00000000000a", GeminiAccountSlot: 0}
+	stats, err := syncGeminiApps(t.Context(), d, fake.fetch, opts, nil)
 	require.NoError(t, err)
-	assert.Equal(t, 10, stats.Imported, "at most ten account slots are read")
+	assert.Equal(t, 1, stats.Imported)
+	fake.slots[0], fake.slots[1] = fake.slots[1], fake.slots[0]
+	_, err = syncGeminiApps(t.Context(), d, fake.fetch, opts, nil)
+	require.ErrorContains(t, err, "verification failed")
+	opts.GeminiAccountSlot = 1
+	stats, err = syncGeminiApps(t.Context(), d, fake.fetch, opts, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, stats.Imported)
+	assert.Equal(t, "gemini-apps:00000000000a", sessionAccount(t, d, "gemini-apps:"+geminiSlotChat(0)))
+	assert.Equal(t, "gemini-apps:00000000000a", sessionAccount(t, d, "gemini-apps:"+geminiSlotChat(1)))
+}
+
+func TestSyncGeminiSelectedAccountNeverExpandsAndStopsOnVerification(t *testing.T) {
+	t.Run("selected fingerprint only", func(t *testing.T) {
+		d := testDB(t)
+		fake := &geminiAccounts{t: t, slots: []BrowserResponse{accountReply("00000000000a"), accountReply("00000000000b"), accountReply("00000000000c")}}
+		stats, err := syncGeminiApps(t.Context(), d, fake.fetch, BrowserSyncOptions{GeminiAccount: "00000000000b", GeminiAccountSlot: 1}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, 1, stats.Imported)
+		assert.Equal(t, []int{1, 1}, fake.asked, "only the selected slot is verified and rechecked")
+		unselected, err := d.GetSessionFull(t.Context(), "gemini-apps:"+geminiSlotChat(0))
+		require.NoError(t, err)
+		assert.Nil(t, unselected)
+		assert.Equal(t, "gemini-apps:00000000000b", sessionAccount(t, d, "gemini-apps:"+geminiSlotChat(1)))
+	})
+
+	t.Run("verification stops the selected account", func(t *testing.T) {
+		d := testDB(t)
+		base := &geminiAccounts{t: t, slots: []BrowserResponse{accountReply("00000000000a"), accountReply("00000000000b"), accountReply("00000000000c")}}
+		fetch := func(ctx context.Context, path string) (BrowserResponse, error) {
+			match := geminiSlotPattern.FindStringSubmatch(path)
+			if match != nil && match[1] == "1" && match[2] == geminiRequest(geminiListRequest, "", "") {
+				return BrowserResponse{Status: 403}, nil
+			}
+			return base.fetch(ctx, path)
+		}
+		_, err := syncGeminiApps(t.Context(), d, fetch, BrowserSyncOptions{GeminiAccount: "00000000000b", GeminiAccountSlot: 1}, nil)
+		require.ErrorContains(t, err, "HTTP 403")
+		assert.NotContains(t, base.asked, 2, "verification must not probe another account")
+	})
 }
 
 func TestSyncGeminiAccountSlotsSwapped(t *testing.T) {
 	d := testDB(t)
 	fake := &geminiAccounts{t: t, slots: []BrowserResponse{accountReply("00000000000a"), accountReply("00000000000b")}}
-	_, err := syncGeminiApps(t.Context(), d, fake.fetch, BrowserSyncOptions{}, nil)
+	_, err := syncGeminiApps(t.Context(), d, fake.fetch, BrowserSyncOptions{GeminiAccount: "00000000000a", GeminiAccountSlot: 0}, nil)
 	require.NoError(t, err)
 
-	// The browser now lists the accounts in the other order, so slot 0's
-	// chat is reported by account b. A set label is kept.
+	// When the selected account moves to a different slot, the old slot is
+	// rejected without probing the newly located account.
 	fake.slots[0], fake.slots[1] = fake.slots[1], fake.slots[0]
-	_, err = syncGeminiApps(t.Context(), d, fake.fetch, BrowserSyncOptions{}, nil)
-	require.NoError(t, err)
+	_, err = syncGeminiApps(t.Context(), d, fake.fetch, BrowserSyncOptions{GeminiAccount: "00000000000a", GeminiAccountSlot: 0}, nil)
+	require.ErrorContains(t, err, "verification failed")
 	assert.Equal(t, "gemini-apps:00000000000a", sessionAccount(t, d, "gemini-apps:"+geminiSlotChat(0)))
-	assert.Equal(t, "gemini-apps:00000000000b", sessionAccount(t, d, "gemini-apps:"+geminiSlotChat(1)))
 }

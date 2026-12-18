@@ -7857,6 +7857,9 @@ func sqliteSyncTimestampExpr(expr trustedSQLiteExpr) string {
 // fingerprint inputs from the same committed archive version.
 type SessionMirrorSnapshot struct {
 	Session             Session
+	ExternalParent      string
+	Total               *SessionUsageTotal
+	Friction            []FrictionFinding
 	IsLaunched          bool
 	Messages            []Message
 	Usage               []UsageEvent
@@ -7888,6 +7891,15 @@ func (db *DB) loadSessionMirrorSnapshot(ctx context.Context, id string, afterSes
 		afterSession()
 	}
 	result := &SessionMirrorSnapshot{Session: *session}
+	if result.Total, err = sessionUsageTotalWithQuerier(ctx, tx, id); err != nil {
+		return nil, err
+	}
+	if result.Friction, err = sessionFrictionWithQuerier(ctx, tx, id); err != nil {
+		return nil, err
+	}
+	if err = tx.QueryRowContext(ctx, "SELECT parent_session_id FROM session_external_parents WHERE session_id=?", id).Scan(&result.ExternalParent); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
 	if err := tx.QueryRowContext(ctx, `SELECT `+activityLaunchedSQL()+` FROM sessions s WHERE s.id = ?`, id).Scan(&result.IsLaunched); err != nil {
 		return nil, err
 	}

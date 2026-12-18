@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -396,6 +397,23 @@ func TestSyncBrowserRouteIsSSEOnly(t *testing.T) {
 	require.Contains(t, op.Responses, "200")
 	assert.Len(t, op.Responses["200"].Content, 1)
 	assert.Contains(t, op.Responses["200"].Content, "text/event-stream")
+	var hasConversation, hasGeminiAccount, hasGeminiSlot bool
+	for _, parameter := range op.Parameters {
+		if parameter.Name == "conversation_id" && parameter.In == "query" {
+			hasConversation = true
+		}
+		if parameter.Name == "gemini_account" && parameter.In == "query" {
+			hasGeminiAccount = true
+		}
+		if parameter.Name == "gemini_slot" && parameter.In == "query" {
+			hasGeminiSlot = true
+		}
+	}
+	assert.True(t, hasConversation)
+	assert.True(t, hasGeminiAccount)
+	assert.True(t, hasGeminiSlot)
+	status := requireOpenAPIOperation(t, spec, "get", "/api/v1/import/chatgpt/web-sync")
+	assert.Contains(t, status.Responses, "200")
 }
 
 func TestSyncRemotesRouteIsStreaming(t *testing.T) {
@@ -1090,6 +1108,10 @@ func TestClickHousePushRejectsPlaintextTargetBeforeStream(t *testing.T) {
 	assert.Contains(t, err.Error(), "allow_insecure")
 }
 
+type acknowledgedPushFailure struct{ error }
+
+func (acknowledgedPushFailure) ChronicleAcknowledged() bool { return true }
+
 // A push error tells the client whether the copy started, in both response
 // shapes, so a watch can keep a --full request that no push started.
 func TestRunPushStreamReportsWhetherThePushStarted(t *testing.T) {
@@ -1097,9 +1119,12 @@ func TestRunPushStreamReportsWhetherThePushStarted(t *testing.T) {
 		for _, tt := range []struct {
 			err     error
 			started bool
+			ack     bool
 		}{
-			{storage.PushNotStartedError{Err: errors.New("resync failed")}, false},
-			{errors.New("copy failed"), true},
+			{storage.PushNotStartedError{Err: errors.New("resync failed")}, false, false},
+			{errors.New("copy failed"), true, false},
+			{fmt.Errorf("push: %w", acknowledgedPushFailure{errors.New("copy failed")}), true, true},
+			{storage.PushNotStartedError{Err: acknowledgedPushFailure{errors.New("resync failed")}}, false, false},
 		} {
 			t.Run(fmt.Sprintf("%s started=%t", accept, tt.started), func(t *testing.T) {
 				recorder := httptest.NewRecorder()
@@ -1118,6 +1143,8 @@ func TestRunPushStreamReportsWhetherThePushStarted(t *testing.T) {
 				require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(payload)), &body))
 				assert.Equal(t, tt.err.Error(), body.Error)
 				assert.Equal(t, tt.started, body.PushStarted)
+				assert.Equal(t, tt.ack, body.ChronicleAcknowledged)
+				assert.Equal(t, tt.ack, strings.Contains(payload, `"chronicle_acknowledged"`))
 			})
 		}
 	}
@@ -1309,4 +1336,103 @@ func TestReplicaPushSkipsIfUnchangedOnlyForChangePushes(t *testing.T) {
 	assert.False(t, got[0].SkipIfUnchanged, "a catch-up push does its upkeep")
 	assert.True(t, got[1].SkipIfUnchanged, "a watch-batch push may skip")
 	assert.True(t, got[2].SkipIfUnchanged, "an archive-change push may skip")
+}
+
+func TestChronicleJournalDoesNotWaitForBackgroundPricing(t *testing.T) {
+	f := newSyncRouteFixture(t)
+	var prices int
+	f.srv.ensurePricing = func(context.Context, *db.DB) error { prices++; return nil }
+	id, err := f.db.GetDatabaseID(t.Context())
+	require.NoError(t, err)
+	cfg, err := json.Marshal(db.ChronicleConfig{Mode: "active", Target: "test", DatabaseID: id})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(f.db.Path()+".chronicle.json", cfg, 0600))
+	var got []storage.PushOptions
+	replica := stubReplica{newPusher: func() (storage.Pusher, error) {
+		return failingPusher{opts: &got}, nil
+	}}
+	target := &daemonReplicaTarget{URL: "postgres://127.0.0.1:5432/agentsview?sslmode=disable", MachineName: "test"}
+	for _, noSourceSync := range []bool{false, true} {
+		body := daemonPushRequest{Replica: target, NoSourceSync: noSourceSync, NoVectors: true}
+		stream, err := f.srv.humaReplicaPush(t.Context(), replica, &daemonPushInput{Body: body})
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/push/pg", nil)
+		request.Header.Set("Accept", "text/event-stream")
+		if noSourceSync {
+			request.Header.Set("X-Agentsview-Archive-Watch", "live")
+		}
+		stream.Body(humago.NewContext(&huma.Operation{}, request, recorder))
+		require.NotContains(t, recorder.Body.String(), "event: error")
+	}
+	require.Len(t, got, 2)
+	require.Zero(t, prices)
+	require.False(t, got[0].SkipMaintenance)
+	require.True(t, got[1].SkipMaintenance)
+}
+
+func TestChronicleWakeWithoutBroadcast(t *testing.T) {
+	f := newSyncRouteFixture(t)
+	ctx := t.Context()
+	_, err := f.db.StartChronicle(ctx, "target")
+	require.NoError(t, err)
+	now := time.Now()
+	var w journalWake
+	require.False(t, w.due(ctx, f.db, now))
+	add := func(id string) {
+		require.NoError(t, f.db.Update(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, "INSERT INTO chronicle_enqueue VALUES(?,'1','upsert')", id)
+			return err
+		}))
+	}
+	add("active")
+	require.True(t, w.due(ctx, f.db, now))
+	require.False(t, w.due(ctx, f.db, now.Add(time.Second)))
+	require.True(t, w.due(ctx, f.db, now.Add(6*time.Second)))
+	add("active")
+	require.True(t, w.due(ctx, f.db, now.Add(7*time.Second)))
+	require.NoError(t, f.db.Update(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "UPDATE chronicle_outbox SET digest='sealed'")
+		return err
+	}))
+	add("active")
+	require.False(t, w.due(ctx, f.db, now.Add(8*time.Second)))
+	add("independent")
+	require.NoError(t, f.db.Update(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<20) INSERT INTO chronicle_outbox(session_id,revision,op,retry_at) SELECT 'held-'||x,'1','upsert',unixepoch()+600 FROM n")
+		return err
+	}))
+	require.True(t, w.due(ctx, f.db, now.Add(9*time.Second)))
+}
+
+type countedJournalPusher struct {
+	failingPusher
+	closed int
+}
+
+func (p *countedJournalPusher) Close() error { p.closed++; return nil }
+
+func TestChronicleWarmConnectionBoundaries(t *testing.T) {
+	var slot journalPusherSlot
+	key := journalTarget{scope: "a", aliases: map[string]string{"one": "first"}}
+	a := new(countedJournalPusher)
+	slot.put(key, a)
+	require.Same(t, a, slot.take(key))
+	require.Nil(t, slot.take(key))
+	slot.put(key, a)
+	key.aliases["one"] = "second"
+	require.Nil(t, slot.take(key))
+	require.Equal(t, 1, a.closed)
+	b := new(countedJournalPusher)
+	slot.put(key, b)
+	key.target.Schema = "new"
+	require.Nil(t, slot.take(key))
+	require.Equal(t, 1, b.closed)
+	c := new(countedJournalPusher)
+	slot.put(key, c)
+	slot.close()
+	require.Equal(t, 1, c.closed)
+	d := new(countedJournalPusher)
+	slot.put(key, d)
+	require.Equal(t, 1, d.closed)
 }

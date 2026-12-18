@@ -27,7 +27,31 @@ type pushSessionOwner struct {
 	OwnerMarker string
 }
 
+// Boundaries into the existing streams, never a second copy of the text.
+// Each field is recorded while its row is decoded, so arbitrary delimiters
+// in model names, token data or tool identifiers are safe.
+type journalOffsets map[string]map[int]*[7][2]int
+
+func (o journalOffsets) record(id string, ordinal, field, start, end int) {
+	if o == nil {
+		return
+	}
+	if o[id] == nil {
+		o[id] = make(map[int]*[7][2]int)
+	}
+	row := o[id][ordinal]
+	if row == nil {
+		row = new([7][2]int)
+		o[id][ordinal] = row
+	}
+	if row[field][1] == 0 {
+		row[field][0] = start
+	}
+	row[field][1] = end
+}
+
 type pushMessageComparison struct {
+	offsets                 journalOffsets
 	MessageContentHash      map[string]string
 	MessageRoleTime         map[string]string
 	MessageFlags            map[string]string
@@ -353,7 +377,7 @@ func readPushSessionMessageComparisons(
 	sessionIDs []string,
 	includeFriction bool,
 ) (*pushMessageComparison, error) {
-	return readPushSessionMessageComparisonsWithConn(ctx, nil, tx, sessionIDs, includeFriction)
+	return readPushSessionMessageComparisonsWithConn(ctx, nil, tx, sessionIDs, includeFriction, false)
 }
 
 func readPushSessionMessageComparisonsWithConn(
@@ -361,7 +385,7 @@ func readPushSessionMessageComparisonsWithConn(
 	conn *sql.Conn,
 	tx *sql.Tx,
 	sessionIDs []string,
-	includeFriction bool,
+	includeFriction, journal bool,
 ) (*pushMessageComparison, error) {
 	comparisons := &pushMessageComparison{
 		MessageContentHash:      make(map[string]string, len(sessionIDs)),
@@ -376,6 +400,9 @@ func readPushSessionMessageComparisonsWithConn(
 		Owners:                  make(map[string]pushSessionOwner, len(sessionIDs)),
 	}
 
+	if journal {
+		comparisons.offsets = make(journalOffsets)
+	}
 	for i := 0; i < len(sessionIDs); i += pushComparisonBatchSize {
 		end := min(i+pushComparisonBatchSize, len(sessionIDs))
 		chunk := sessionIDs[i:end]
@@ -385,7 +412,7 @@ func readPushSessionMessageComparisonsWithConn(
 			wave1 = append(wave1, pushFrictionComparisonQuery(chunk, comparisons.Friction, comparisons.Owners))
 		}
 		wave1 = append(wave1,
-			pushMessageContentHashQuery(chunk, comparisons.MessageContentHash),
+			pushMessageContentHashQuery(chunk, comparisons.MessageContentHash, comparisons.offsets),
 			pushUsageEventFingerprintQuery(chunk, comparisons.UsageEventFingerprint),
 		)
 		if err := runPGBatchQueries(ctx, conn, tx, wave1); err != nil {
@@ -402,12 +429,12 @@ func readPushSessionMessageComparisonsWithConn(
 			continue
 		}
 		wave2 := []pgBatchQuery{
-			pushMessageRoleTimeQuery(eligible, comparisons.MessageRoleTime),
-			pushMessageFlagQuery(eligible, comparisons.MessageFlags),
-			pushMessageDialogueQuery(eligible, comparisons.MessageDialogue),
-			pushMessageTokenQuery(eligible, comparisons.MessageTokenFingerprint),
-			pushToolCallFingerprintQuery(eligible, comparisons.ToolCallFingerprint),
-			pushToolResultEventFingerprintQuery(eligible, comparisons.ToolResultFingerprint),
+			pushMessageRoleTimeQuery(eligible, comparisons.MessageRoleTime, comparisons.offsets),
+			pushMessageFlagQuery(eligible, comparisons.MessageFlags, comparisons.offsets),
+			pushMessageDialogueQuery(eligible, comparisons.MessageDialogue, comparisons.offsets),
+			pushMessageTokenQuery(eligible, comparisons.MessageTokenFingerprint, comparisons.offsets),
+			pushToolCallFingerprintQuery(eligible, comparisons.ToolCallFingerprint, comparisons.offsets),
+			pushToolResultEventFingerprintQuery(eligible, comparisons.ToolResultFingerprint, comparisons.offsets),
 		}
 		if err := runPGBatchQueries(ctx, conn, tx, wave2); err != nil {
 			return nil, err
@@ -482,7 +509,7 @@ func sessionFrictionUnchanged(
 
 func pushMessageContentHashQuery(
 	sessionIDs []string,
-	out map[string]string,
+	out map[string]string, offsets journalOffsets,
 ) pgBatchQuery {
 	return pgBatchQuery{
 		sql: `
@@ -507,7 +534,9 @@ func pushMessageContentHashQuery(
 					b = &strings.Builder{}
 					builders[sessionID] = b
 				}
+				start := b.Len()
 				fmt.Fprintf(b, "%d|%d|%s;", ordinal, contentLength, content)
+				offsets.record(sessionID, ordinal, 0, start, b.Len())
 			}
 			if err := rows.Err(); err != nil {
 				return err
@@ -522,7 +551,7 @@ func pushMessageContentHashQuery(
 
 func pushMessageRoleTimeQuery(
 	sessionIDs []string,
-	out map[string]string,
+	out map[string]string, offsets journalOffsets,
 ) pgBatchQuery {
 	return pgBatchQuery{
 		sql: `
@@ -553,10 +582,12 @@ func pushMessageRoleTimeQuery(
 					b = &strings.Builder{}
 					builders[sessionID] = b
 				}
+				start := b.Len()
 				fmt.Fprintf(
 					b, "%d|%d:%s|%d:%s;",
 					ordinal, len(role), role, len(timestampText), timestampText,
 				)
+				offsets.record(sessionID, ordinal, 1, start, b.Len())
 			}
 			if err := rows.Err(); err != nil {
 				return err
@@ -571,7 +602,7 @@ func pushMessageRoleTimeQuery(
 
 func pushMessageFlagQuery(
 	sessionIDs []string,
-	out map[string]string,
+	out map[string]string, offsets journalOffsets,
 ) pgBatchQuery {
 	return pgBatchQuery{
 		sql: `
@@ -600,10 +631,12 @@ func pushMessageFlagQuery(
 					b = &strings.Builder{}
 					builders[sessionID] = b
 				}
+				start := b.Len()
 				fmt.Fprintf(
 					b, "%d|%t|%t|%t|%s;", ordinal, isSystem, hasThinking,
 					hasToolUse, thinkingText,
 				)
+				offsets.record(sessionID, ordinal, 2, start, b.Len())
 			}
 			if err := rows.Err(); err != nil {
 				return err
@@ -618,7 +651,7 @@ func pushMessageFlagQuery(
 
 func pushMessageTokenQuery(
 	sessionIDs []string,
-	out map[string]string,
+	out map[string]string, offsets journalOffsets,
 ) pgBatchQuery {
 	return pgBatchQuery{
 		sql: `
@@ -656,6 +689,7 @@ func pushMessageTokenQuery(
 					b = &strings.Builder{}
 					builders[sessionID] = b
 				}
+				start := b.Len()
 				fmt.Fprintf(
 					b,
 					"%d|%d:%s|%d:%s|%d:%s|%d:%s|%d|%d|%t|%t|%s|%s|"+
@@ -675,6 +709,7 @@ func pushMessageTokenQuery(
 					len(srcParentUUID), srcParentUUID,
 					isSidechain, isCompactBoundary,
 				)
+				offsets.record(sessionID, ordinal, 4, start, b.Len())
 			}
 			if err := rows.Err(); err != nil {
 				return err
@@ -689,7 +724,7 @@ func pushMessageTokenQuery(
 
 func pushToolCallFingerprintQuery(
 	sessionIDs []string,
-	out map[string]string,
+	out map[string]string, offsets journalOffsets,
 ) pgBatchQuery {
 	return pgBatchQuery{
 		sql: `
@@ -726,6 +761,7 @@ func pushToolCallFingerprintQuery(
 					b = &strings.Builder{}
 					builders[sessionID] = b
 				}
+				start := b.Len()
 				db.AppendToolCallFingerprintFields(b, db.ToolCallFingerprintFields{
 					MessageOrdinal:      messageOrdinal,
 					CallIndex:           callIndex,
@@ -742,6 +778,7 @@ func pushToolCallFingerprintQuery(
 					ObservedRepeat:      observedRepeat,
 					SequenceEnding:      sequenceEnding,
 				})
+				offsets.record(sessionID, messageOrdinal, 5, start, b.Len())
 			}
 			if err := rows.Err(); err != nil {
 				return err
@@ -797,25 +834,9 @@ func pushUsageEventFingerprintQuery(
 				if occurredAt.Valid {
 					occurred = FormatISO8601(occurredAt.Time)
 				}
-				record := fmt.Sprintf(
-					"%t|%d|%d:%s|%d:%s|%d:%s|%d|%d|%d|%d|%d|%t|%d|%d:%s|%d:%s|%d:%s|%d:%s;",
-					ordinal.Valid,
-					ordinal.Int64,
-					len(source), source,
-					len(model), model,
-					len(providerID), providerID,
-					inputTokens,
-					outputTokens,
-					cacheCreationInputTokens,
-					cacheReadInputTokens,
-					reasoningTokens,
-					cost.Valid,
-					cost.Int64,
-					len(costStatus), costStatus,
-					len(costSource), costSource,
-					len(occurred), occurred,
-					len(dedupKey.String), dedupKey.String,
-				)
+				record := usageFingerprintRecord(ordinal, source, model, providerID, inputTokens, outputTokens,
+					cacheCreationInputTokens, cacheReadInputTokens, reasoningTokens, cost,
+					costStatus, costSource, occurred, dedupKey.String)
 				records[sessionID] = append(records[sessionID], record)
 			}
 			if err := rows.Err(); err != nil {
@@ -832,7 +853,7 @@ func pushUsageEventFingerprintQuery(
 
 func pushToolResultEventFingerprintQuery(
 	sessionIDs []string,
-	out map[string]string,
+	out map[string]string, offsets journalOffsets,
 ) pgBatchQuery {
 	return pgBatchQuery{
 		sql: `
@@ -866,6 +887,7 @@ func pushToolResultEventFingerprintQuery(
 					b = &strings.Builder{}
 					builders[sessionID] = b
 				}
+				start := b.Len()
 				timestampText := ""
 				if timestamp.Valid {
 					timestampText = FormatISO8601(timestamp.Time)
@@ -888,6 +910,7 @@ func pushToolResultEventFingerprintQuery(
 					content,
 					len(timestampText), timestampText,
 				)
+				offsets.record(sessionID, messageOrdinal, 6, start, b.Len())
 			}
 			if err := rows.Err(); err != nil {
 				return err
@@ -902,7 +925,7 @@ func pushToolResultEventFingerprintQuery(
 
 func pushMessageDialogueQuery(
 	sessionIDs []string,
-	out map[string]string,
+	out map[string]string, offsets journalOffsets,
 ) pgBatchQuery {
 	return pgBatchQuery{
 		sql: `SELECT session_id, ordinal, sha256(convert_to(COALESCE(dialogue_text, content), 'UTF8'))
@@ -923,7 +946,9 @@ func pushMessageDialogueQuery(
 					b = &strings.Builder{}
 					builders[id] = b
 				}
+				start := b.Len()
 				fmt.Fprintf(b, "%d|%s;", ordinal, dialogue)
+				offsets.record(id, ordinal, 3, start, b.Len())
 			}
 			if err := rows.Err(); err != nil {
 				return err
@@ -1001,4 +1026,26 @@ func (c *pushMessageComparison) messageFields(id string) db.MessageComparisonFie
 		ContentHash: c.MessageContentHash[id], RoleTime: c.MessageRoleTime[id], Flags: c.MessageFlags[id], Dialogue: c.MessageDialogue[id],
 		Token: c.MessageTokenFingerprint[id], ToolCalls: c.ToolCallFingerprint[id], ToolResults: c.ToolResultFingerprint[id],
 	}
+}
+
+func usageFingerprintRecord(ordinal sql.NullInt64, source, model, providerID string, inputTokens, outputTokens, cacheCreationInputTokens, cacheReadInputTokens, reasoningTokens int, cost sql.NullInt64, costStatus, costSource, occurred, dedupKey string) string {
+	return fmt.Sprintf(
+		"%t|%d|%d:%s|%d:%s|%d:%s|%d|%d|%d|%d|%d|%t|%d|%d:%s|%d:%s|%d:%s|%d:%s;",
+		ordinal.Valid,
+		ordinal.Int64,
+		len(source), source,
+		len(model), model,
+		len(providerID), providerID,
+		inputTokens,
+		outputTokens,
+		cacheCreationInputTokens,
+		cacheReadInputTokens,
+		reasoningTokens,
+		cost.Valid,
+		cost.Int64,
+		len(costStatus), costStatus,
+		len(costSource), costSource,
+		len(occurred), occurred,
+		len(dedupKey), dedupKey,
+	)
 }

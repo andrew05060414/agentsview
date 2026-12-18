@@ -237,6 +237,14 @@ func watchBatchReconciliationError(
 	return &watchBatchApplyError{cause: cause, retry: retry, deferOnly: deferOnly}
 }
 
+func onlyMissingCheckInterrupted(err error, stats *SyncStats) bool {
+	incomplete, ok := err.(*incompleteReconciliationError)
+	return ok && incomplete.interrupted && incomplete.failures == 0 && incomplete.deferred == 0 &&
+		incomplete.cause == nil && !incomplete.overflow && len(incomplete.paths) == 0 &&
+		len(incomplete.completed) > 0 && stats.ProcessingComplete() &&
+		len(stats.vanishedSources) == 0 && len(stats.Warnings) == 0
+}
+
 func composeWatchBatchErrors(phases ...error) error {
 	var present []error
 	for _, phase := range phases {
@@ -278,6 +286,7 @@ func composeWatchBatchErrors(phases ...error) error {
 		combined.FullSync = combined.FullSync || batch.FullSync
 		combined.LostEvents = combined.LostEvents || batch.LostEvents
 		combined.StartupCatchup = combined.StartupCatchup || batch.StartupCatchup
+		combined.finishMissingCheck = combined.finishMissingCheck || batch.finishMissingCheck
 		combined.Reasons |= batch.Reasons
 	}
 	if combined.FullSync {
@@ -574,8 +583,15 @@ func (e *Engine) applyWatchBatchLocked(
 	}
 	var reconcilePhaseErr error
 	if len(reconcileRoots) > 0 {
+		// The first pass gave live writes priority and lost its evidence
+		// for missing sources. Give only its retry an uninterrupted scan.
+		// Live callers stay queued; the changed-path phase above still yields.
+		reconcileCtx := ctx
+		if batch.finishMissingCheck {
+			reconcileCtx = context.WithValue(ctx, noHandoffKey{}, true)
+		}
 		reconcileStats, tombstoned, _, reconcileErr := e.reconcileScopedWatchRootsLocked(
-			ctx, "", reconcileRoots, false, plan.lostEvents, nil,
+			reconcileCtx, "", reconcileRoots, false, plan.lostEvents, nil,
 		)
 		mergeSyncStats(&stats, reconcileStats)
 		changed = changed || reconcileStats.hasSessionChanges() || tombstoned > 0
@@ -583,6 +599,15 @@ func (e *Engine) applyWatchBatchLocked(
 			reconcilePhaseErr = watchBatchReconciliationError(
 				reconcileErr, nil, reconcileRoots, plan.full, plan.lostEvents, plan.reasons,
 			)
+			if incomplete, ok := errors.AsType[*incompleteReconciliationError](reconcileErr); ok && incomplete.interrupted {
+				if retry, ok := errors.AsType[*watchBatchApplyError](reconcilePhaseErr); ok {
+					retry.retry.finishMissingCheck = true
+					if pathPhaseErr == nil && len(titleRetry.Paths) == 0 && ctx.Err() == nil &&
+						stats.ProcessingComplete() && onlyMissingCheckInterrupted(reconcileErr, &reconcileStats) {
+						retry.retry.LostEvents = false
+					}
+				}
+			}
 			_, localised := parser.IncompleteDiscoveryScopes(reconcileErr)
 			if preparation.prepared && localised && reconcileStats.Failed == 0 &&
 				reconcileStats.Deferred == 0 && !reconcileStats.Aborted {
