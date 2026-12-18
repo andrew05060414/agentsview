@@ -5301,7 +5301,7 @@ func (e *Engine) reconcileWatchRootsStreamedLocked(
 	handoffState, _ := ctx.Value(handoffPassKey{}).(*handoffPassState)
 	yielded := handoffState != nil && handoffState.yielded.Load()
 	canTombstoneCompletedScopes :=
-		!yielded && retErr == nil && len(stats.vanishedSources) == 0 &&
+		retErr == nil && len(stats.vanishedSources) == 0 &&
 			(failures > 0 || stats.Deferred > 0 || stats.OnlyFileFailures()) &&
 			(stats.Failed == 0 || stats.OnlyFileFailures()) && !stats.Aborted
 	if failures > 0 || stats.Deferred > 0 || stats.OnlyFileFailures() {

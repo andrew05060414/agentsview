@@ -239,9 +239,9 @@ func watchBatchReconciliationError(
 
 func onlyMissingCheckInterrupted(err error, stats *SyncStats) bool {
 	incomplete, ok := err.(*incompleteReconciliationError)
-	return ok && incomplete.interrupted && incomplete.failures == 0 && incomplete.deferred == 0 &&
+	return ok && (incomplete.interrupted || incomplete.yieldOnly) && incomplete.failures == 0 && incomplete.deferred == 0 &&
 		incomplete.cause == nil && !incomplete.overflow && len(incomplete.paths) == 0 &&
-		len(incomplete.completed) > 0 && stats.ProcessingComplete() &&
+		(len(incomplete.completed) > 0 || incomplete.yieldOnly) && stats.ProcessingComplete() &&
 		len(stats.vanishedSources) == 0 && len(stats.Warnings) == 0
 }
 
@@ -599,7 +599,7 @@ func (e *Engine) applyWatchBatchLocked(
 			reconcilePhaseErr = watchBatchReconciliationError(
 				reconcileErr, nil, reconcileRoots, plan.full, plan.lostEvents, plan.reasons,
 			)
-			if incomplete, ok := errors.AsType[*incompleteReconciliationError](reconcileErr); ok && incomplete.interrupted {
+			if incomplete, ok := errors.AsType[*incompleteReconciliationError](reconcileErr); ok && (incomplete.interrupted || incomplete.yieldOnly) {
 				if retry, ok := errors.AsType[*watchBatchApplyError](reconcilePhaseErr); ok {
 					retry.retry.finishMissingCheck = true
 					if pathPhaseErr == nil && len(titleRetry.Paths) == 0 && ctx.Err() == nil &&

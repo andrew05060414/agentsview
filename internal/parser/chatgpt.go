@@ -356,17 +356,8 @@ func buildChatGPTMessages(
 		}
 	}
 
-	filtered := msgs[:0]
-	for _, m := range msgs {
-		if m.Role == RoleAssistant && !m.IsSystem &&
-			strings.TrimSpace(m.Content) == "" &&
-			strings.TrimSpace(m.ThinkingText) == "" {
-			continue
-		}
-		m.Ordinal = len(filtered)
-		filtered = append(filtered, m)
-	}
-	return filtered, lastModel
+	// dropEmptyChatGPTReplies renumbers ordinals once empty replies go.
+	return msgs, lastModel
 }
 
 // dropEmptyChatGPTReplies removes assistant rows that have nothing to show.

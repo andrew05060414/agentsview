@@ -814,9 +814,10 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // source and session identities are unchanged.)
 // (232: separate Copilot CLI subagent transcripts and usage.)
 // (233: store images from user prompts.)
+// (234: fork-only Alma and Antigravity CLI output on top of 233.)
 const (
 	codexUsageClassificationDataVersion = 204
-	dataVersion                         = 233
+	dataVersion                         = 234
 )
 
 const archiveOnlyVersionBase = 1 << 20

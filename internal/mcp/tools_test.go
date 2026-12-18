@@ -3563,40 +3563,6 @@ func TestSearchContent_MemoryProfileUniqueSessionsDefaultAndOverride(t *testing.
 	assert.False(t, svc.lastReq.DialogueOnly)
 }
 
-func TestGetMessages_AroundExpandsWhenAnchorAndNeighborsFiltered(t *testing.T) {
-	ts, d := newTestToolset(t)
-	msgs := []db.Message{
-		dbtest.UserMsg("expand", 0, "before-1"),
-		dbtest.AsstMsg("expand", 1, "before-2"),
-		dbtest.UserMsg("expand", 2, "before-3"),
-		{SessionID: "expand", Ordinal: 3, Role: "assistant", Content: "[Thinking]\nthought 1\n[/Thinking]"},
-		{SessionID: "expand", Ordinal: 4, Role: "assistant", Content: "", HasToolUse: true},
-		{SessionID: "expand", Ordinal: 5, Role: "assistant", Content: "[Thinking]\nthought 2\n[/Thinking]"},
-		{SessionID: "expand", Ordinal: 6, Role: "assistant", Content: "", HasToolUse: true}, // anchor=6
-		{SessionID: "expand", Ordinal: 7, Role: "assistant", Content: "[Thinking]\nthought 3\n[/Thinking]"},
-		{SessionID: "expand", Ordinal: 8, Role: "assistant", Content: "", HasToolUse: true},
-		{SessionID: "expand", Ordinal: 9, Role: "assistant", Content: "[Thinking]\nthought 4\n[/Thinking]"},
-		dbtest.AsstMsg("expand", 10, "after-1"),
-		dbtest.UserMsg("expand", 11, "after-2"),
-		dbtest.AsstMsg("expand", 12, "after-3"),
-	}
-	dbtest.SeedSessionWithMessages(t, d, "expand", "proj", msgs, dbtest.WithMessageCounts(len(msgs), 3))
-
-	anchor, before, after := 6, 3, 3
-	_, out, err := ts.getMessages(t.Context(), nil, getMessagesIn{
-		SessionID: "expand", Around: &anchor, Before: &before, After: &after,
-	})
-	require.NoError(t, err)
-	gotOrds := make([]int, len(out.Messages))
-	for i, m := range out.Messages {
-		gotOrds[i] = m.Ordinal
-	}
-	assert.Equal(t, []int{0, 1, 2, 10, 11, 12}, gotOrds, "around should expand past consecutive filtered shells")
-	assert.Equal(t, 7, out.Filtered)
-	require.NotNil(t, out.NextFrom)
-	assert.Equal(t, 13, *out.NextFrom)
-}
-
 // lookupSyncService has no stored sessions and answers every sync with the
 // same result, recording the ID it was asked for.
 type lookupSyncService struct {

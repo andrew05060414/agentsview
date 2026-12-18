@@ -1478,7 +1478,8 @@ func (t *toolset) searchContent(
 			return nil, searchContentOut{}, err
 		}
 		req.Sources = sources
-	} else if listMessages {
+	} else if !listing || listMessages {
+		// This fork searches message text by default; locations widen it.
 		req.Sources = []string{"messages"}
 	}
 	ctx, cancel := service.ContentSearchContext(ctx, t.svc, req)
