@@ -363,6 +363,32 @@ describe("SearchStore", () => {
     }
   });
 
+  it("refreshes retained hybrid results when automated sessions are turned off", async () => {
+    const store = createSearchStore(memoryStorage());
+    store.restore(true);
+    store.setMode("hybrid");
+    searchService.getApiV1SearchContent
+      .mockResolvedValueOnce(
+        contentResult([contentMatch("human", 1, 1), contentMatch("review", 2, 0.9)]),
+      )
+      .mockResolvedValueOnce(contentResult([contentMatch("human", 1, 1)]));
+    store.search("needle", "alpha");
+    await runDebounce();
+    expect(searchService.getApiV1SearchContent).toHaveBeenCalledWith(
+      expect.objectContaining({ include_automated: true }),
+      expect.anything(),
+    );
+
+    store.retain({ query: "needle", project: "alpha", selectedIndex: 1 });
+    expect(store.restore(false)?.selectedIndex).toBe(0);
+    await flushMicrotasks();
+    expect(searchService.getApiV1SearchContent).toHaveBeenLastCalledWith(
+      expect.objectContaining({ pattern: "needle", project: "alpha", include_automated: false }),
+      expect.anything(),
+    );
+    expect(store.results.map((result) => result.session_id)).toEqual(["human"]);
+  });
+
   it.each(["semantic", "hybrid"] as const)(
     "calls content search with exact %s request and trimmed pattern",
     async (mode: SearchMode) => {
@@ -382,7 +408,7 @@ describe("SearchStore", () => {
           project: "semantic-project",
           limit: 120,
           include_one_shot: true,
-          include_automated: true,
+          include_automated: mode === "semantic",
         },
         expect.objectContaining({
           signal: expect.anything(),
@@ -424,11 +450,7 @@ describe("SearchStore", () => {
           project: "alpha",
           date_from: "2026-07-01",
           date_to: "2026-07-14",
-          ...(mode === "fulltext"
-            ? {}
-            : {
-                timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-              }),
+          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         }),
         expect.anything(),
       );
@@ -438,6 +460,7 @@ describe("SearchStore", () => {
       const params = request.mock.calls.at(-1)![0];
       expect(params).not.toHaveProperty("date_from");
       expect(params).not.toHaveProperty("date_to");
+      expect(params).not.toHaveProperty("timezone");
       expect(request).toHaveBeenCalledTimes(3);
     },
   );

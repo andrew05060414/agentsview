@@ -396,6 +396,11 @@ func (db *DB) RunDeferredMaintenance(ctx context.Context) error {
 		return err
 	}
 	if err := db.runDeferredWriterStep(ctx, func(w *writerHandle) error {
+		return backfillToolCallReadFilePathsLocked(ctx, w)
+	}); err != nil {
+		return err
+	}
+	if err := db.runDeferredWriterStep(ctx, func(w *writerHandle) error {
 		return db.backfillCommitLinksLocked(ctx, w)
 	}); err != nil {
 		return err
@@ -424,6 +429,11 @@ func (db *DB) RunDeferredMaintenance(ctx context.Context) error {
 			return err
 		}
 		return db.markTokenCoverageRepairDoneLocked(ctx, w)
+	}); err != nil {
+		return err
+	}
+	if err := db.runDeferredWriterStep(ctx, func(w *writerHandle) error {
+		return db.backfillSessionGitBranchFromSnapshotsLocked(ctx, w)
 	}); err != nil {
 		return err
 	}

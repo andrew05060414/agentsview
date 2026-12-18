@@ -1976,6 +1976,51 @@ func TestSessionDateFilterUsesRequestedTimezoneAndDefaultsToUTC(t *testing.T) {
 	assertBodyContains(t, w, "invalid timezone: Fake/Zone")
 }
 
+func TestSearchDateRangeUsesRequestedTimezone(t *testing.T) {
+	te := setup(t)
+	te.requireFTS(t)
+	for _, slot := range []struct{ id, minute string }{
+		{"634", "2026-12-02T01:01"},
+		{"633", "2026-12-02T09:01"},
+		{"632", "2026-12-03T01:01"},
+	} {
+		te.seedSession(t, slot.id, "project", 4, func(s *db.Session) {
+			s.StartedAt = new(slot.minute + ":00Z")
+			s.EndedAt = new(slot.minute + ":03Z")
+			s.SessionName = new("maplefield " + slot.id)
+			s.UserMessageCount = 2
+		})
+		te.seedMessages(t, slot.id, 4, func(i int, m *db.Message) {
+			m.Timestamp = fmt.Sprintf("%s:%02dZ", slot.minute, i)
+			if m.Role == "user" {
+				m.Content = "alderfield " + slot.id
+				m.ContentLength = len(m.Content)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, params string
+		want         []string
+	}{
+		{"UTC default", "", []string{"634", "633"}},
+		{"Los Angeles", "&timezone=America%2FLos_Angeles", []string{"633", "632"}},
+		{"Los Angeles recency", "&timezone=America%2FLos_Angeles&sort=recency", []string{"633", "632"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, query := range []string{"alderfield", "maplefield"} {
+				w := te.get(t, "/api/v1/search?q="+query+"&date_from=2026-12-02&date_to=2026-12-02"+tc.params)
+				assertStatus(t, w, http.StatusOK)
+				var ids []string
+				for _, hit := range decode[searchResponse](t, w).Results {
+					ids = append(ids, hit.SessionID)
+				}
+				assert.ElementsMatch(t, tc.want, ids, "query %s", query)
+			}
+		})
+	}
+}
+
 func TestContentSearchDateFilterUsesRequestedTimezone(t *testing.T) {
 	te := setup(t)
 	te.seedSession(t, "search-new-york-previous-day", "my-app", 2, func(s *db.Session) {
@@ -2323,6 +2368,36 @@ func TestSearch_InvalidParams(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			w := te.get(t, tt.path)
 			assertStatus(t, w, http.StatusBadRequest)
+		})
+	}
+}
+
+// A query that starts with a quote reaches FTS5 as written, so a malformed one
+// is the caller's mistake, as it is in content search, not a server failure.
+func TestSearch_MalformedQuotedQueryIsBadRequest(t *testing.T) {
+	te := setup(t)
+	te.requireFTS(t)
+	te.seedSession(t, "s1", "my-app", 1)
+	te.seedMessages(t, "s1", 1, func(_ int, m *db.Message) {
+		m.Role = "user"
+		m.Content = "fix the invoice rounding"
+		m.ContentLength = len(m.Content)
+	})
+
+	tests := []struct {
+		name  string
+		query string
+	}{
+		{"UnclosedQuote", "q=%22invoice"},
+		{"UnclosedQuoteNewestFirst", "q=%22invoice&sort=recency"},
+		{"DanglingAnd", "q=%22invoice%22%20AND"},
+		{"UnclosedGroup", "q=%22invoice%22%20OR%20("},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := te.get(t, "/api/v1/search?"+tt.query)
+			assertStatus(t, w, http.StatusBadRequest)
+			assert.Contains(t, w.Body.String(), "invalid FTS query")
 		})
 	}
 }
@@ -6649,4 +6724,28 @@ func TestFrictionEnableCapability(t *testing.T) {
 		_, err := os.Stat(filepath.Join(te.dataDir, "config.toml"))
 		assert.True(t, os.IsNotExist(err))
 	})
+}
+
+func TestSearchLongTokenSnippet(t *testing.T) {
+	te := setup(t)
+	te.requireFTS(t)
+	te.seedSession(t, "long-snippet", "project", 2)
+	te.seedMessages(t, "long-snippet", 2, func(i int, m *db.Message) {
+		if i == 1 {
+			m.Content = "quartzmark " + strings.Repeat("x", 100000) + " tailmarker"
+			m.ContentLength = len(m.Content)
+		}
+	})
+	for _, query := range []string{"quartzmark", "tailmarker"} {
+		t.Run(query, func(t *testing.T) {
+			w := te.get(t, "/api/v1/search?q="+query+"&limit=1")
+			assertStatus(t, w, http.StatusOK)
+			resp := decode[searchResponse](t, w)
+			require.Len(t, resp.Results, 1)
+			hit := resp.Results[0]
+			assert.LessOrEqual(t, len(hit.Snippet), 512)
+			assert.Contains(t, hit.Snippet, "<mark>"+query+"</mark>")
+			assert.Equal(t, 1, hit.Ordinal)
+		})
+	}
 }

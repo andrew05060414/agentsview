@@ -509,7 +509,7 @@ func TestPGSearchSQL_PartialIndexAndBigmLike(t *testing.T) {
 		DialogueOnly:  true,
 	}
 	pb := &paramBuilder{}
-	branch, err := pgMessagesBranch(f, escapeLike(f.Pattern), pb)
+	branch, err := pgMessagesBranch(t.Context(), f, escapeLike(f.Pattern), pb, "")
 	require.NoError(t, err)
 	assert.Contains(t, branch, "m.role IN ('user', 'assistant') AND NOT m.is_system")
 	assert.Contains(t, branch, `COALESCE(m.dialogue_text, m.content) LIKE $1 ESCAPE E'\\'`)
@@ -531,7 +531,7 @@ func TestPGSearchSQL_PartialIndexAndBigmLike(t *testing.T) {
 	wpb := &paramBuilder{}
 	from := "FROM messages m JOIN scoped s ON s.id = m.session_id WHERE " +
 		pgMessageVisibilityPred(fWords, true)
-	cte := pgWordMatches(fWords, words, false, from, wpb)
+	cte := pgWordMatches(fWords, words, false, from, wpb, false)
 	assert.Contains(t, cte, "m.role IN ('user', 'assistant') AND NOT m.is_system")
 	assert.Contains(t, cte, `COALESCE(m.dialogue_text, m.content) ILIKE $`)
 	assert.Contains(t, cte, `COALESCE(m.dialogue_text, m.content) LIKE $`)

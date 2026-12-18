@@ -64,7 +64,7 @@ func newDoctorMemoryCommand() *cobra.Command {
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := applyMemoryTargetEnv(cmd, "memory"); err != nil {
+			if err := applyMemoryTargetEnv(cmd); err != nil {
 				return err
 			}
 			selection := doctorMemorySelection(cmd)
@@ -213,6 +213,12 @@ func inspectDoctorAgentSetup(ctx context.Context, client doctorMemoryClientStatu
 	client.Hook = doctorMemoryComponentStatus{}
 	for i := range report.Rows {
 		row := &report.Rows[i]
+		if row.Piece == "hooks" && row.State == agentsetup.StateForeign {
+			// Kit's foreign reason and advice can contain the command or config path.
+			row.Reason = foreignMemoryHookReason
+			row.NextStep = ""
+			row.ConfigPath = ""
+		}
 		if row.Piece == "mcp agentsview" {
 			row.ConfigPath = ""
 			if row.State == agentsetup.StateFailed || row.State == agentsetup.StateUnknown {
@@ -273,11 +279,13 @@ func inspectDoctorMemoryPluginMCP(root string) doctorMemoryComponentStatus {
 		relative string
 		required []string
 	}{
+		// Either tool profile serves memory; older packages ran the memory
+		// profile and current ones run the full one.
 		{relative: ".mcp.json", required: []string{
-			`"mcpServers"`, `"agentsview"`, `"--profile"`, `"memory"`,
+			`"mcpServers"`, `"agentsview"`, `"mcp"`,
 		}},
 		{relative: ".claude-plugin/plugin.json", required: []string{
-			`"mcpServers"`, `"agentsview"`, `"--profile"`, `"memory"`,
+			`"mcpServers"`, `"agentsview"`, `"mcp"`,
 		}},
 		{relative: ".codex-plugin/plugin.json", required: []string{
 			`"mcpServers"`, `"./.mcp.json"`,
@@ -292,7 +300,7 @@ func inspectDoctorMemoryPluginMCP(root string) doctorMemoryComponentStatus {
 		}
 		for _, required := range check.required {
 			if !bytes.Contains(body, []byte(required)) {
-				return doctorMemoryComponentStatus{Status: service.MemoryPartial, Reason: "wrong_profile"}
+				return doctorMemoryComponentStatus{Status: service.MemoryPartial, Reason: "invalid"}
 			}
 		}
 	}

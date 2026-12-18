@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -122,10 +123,22 @@ func (e *Engine) projectIdentityObservationForWrite(
 }
 
 // Worktree associations are verified when the session file is parsed; when the checkout can't be verified then, the relationship stays unknown until the file changes or a full resync.
-func (e *Engine) projectIdentityObservationForFullParse(pw pendingWrite, s db.Session) (export.ProjectIdentityObservation, bool) {
+func (e *Engine) projectIdentityObservationForFullParse(ctx context.Context, pw pendingWrite, s db.Session) (export.ProjectIdentityObservation, bool) {
 	obs, ok := e.projectIdentityObservationForWrite(pw, s)
 	if ok && !obs.OriginImported {
 		obs = e.withSourceRecordedRoot(obs, pw, s)
+		if strings.TrimSpace(s.GitBranch) == "" && s.ID != "" {
+			if reader, ok := e.archiveStore.(interface {
+				ListSessionProjectIdentitySnapshotsByID(context.Context, []string) (map[string]export.ProjectIdentityObservation, error)
+			}); ok {
+				if snaps, err := reader.ListSessionProjectIdentitySnapshotsByID(ctx, []string{s.ID}); err == nil {
+					if oldSnap, ok := snaps[s.ID]; ok && oldSnap.CheckoutState != "" && oldSnap.CheckoutState != export.CheckoutUnknown {
+						obs.CheckoutState = oldSnap.CheckoutState
+						obs.GitBranch = oldSnap.GitBranch
+					}
+				}
+			}
+		}
 	}
 	return obs, ok
 }
@@ -607,6 +620,17 @@ func repositoryPathForGitContext(
 	return filepath.Clean(repositoryPath)
 }
 
+const maxGitHEADBytes = 4 << 10
+
+func hasASCIIControlByte(s string) bool {
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func readGitCheckout(
 	gitDir string, mayProbe func(string) bool,
 ) (export.CheckoutState, string) {
@@ -619,17 +643,26 @@ func readGitCheckout(
 	if !mayProbe(headPath) {
 		return export.CheckoutUnknown, ""
 	}
-	data, err := os.ReadFile(headPath)
+	f, err := os.Open(headPath)
 	if err != nil {
+		return export.CheckoutUnknown, ""
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxGitHEADBytes+1))
+	if err != nil || len(data) > maxGitHEADBytes {
 		return export.CheckoutUnknown, ""
 	}
 	head := strings.TrimSpace(string(data))
 	const branchPrefix = "ref: refs/heads/"
 	if after, ok := strings.CutPrefix(head, branchPrefix); ok {
+		if hasASCIIControlByte(after) {
+			return export.CheckoutUnknown, ""
+		}
 		branch := strings.TrimSpace(after)
 		if branch != "" {
 			return export.CheckoutBranch, branch
 		}
+		return export.CheckoutUnknown, ""
 	}
 	if head != "" {
 		return export.CheckoutDetached, ""

@@ -40,9 +40,10 @@ func ValidateTermsFilter(f ContentSearchFilter) error {
 	return ValidateContentSearchScope(f.Scope)
 }
 
-// termsSQLFragments holds the SQL that differs between the backends that
-// implement terms mode. Everything else in the query is shared so the
-// exchange definition cannot drift between them.
+// termsSQLFragments holds the dialect-specific SQL of the SQLite terms
+// queries. PostgreSQL builds its own query (BuildTermsSearchSQLPG) on the
+// same exchange definition; the backend parity tests hold the two to the
+// same rows.
 type termsSQLFragments struct {
 	systemPrefix               func(contentCol, roleCol string) string
 	messageText, prefilterText string
@@ -63,18 +64,26 @@ var termsSQLByDialect = map[string]termsSQLFragments{
 		sessionSort:   "COALESCE(s.ended_at, s.started_at, s.created_at)",
 		orderBySort:   "julianday(sort_ts) DESC",
 	},
-	"postgres": {
-		systemPrefix:  PostgresSystemPrefixSQL,
-		messageText:   "COALESCE(m.dialogue_text, m.content)",
-		prefilterText: "COALESCE(dialogue_text, content)",
-		bodyAgg:       `STRING_AGG(content, E'\n' ORDER BY ordinal)`,
-		timestamp:     "m.timestamp",
-		sessionSort:   "COALESCE(s.ended_at, s.started_at, s.created_at)",
-		orderBySort:   "sort_ts DESC NULLS LAST",
-	},
 }
 
-// BuildTermsSearchSQL renders the terms-mode query for a dialect. It groups
+// termsScopeSQL renders the sessions WHERE clause that scopes a terms search,
+// with its bind arguments.
+func termsScopeSQL(f ContentSearchFilter, dialect QueryDialect) (string, []any) {
+	sf := ContentSessionFilter(f)
+	sf.ChildExemptOneShot = true
+	where, scopeArgs := BuildSessionBaseFilterSQL(sf, dialect)
+	b := NewQueryBuilder(dialect, len(scopeArgs))
+	if ids := NormalizeExcludeSessionIDs(f.ExcludeSessionIDs); len(ids) > 0 {
+		phs := make([]string, len(ids))
+		for i, id := range ids {
+			phs[i] = b.Add(id)
+		}
+		where += " AND id NOT IN (" + strings.Join(phs, ",") + ")"
+	}
+	return where, append(scopeArgs, b.Args()...)
+}
+
+// buildTermsSearchSQL renders the SQLite terms-mode query. It groups
 // embeddable user/assistant rows into a transient exchange: one user message
 // and the following assistant run on the same sidechain branch. Every term
 // must occur literally somewhere in that exchange. Tool and system content
@@ -95,223 +104,6 @@ var termsSQLByDialect = map[string]termsSQLFragments{
 // start_ordinal, timestamp, body, end_ordinal, relationship_type,
 // parent_session_id, is_sidechain, subordinate, machine, display_name.
 // ScanTermsMatches reads them.
-func BuildTermsSearchSQL(
-	f ContentSearchFilter, terms []string, dialect QueryDialect,
-) (string, []any, error) {
-	return buildTermsSearchSQL(f, terms, dialect)
-}
-
-// BuildPostgresTermsSearchSQL renders the terms-mode query for PostgreSQL.
-// The caller orders terms from most selective to least selective (lowest cost
-// first) so anchor_sessions resolves the rarest term via GIN indexes, and
-// top_turns / sub_turns lazily expand turns via LATERAL joins up to the
-// requested cursor window before STRING_AGG.
-func BuildPostgresTermsSearchSQL(
-	f ContentSearchFilter, terms []string, dialect QueryDialect,
-) (string, []any, error) {
-	frag, ok := termsSQLByDialect[dialect.name]
-	if !ok {
-		return "", nil, searchInputErrorf(
-			"search: terms mode is not supported on the %s backend", dialect.name)
-	}
-	return buildPostgresTermsAnchorSQL(f, terms, frag, dialect)
-}
-
-func buildPostgresTermsAnchorSQL(
-	f ContentSearchFilter, terms []string, frag termsSQLFragments, dialect QueryDialect,
-) (string, []any, error) {
-	where, scopeArgs := termsScopeSQL(f, dialect)
-	b := NewQueryBuilder(dialect, len(scopeArgs))
-
-	anchor := terms[0]
-	checkTerms := terms[1:]
-	need := max(0, f.Cursor) + max(0, f.Limit) + 1
-
-	text := func(alias string) string {
-		return "COALESCE(" + alias + ".dialogue_text, " + alias + ".content)"
-	}
-	// Concatenating an empty string on per-session filters stops PostgreSQL from
-	// picking global GIN BitmapAnd plans over cheap idx_messages_session_ordinal.
-	textUnindexed := func(alias string) string {
-		return "(" + text(alias) + " || '')"
-	}
-	notSys := func(alias string) string {
-		if dialect.name == "postgres" {
-			return "NOT " + alias + ".is_system"
-		}
-		return alias + ".is_system = " + dialect.falseLiteral
-	}
-	member := func(alias string) string {
-		return alias + ".role IN ('user','assistant') AND " + notSys(alias) + " AND " +
-			frag.systemPrefix(alias+".content", alias+".role")
-	}
-	turn := func(alias string) string {
-		return alias + ".role = 'user' AND " + notSys(alias) + " AND " +
-			frag.systemPrefix(alias+".content", alias+".role")
-	}
-	within := func(alias, exchange string) string {
-		return alias + ".session_id = " + exchange + ".session_id" +
-			" AND " + alias + ".ordinal >= " + exchange + ".start_ordinal" +
-			" AND (" + exchange + ".next_start IS NULL OR " + alias + ".ordinal < " + exchange + ".next_start)" +
-			" AND " + alias + ".is_sidechain = " + exchange + ".is_sidechain"
-	}
-
-	var ctes strings.Builder
-	fmt.Fprintf(&ctes, `raw_scoped AS (
-			SELECT s.id, s.project, s.agent, s.machine,
-				COALESCE(s.display_name, s.session_name) AS display_name,
-				s.transcript_revision AS transcript_revision,
-				s.relationship_type AS relationship_type,
-				COALESCE(s.parent_session_id,'') AS parent_session_id,
-				%s AS sort_ts,
-				(%s) AS sess_sub
-			FROM (SELECT * FROM sessions WHERE %s) s
-		), anchor_sessions AS MATERIALIZED (
-			SELECT DISTINCT m.session_id AS id
-			FROM messages m
-			WHERE m.role IN ('user','assistant') AND %s
-			  AND %s
-		)`,
-		frag.sessionSort, SubordinateSessionSQL("s"), where,
-		notSys("m"), b.ContainsPredicate(text("m"), anchor))
-
-	buildBranchCTE := func(name, scWhere, sidechainCond, subordinateLit string) {
-		var lateralTurnExists strings.Builder
-		for _, term := range checkTerms {
-			fmt.Fprintf(&lateralTurnExists, `
-				  AND EXISTS (
-					SELECT 1 FROM messages x
-					WHERE x.session_id = sc.id
-					  AND x.ordinal >= st.start_ordinal
-					  AND (nx.next_start IS NULL OR x.ordinal < nx.next_start)
-					  AND x.is_sidechain = st.is_sidechain
-					  AND %s
-					  AND %s
-				  )`, member("x"), b.ContainsPredicate(textUnindexed("x"), term))
-		}
-		anchorPred := b.ContainsPredicate(textUnindexed("h"), anchor)
-
-		lateralLimit := ""
-		if f.UniqueSessions {
-			lateralLimit = "\n\t\t\t\tLIMIT 1"
-		}
-
-		fmt.Fprintf(&ctes, `, %s AS MATERIALIZED (
-			SELECT sc.id AS session_id, sc.project, sc.agent, sc.machine,
-				sc.display_name, sc.transcript_revision, sc.relationship_type,
-				sc.parent_session_id, sc.sort_ts, %s AS subordinate,
-				t.start_ordinal, t.next_start, t.is_sidechain
-			FROM (
-				SELECT sc.*
-				FROM anchor_sessions a
-				JOIN raw_scoped sc ON sc.id = a.id
-				WHERE %s
-				ORDER BY %s, sc.id ASC
-				OFFSET 0
-			) sc
-			CROSS JOIN LATERAL (
-				SELECT st.start_ordinal, nx.next_start, st.is_sidechain
-				FROM (
-					SELECT DISTINCT h.is_sidechain, (
-						SELECT u.ordinal FROM messages u
-						WHERE u.session_id = sc.id AND u.ordinal <= h.ordinal
-						  AND u.is_sidechain = h.is_sidechain AND %s
-						ORDER BY u.ordinal DESC LIMIT 1
-					) AS start_ordinal
-					FROM messages h
-					WHERE h.session_id = sc.id AND %s AND %s
-					  AND %s
-					ORDER BY start_ordinal ASC, h.is_sidechain ASC
-					OFFSET 0
-				) st
-				CROSS JOIN LATERAL (
-					SELECT (
-						SELECT u.ordinal FROM messages u
-						WHERE u.session_id = sc.id AND u.ordinal > st.start_ordinal
-						  AND u.is_sidechain = st.is_sidechain AND %s
-						ORDER BY u.ordinal ASC LIMIT 1
-					) AS next_start
-					OFFSET 0
-				) nx
-				WHERE st.start_ordinal IS NOT NULL%s
-				ORDER BY st.start_ordinal ASC, st.is_sidechain ASC%s
-			) t
-			LIMIT %s
-		)`,
-			name, subordinateLit,
-			scWhere, strings.ReplaceAll(frag.orderBySort, "sort_ts", "sc.sort_ts"),
-			turn("u"), sidechainCond, member("h"), anchorPred,
-			turn("u"), lateralTurnExists.String(), lateralLimit,
-			b.Add(need))
-	}
-
-	includeTop := f.Scope != "subordinate"
-	includeSub := f.Scope != "top"
-	if includeTop {
-		buildBranchCTE("top_turns", "NOT sc.sess_sub", "NOT h.is_sidechain", dialect.falseLiteral)
-	}
-	if includeSub {
-		subWhere := dialect.trueLiteral
-		if includeTop {
-			subWhere = "(SELECT count(*) FROM top_turns) < " + b.Add(need)
-			if f.UniqueSessions {
-				subWhere += " AND NOT EXISTS (SELECT 1 FROM top_turns tt WHERE tt.session_id = sc.id)"
-			}
-		}
-		buildBranchCTE("sub_turns", subWhere, "(sc.sess_sub OR h.is_sidechain)", dialect.trueLiteral)
-	}
-
-	var pageSource string
-	switch {
-	case includeTop && includeSub:
-		pageSource = "(SELECT * FROM top_turns UNION ALL SELECT * FROM sub_turns) all_turns"
-	case includeTop:
-		pageSource = "top_turns"
-	default:
-		pageSource = "sub_turns"
-	}
-
-	order := "subordinate ASC, " + frag.orderBySort + ", session_id ASC, start_ordinal ASC"
-	pageCTE := `page AS (
-			SELECT * FROM ` + pageSource + `
-			ORDER BY ` + order + `
-			LIMIT ` + b.Add(f.Limit+1) + ` OFFSET ` + b.Add(f.Cursor) + `
-		)`
-
-	query := `
-		WITH ` + ctes.String() + `, ` + pageCTE + `
-		SELECT p.session_id, p.project, p.agent, p.transcript_revision, 'message', 'user',
-			p.start_ordinal, MIN(` + frag.timestamp + `),
-			STRING_AGG(` + text("m") + `, E'\n' ORDER BY m.ordinal), MAX(m.ordinal),
-			p.relationship_type, p.parent_session_id, p.is_sidechain, p.subordinate,
-			p.machine, p.display_name
-		FROM page p
-		JOIN messages m ON ` + within("m", "p") + ` AND ` + member("m") + `
-		GROUP BY p.session_id, p.project, p.agent, p.transcript_revision,
-			p.start_ordinal, p.relationship_type, p.parent_session_id,
-			p.is_sidechain, p.subordinate, p.machine, p.display_name, p.sort_ts
-		ORDER BY p.subordinate ASC, ` + frag.orderBySort + `, p.session_id ASC, p.start_ordinal ASC`
-	return query, append(scopeArgs, b.Args()...), nil
-}
-
-// termsScopeSQL renders the sessions WHERE clause that scopes a terms search,
-// with its bind arguments.
-func termsScopeSQL(f ContentSearchFilter, dialect QueryDialect) (string, []any) {
-	sf := ContentSessionFilter(f)
-	sf.ChildExemptOneShot = true
-	where, scopeArgs := BuildSessionBaseFilterSQL(sf, dialect)
-	b := NewQueryBuilder(dialect, len(scopeArgs))
-	if ids := NormalizeExcludeSessionIDs(f.ExcludeSessionIDs); len(ids) > 0 {
-		phs := make([]string, len(ids))
-		for i, id := range ids {
-			phs[i] = b.Add(id)
-		}
-		where += " AND id NOT IN (" + strings.Join(phs, ",") + ")"
-	}
-	return where, append(scopeArgs, b.Args()...)
-}
-
-// buildTermsSearchSQL renders the terms query.
 func buildTermsSearchSQL(
 	f ContentSearchFilter, terms []string, dialect QueryDialect,
 ) (string, []any, error) {
@@ -434,7 +226,7 @@ func buildTermsSearchSQL(
 	return query, append(scopeArgs, b.Args()...), nil
 }
 
-// ScanTermsMatches reads BuildTermsSearchSQL rows into a page. The timestamp
+// ScanTermsMatches reads terms query rows into a page. The timestamp
 // column's Go type differs per backend, so the caller supplies its scan
 // destination and a formatter that reads the value scanned for the current
 // row.

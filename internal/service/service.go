@@ -86,15 +86,16 @@ type SessionService interface {
 	CommitSessions(ctx context.Context, shas []string, origin string) (*db.CommitSessionList, error)
 	// ChildSessions lists the sub-agent and fork sessions whose parent is id.
 	ChildSessions(ctx context.Context, id string) ([]db.Session, error)
-	// RecentEdits pages edited files, newest edit first, with the sessions
-	// whose Edit/Write tool calls touched each file.
-	RecentEdits(ctx context.Context, f RecentEditsFilter) (*db.RecentEditsResult, error)
+	// RecentFileActivity pages paths by their latest matching tool call
+	// and includes the sessions that made those calls.
+	RecentFileActivity(ctx context.Context, f RecentFileActivityFilter) (*db.RecentFileActivityResult, error)
 	Sync(ctx context.Context, in SyncInput) (*SessionDetail, error)
 	Watch(ctx context.Context, id string) (<-chan Event, error)
 	Stats(ctx context.Context, f StatsFilter) (*SessionStats, error)
 	Search(ctx context.Context, req SearchRequest) (*SessionSearchResult, error)
 	SearchContent(ctx context.Context, req ContentSearchRequest) (*ContentSearchResult, error)
 	UsageSummary(ctx context.Context, req UsageRequest) (*UsageSummaryResult, error)
+	UsageHourly(ctx context.Context, req UsageRequest) (*UsageHourlyResult, error)
 	// SessionUsage returns one session's token usage and cost with its
 	// full breakdown, or nil when the session does not exist. It reads the
 	// archive as stored and never refreshes source transcripts.
@@ -172,6 +173,7 @@ type SecretFindingList struct {
 type SearchRequest struct {
 	DateFrom string `json:"date_from,omitempty"`
 	DateTo   string `json:"date_to,omitempty"`
+	Timezone string `json:"timezone,omitempty"`
 	Query    string `json:"query"`
 	Project  string `json:"project,omitempty"`
 	// ProjectKey selects one project by its opaque key instead of Project.
@@ -464,6 +466,12 @@ const SessionModelFilterAPIVersion = 59
 // per branch; older daemons ignore the request and return no branch totals.
 const UsageBranchBreakdownsAPIVersion = 68
 
+// UsageHourlyAPIVersion is the first daemon API that serves /api/v1/usage/hourly.
+const UsageHourlyAPIVersion = 75
+
+// FileActivityAPIVersion introduces the shared response fields for reads and edits.
+const FileActivityAPIVersion = 77
+
 // LauncherStartAPIVersion is the first daemon API that respects launcher start times.
 const LauncherStartAPIVersion = 46
 
@@ -612,17 +620,18 @@ type ToolCall struct {
 	ResultLength      int    `json:"result_length"`
 }
 
-// RecentEditsFilter parameterises RecentEdits. Search matches a
-// case-insensitive file path substring; Limit counts files, not edits.
-type RecentEditsFilter struct {
-	Project string
-	Search  string
-	Limit   int
-	Offset  int
+// RecentFileActivityFilter selects calls by project and category.
+// Search matches a case-insensitive path substring. Limit counts files.
+type RecentFileActivityFilter struct {
+	Project  string
+	Search   string
+	Category string // exact tool category; empty selects Edit and Write
+	Limit    int
+	Offset   int
 }
 
-// recentEditsPerFile matches the inline edit cap of GET /api/v1/recent-edits.
-const recentEditsPerFile = 20
+// recentCallsPerFile matches the inline call cap of GET /api/v1/recent-edits.
+const recentCallsPerFile = 20
 
 // ToolCallList mirrors {tool_calls, count}.
 type ToolCallList struct {

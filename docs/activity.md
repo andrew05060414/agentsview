@@ -4,9 +4,8 @@ description: Activity, concurrency, and session-time reporting in AgentsView
 ---
 
 Use **Activity** to see when agents ran, how much work overlapped, and what it
-cost, and break down a period by project, model, agent, machine, or session.
-Open it from the **Activity** button in the header or go directly to
-`/activity`.
+cost, and break down a period by project, model, agent, or session. Open it from
+the **Activity** button in the header or go directly to `/activity`.
 
 ![Default daily Activity view](/docs/assets/generated/screenshots/activity-page.png)
 
@@ -37,13 +36,15 @@ wider than Activity can represent.
 You can also scope the report with these filters:
 
 - **Project.** Typeahead project filter.
+- **Branch.** Searchable Git branch filter. Selecting a branch name matches that
+  branch across projects unless a **Project** filter is also active.
 - **Agent.** Dropdown of all agents present in the activity data.
 - **Machine.** Dropdown of synced machine names.
 - **Automation.** **All Sessions**, **Interactive**, or **Automated**.
 
 AgentsView writes your filter and range state to the URL using query parameters
-such as `preset`, `date`, `from`, `to`, `window_days`, `project`, `agent`,
-`machine`, and `automation`.
+such as `preset`, `date`, `from`, `to`, `window_days`, `project`, `git_branch`,
+`agent`, `machine`, and `automation`.
 
 ## Summary cards
 

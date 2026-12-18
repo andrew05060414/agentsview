@@ -56,7 +56,7 @@ type QueryDialect struct {
 	terminationKind             timestampKind
 	messageMembership           func(string, string) string
 	signedWindowCounts          bool
-	recentEditTimestamp         func(string) string
+	fileActivityTimestamp       func(string) string
 	caseInsensitiveLike         string
 	caseInsensitiveLikeEsc      string
 	regexPredicate              func(string, string) string
@@ -305,8 +305,8 @@ func ClickHouseQueryDialect() QueryDialect {
 		messageMembership: func(sessionID, pred string) string {
 			return sessionID + " IN (SELECT m.session_id FROM messages m WHERE " + pred + ")"
 		},
-		signedWindowCounts:  true,
-		recentEditTimestamp: recentEditsRFC3339Expr,
+		signedWindowCounts:    true,
+		fileActivityTimestamp: fileActivityRFC3339Expr,
 		dateStartExpr: func(q func(string) string) string {
 			return "COALESCE(" + q("started_at") + ", " + q("created_at") + ")"
 		},
@@ -433,7 +433,7 @@ func sessionDateBoundary(date, timezone string, nextDay bool) string {
 	if err != nil {
 		loc = time.UTC
 	}
-	boundary, err := time.ParseInLocation(time.DateOnly, date, loc)
+	day, err := time.Parse(time.DateOnly, date)
 	if err != nil {
 		// Dates are likewise validated at public boundaries. Returning the
 		// original value preserves the historical behavior for invalid
@@ -441,7 +441,13 @@ func sessionDateBoundary(date, timezone string, nextDay bool) string {
 		return date
 	}
 	if nextDay {
-		boundary = boundary.AddDate(0, 0, 1)
+		day = day.AddDate(0, 0, 1)
+	}
+	date = day.Format(time.DateOnly)
+	boundary := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, loc)
+	if boundary.Format(time.DateOnly) < date {
+		// Midnight fell in a clock gap; the next zone transition starts the day.
+		_, boundary = boundary.ZoneBounds()
 	}
 	return boundary.UTC().Format(time.RFC3339)
 }
@@ -806,13 +812,18 @@ func BuildSessionBaseFilterSQL(
 }
 
 // StatsRootCountSQL counts the same canonical roots as an unfiltered sidebar.
-// Its separate scan preserves the existing filters for the other stats totals.
+// Its separate scan excludes continuation segments from the session count.
 func StatsRootCountSQL(dialect QueryDialect, excludeOneShot, excludeAutomated bool) (string, []any) {
 	where, args := BuildSessionBaseFilterSQL(SessionFilter{
 		ExcludeOneShot: excludeOneShot, ExcludeAutomated: excludeAutomated,
 	}, dialect)
 	where += " AND " + BuildCanonicalRootWhere(dialect, "sessions", true)
 	return "(SELECT " + dialect.SignedAggregate("COUNT(*)") + " FROM sessions WHERE " + where + ")", args
+}
+
+// StatsTotalsRootWhere includes canonical roots and continuation segments in totals.
+func StatsTotalsRootWhere(dialect QueryDialect) string {
+	return "(relationship_type NOT IN (" + dialect.SidebarChildRelationshipsSQL() + ") OR " + BuildCanonicalRootWhere(dialect, "sessions", true) + ")"
 }
 
 func (d QueryDialect) SidebarChildRelationshipsSQL() string {

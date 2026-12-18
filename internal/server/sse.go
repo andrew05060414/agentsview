@@ -11,6 +11,10 @@ import (
 
 const sseWriteTimeout = 3 * time.Second
 
+// SSE treats CR, LF and CRLF all as line ends; fold them to LF before the
+// per-line "data:" framing so a bare CR cannot end a field early.
+var sseLineBreaks = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
 // SSEStream manages a Server-Sent Events connection.
 type SSEStream struct {
 	w http.ResponseWriter
@@ -44,6 +48,9 @@ func (s *SSEStream) send(event, data string, id *string) bool {
 	frame.WriteString("event: ")
 	frame.WriteString(event)
 	frame.WriteByte('\n')
+	if strings.ContainsRune(data, '\r') {
+		data = sseLineBreaks.Replace(data)
+	}
 	for _, line := range strings.Split(data, "\n") {
 		frame.WriteString("data: ")
 		frame.WriteString(line)

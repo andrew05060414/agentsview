@@ -122,9 +122,17 @@ var dataVersionScopes = map[int][]parser.AgentType{
 	224:                    {parser.AgentClaude},
 	225:                    {parser.AgentClaude, parser.AgentCodex, parser.AgentOpenCode, parser.AgentKilo, parser.AgentMiMoCode, parser.AgentIcodemate, parser.AgentCrush, parser.AgentDevin, parser.AgentAntigravityCLI, parser.AgentGrok}, // Recover exact project paths.
 	226:                    {parser.AgentGrok},                                                                                                                                                                                               // Verify Grok worktree repositories.
-	227:                    {parser.AgentClaude, parser.AgentCodex, parser.AgentGrok},                                                                                                                                                        // Verify checkout roots recorded through symlinks.
-	228:                    {parser.AgentCodex, parser.AgentTraeX, parser.AgentAugureCode, parser.AgentInterpreter},
-	229:                    {parser.AgentClaude, parser.AgentCodex, parser.AgentAntigravityCLI}, // Mark local repository touches and subfolder sessions.
+	// This fork shipped its own 227 (exact project paths, Alma included)
+	// before taking upstream's 227-232, which now sit at 228-233. Keep it
+	// so archives written by the fork's 227 binary skip only work already done.
+	227: {parser.AgentClaude, parser.AgentCodex, parser.AgentOpenCode, parser.AgentKilo, parser.AgentMiMoCode, parser.AgentIcodemate, parser.AgentCrush, parser.AgentDevin, parser.AgentAntigravityCLI, parser.AgentGrok, parser.AgentAlma},
+	228: {parser.AgentClaude, parser.AgentCodex, parser.AgentGrok}, // Verify checkout roots recorded through symlinks.
+	229: {parser.AgentCodex, parser.AgentTraeX, parser.AgentAugureCode, parser.AgentInterpreter},
+	230: {parser.AgentClaude, parser.AgentCodex, parser.AgentAntigravityCLI},                                                     // Mark local repository touches and subfolder sessions.
+	231: {parser.AgentPi, parser.AgentOMP, parser.AgentOMO, parser.AgentStepCode, parser.AgentDirectAPI, parser.AgentPrimeAgent}, // Count usage entries.
+	232: {parser.AgentCopilot},                                                                                                   // Separate Copilot CLI subagent transcripts and usage.
+
+	233: {parser.AgentClaude, parser.AgentCowork, parser.AgentQoder, parser.AgentIcodemate, parser.AgentCodex, parser.AgentTraeX, parser.AgentAugureCode, parser.AgentInterpreter}, // Store images from user prompts.
 }
 
 // dataVersionSessionScopes optionally narrows a scoped version to sessions
@@ -137,7 +145,9 @@ var dataVersionSessionScopes = map[int]string{
 	223: "is_automated = 1 AND user_message_count <= 1 AND " + transcriptContains("planContent"),
 	224: transcriptContains("<synthetic>"),
 	// A split tool name can still produce either completed patch event.
-	228: "(" + transcriptContains("apply_patch") + " OR " + transcriptContains("FileChange") + " OR " + transcriptContains("patch_apply_end") + ")",
+	229: "(" + transcriptContains("apply_patch") + " OR " + transcriptContains("FileChange") + " OR " + transcriptContains("patch_apply_end") + ")",
+	// Pi writes entries with JSON.stringify, so the type key has no spaces.
+	231: transcriptContains(`"type":"usage"`),
 }
 
 // dataVersionUsageOnlyScopes limits projection upgrades to usage-only archives.

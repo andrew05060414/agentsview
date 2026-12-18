@@ -352,7 +352,7 @@ func (e *Engine) tombstoneMissingWatchSourceScopesLocked(
 							}
 							found, handled, err := e.transcriptReplacement(ctx, provider, agent, replacementIdentity, ownership.FilePath)
 							if err != nil {
-								return deleted, fmt.Errorf("check %s replacement: %w", agent, err)
+								return deleted, withheldRoots, fmt.Errorf("check %s replacement: %w", agent, err)
 							}
 							if found {
 								continue

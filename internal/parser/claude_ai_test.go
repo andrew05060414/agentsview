@@ -458,6 +458,33 @@ func TestParseClaudeAIDetail_NullParentMidChain(t *testing.T) {
 	}
 }
 
+func TestParseClaudeAIDetail_NullableRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		parent string
+	}{
+		{"null", `,"parent_message_uuid":null`},
+		{"absent", ``},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const start = `{"uuid":"tree","created_at":"2026-03-01T10:00:00Z","updated_at":"2026-03-01T10:05:00Z",`
+			question := `{"uuid":"q","sender":"human","text":"Question"` + tc.parent + `}`
+			result, err := ParseClaudeAIDetail([]byte(start + `"current_leaf_message_uuid":"q","chat_messages":[` + question + `]}`))
+			require.NoError(t, err)
+			require.Len(t, result.Messages, 1)
+			assert.Equal(t, "Question", result.Messages[0].Content)
+
+			const other = `{"uuid":"other","sender":"human","text":"Unselected","parent_message_uuid":"00000000-0000-4000-8000-000000000000"}`
+			const reply = `{"uuid":"a","sender":"assistant","text":"Reply","parent_message_uuid":"q"}`
+			result, err = ParseClaudeAIDetail([]byte(start + `"current_leaf_message_uuid":"a","chat_messages":[` + other + `,` + question + `,` + reply + `]}`))
+			require.NoError(t, err)
+			require.Len(t, result.Messages, 2)
+			assert.Equal(t, "Question", result.Messages[0].Content)
+			assert.Equal(t, "Reply", result.Messages[1].Content)
+		})
+	}
+}
+
 func TestParseClaudeAIDetail_InvalidTree(t *testing.T) {
 	const question = `{"uuid":"q","parent_message_uuid":"00000000-0000-4000-8000-000000000000","sender":"human"}`
 	const answer = `{"uuid":"a","parent_message_uuid":"q","sender":"assistant"}`

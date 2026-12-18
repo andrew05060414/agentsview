@@ -60,7 +60,7 @@ func TestCodexSymlinkCheckoutUpgrade(t *testing.T) {
 		if _, err := tx.ExecContext(ctx, `UPDATE session_project_identity_snapshots SET path_exact = 0 WHERE session_id = ?`, "codex:"+id); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE sessions SET data_version = 226; PRAGMA user_version = 226`)
+		_, err := tx.ExecContext(ctx, `UPDATE sessions SET data_version = 227; PRAGMA user_version = 227`)
 		return err
 	}))
 	path := database.Path()

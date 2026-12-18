@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"go.kenn.io/agentsview/internal/kept"
+	"go.kenn.io/agentsview/internal/stringutil"
 	"go.kenn.io/kit/search/lexical"
 )
 
@@ -19,6 +20,7 @@ const (
 	DefaultSearchLimit = 50
 	MaxSearchLimit     = 500
 	snippetTokenLength = 32
+	snippetMaxBytes    = 512
 )
 
 // recencySearchSessionLimit is a variable so tests can fill it with a few sessions.
@@ -385,6 +387,7 @@ type SearchResult struct {
 type SearchFilter struct {
 	DateFrom string
 	DateTo   string
+	Timezone string
 	Query    string
 	Project  string
 	Sort     string // "relevance" (default) or "recency"
@@ -479,7 +482,7 @@ func searchRecencyCandidates(
 		sessionArgs = append(sessionArgs, f.Project)
 	}
 	dateBuilder := NewQueryBuilder(SQLiteQueryDialect(), 0)
-	sessionWhere = append(sessionWhere, dateBuilder.SessionDateRangePredicates(f.DateFrom, f.DateTo, "", func(col string) string { return "s." + col })...)
+	sessionWhere = append(sessionWhere, dateBuilder.SessionDateRangePredicates(f.DateFrom, f.DateTo, f.Timezone, func(col string) string { return "s." + col })...)
 	sessionArgs = append(sessionArgs, dateBuilder.Args()...)
 	querySQL := fmt.Sprintf(`SELECT s.id, s.message_count FROM sessions s WHERE %s ORDER BY julianday(COALESCE(s.ended_at, s.started_at)) DESC, s.id ASC LIMIT %d`, strings.Join(sessionWhere, " AND "), size)
 	rows, err := tx.QueryContext(ctx, querySQL, sessionArgs...)
@@ -518,7 +521,43 @@ func (db *DB) searchVersion(ctx context.Context, cjk bool) string {
 	if cjk {
 		fingerprint = simpleFTSRuntimeConfig.fingerprint
 	}
-	return fmt.Sprintf("rank-v1|%s|%s|%s", id, token, fingerprint)
+	return fmt.Sprintf("rank-v2|%s|%s|%s", id, token, fingerprint)
+}
+
+// Private FTS delimiters have the same byte lengths as their rendered tags.
+const snippetOpen, snippetClose = "\xffmark>", "\xff/mark>"
+
+var snippetMarkup = strings.NewReplacer(snippetOpen, "<mark>", snippetClose, "</mark>")
+
+// boundSnippet preserves the first generated highlight while bounding the complete markup.
+func boundSnippet(s string) string {
+	rendered := snippetMarkup.Replace(s)
+	if len(s) <= snippetMaxBytes {
+		return rendered
+	}
+	start, head := 0, ""
+	if mark := strings.Index(s, snippetOpen); mark >= 0 {
+		start, _ = SnippetBounds(rendered, mark, mark, ContentSnippetRadius)
+	}
+	if start >= len("...") {
+		head = "..."
+	} else {
+		start = 0
+	}
+	// Rendered markup is valid UTF-8 and has the same byte lengths as the delimiters.
+	cut := len(stringutil.SafeTruncate(rendered[start:], snippetMaxBytes-len(head)-len("...")-len(snippetClose)))
+	w := s[start : start+cut]
+	if i := strings.LastIndexByte(w, 0xff); i >= 0 && !strings.HasPrefix(w[i:], snippetOpen) && !strings.HasPrefix(w[i:], snippetClose) {
+		w = w[:i]
+	}
+	dropped := len(w) < len(s)-start
+	if strings.Count(w, snippetOpen) > strings.Count(w, snippetClose) {
+		w += snippetClose
+	}
+	if dropped {
+		w = strings.TrimSuffix(w, "...") + "..."
+	}
+	return snippetMarkup.Replace(head + w)
 }
 
 func (db *DB) search(ctx context.Context, f SearchFilter, cjk bool) (SearchPage, error) {
@@ -529,7 +568,10 @@ func (db *DB) search(ctx context.Context, f SearchFilter, cjk bool) (SearchPage,
 	if retry {
 		page, _, _, err = db.searchAttempt(ctx, f, cjk, 0)
 	}
-	return page, err
+	// A query that starts with a quote reaches FTS5 unchanged, so an unclosed
+	// quote or a dangling operator fails in whichever statement first reads
+	// the index. The service checks HasFTS first, as content search does.
+	return page, classifyFTSError(err)
 }
 
 // searchNameSelect is one UNION ALL select of display_name, session_name, and
@@ -604,7 +646,7 @@ func (db *DB) searchAttempt(
 	// (e.g. "…T12:00:00Z" vs "…T12:00:00.123Z"). SQLite NULLs sort smaller
 	// than any value, so julianday(NULL) DESC naturally places NULLs last.
 	orderBy := "rank ASC, match_pos ASC, julianday(session_ended_at) DESC, session_id ASC"
-	matchPosSQL := "instr(LOWER(m.content), LOWER(best.best_query))"
+	matchPosSQL := "instr(LOWER(CASE WHEN m.role = 'user' THEN COALESCE(m.dialogue_text, m.content) ELSE m.content END), LOWER(best.best_query))"
 	if f.Sort == "recency" {
 		orderBy = "julianday(session_ended_at) DESC, session_id ASC"
 		matchPosSQL = "0"
@@ -633,12 +675,12 @@ func (db *DB) searchAttempt(
 	}
 
 	dateBuilder := NewQueryBuilder(SQLiteQueryDialect(), 0)
-	datePreds := dateBuilder.SessionDateRangePredicates(f.DateFrom, f.DateTo, "", func(col string) string { return "s2." + col })
+	datePreds := dateBuilder.SessionDateRangePredicates(f.DateFrom, f.DateTo, f.Timezone, func(col string) string { return "s2." + col })
 	innerWhere = append(innerWhere, datePreds...)
 	ftsArgs = append(ftsArgs, dateBuilder.Args()...)
 	nameDateBuilder := NewQueryBuilder(SQLiteQueryDialect(), 0)
 	var nameProjectClauseSb394 strings.Builder
-	for _, pred := range nameDateBuilder.SessionDateRangePredicates(f.DateFrom, f.DateTo, "", func(col string) string { return "s." + col }) {
+	for _, pred := range nameDateBuilder.SessionDateRangePredicates(f.DateFrom, f.DateTo, f.Timezone, func(col string) string { return "s." + col }) {
 		nameProjectClauseSb394.WriteString(" AND " + pred)
 	}
 	nameProjectClause += nameProjectClauseSb394.String()
@@ -945,8 +987,8 @@ func (db *DB) searchAttempt(
 		)
 		SELECT session_id, project, agent, machine, name,
 			session_ended_at, ordinal,
-			CASE WHEN image_rowid IS NOT NULL THEN (SELECT snippet(messages_fts, 1, '<mark>', '</mark>', '...', %d) FROM messages_fts WHERE messages_fts.rowid=page.image_rowid AND messages_fts MATCH ?) WHEN best_rowid IS NULL THEN snippet ELSE (
-				SELECT snippet(messages_fts, -1, '<mark>', '</mark>', '...', %d)
+			CASE WHEN image_rowid IS NOT NULL THEN (SELECT snippet(messages_fts, 1, x'ff6d61726b3e', x'ff2f6d61726b3e', '...', %d) FROM messages_fts WHERE messages_fts.rowid=page.image_rowid AND messages_fts MATCH ?) WHEN best_rowid IS NULL THEN snippet ELSE (
+				SELECT snippet(messages_fts, -1, x'ff6d61726b3e', x'ff2f6d61726b3e', '...', %d)
 				FROM messages_fts
 				WHERE messages_fts.rowid = page.best_rowid AND %s
 			) END AS snippet,
@@ -984,6 +1026,10 @@ func (db *DB) searchAttempt(
 		); err != nil {
 			return SearchPage{}, false, false,
 				fmt.Errorf("scanning result: %w", err)
+		}
+		// Name matches have no highlight to center a window around.
+		if r.Ordinal != -1 {
+			r.Snippet = boundSnippet(r.Snippet)
 		}
 		results = append(results, r)
 	}
@@ -1033,7 +1079,7 @@ func (db *DB) SearchSession(
 		 WHERE m.session_id = ?
 		   AND m.is_system = 0
 		   AND `+SystemPrefixSQL("m.content", "m.role")+`
-		   AND (m.content LIKE ? ESCAPE '\'
+		   AND ((CASE WHEN m.role = 'user' THEN COALESCE(m.dialogue_text, m.content) ELSE m.content END) LIKE ? ESCAPE '\'
 		        OR tc.result_content LIKE ? ESCAPE '\'
 		        OR tre.content LIKE ? ESCAPE '\')
 		 ORDER BY m.ordinal ASC`,

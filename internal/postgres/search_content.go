@@ -18,6 +18,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/stringutil"
 )
@@ -35,11 +39,11 @@ func wrapPGSearchError(action string, err error) error {
 }
 
 // SearchContent implements content search for the PostgreSQL read-only store.
-// The "fts" mode falls back to ILIKE over message content, with one predicate
-// per literal word or phrase, preserving implicit AND and explicit Boolean operators.
+// Natural keyword queries use the dialogue word index. Explicit expressions
+// retain their Boolean structure and literal operands.
 func (s *Store) SearchContent(
 	ctx context.Context, f db.ContentSearchFilter,
-) (db.ContentSearchPage, error) {
+) (page db.ContentSearchPage, err error) {
 	if f.Limit <= 0 || f.Limit > db.MaxContentSearchLimit {
 		f.Limit = db.DefaultContentSearchLimit
 	}
@@ -53,6 +57,18 @@ func (s *Store) SearchContent(
 		return db.ContentSearchPage{}, &db.SearchInputError{Msg: "search: cursor must not be negative"}
 	}
 
+	if f.Mode == "terms" || f.Mode == "fts" || f.Mode == "hybrid" {
+		var span trace.Span
+		ctx, span = otel.Tracer("go.kenn.io/agentsview/internal/postgres").Start(ctx, "postgres.search_content_"+f.Mode)
+		span.SetAttributes(attribute.Int("search.limit", f.Limit), attribute.Int("search.cursor", f.Cursor), attribute.Bool("db.cockroach", s.cockroach))
+		defer func() {
+			if err != nil {
+				recordSpanError(span, err)
+			}
+			span.SetAttributes(attribute.Int("search.matches", len(page.Matches)))
+			span.End()
+		}()
+	}
 	// Semantic and hybrid validate Sources themselves (messages only) ahead
 	// of the substring/regex/fts source-set default just below, which fills
 	// in tool_input/tool_result that neither mode supports -- mirroring
@@ -332,52 +348,6 @@ func pgToolEventFilter(f db.ContentSearchFilter, pb *paramBuilder) string {
 	return sql
 }
 
-// searchContentTermsPG runs the shared terms-mode query
-// (db.BuildTermsSearchSQL) against PostgreSQL.
-func (s *Store) searchContentTermsPG(
-	ctx context.Context, f db.ContentSearchFilter,
-) (db.ContentSearchPage, error) {
-	if err := db.ValidateTermsFilter(f); err != nil {
-		return db.ContentSearchPage{}, err
-	}
-	terms := db.ParseContentSearchTerms(f.Pattern)
-	if len(terms) == 0 {
-		return db.ContentSearchPage{}, nil
-	}
-	var query string
-	var args []any
-	var err error
-	if !s.cockroach {
-		ordered := s.orderPGTermsByCost(ctx, terms)
-		query, args, err = db.BuildPostgresTermsSearchSQL(f, ordered, s.sessionDialect())
-	} else {
-		query, args, err = db.BuildTermsSearchSQL(f, terms, s.sessionDialect())
-	}
-	if err != nil {
-		return db.ContentSearchPage{}, err
-	}
-	callArgs := args
-	if !s.cockroach {
-		callArgs = append([]any{pgx.QueryExecModeDescribeExec}, args...)
-	}
-	rows, err := s.pg.QueryContext(ctx, s.latin1SearchSQL(query), callArgs...)
-	if err != nil {
-		return db.ContentSearchPage{}, wrapPGSearchError("pg terms search", err)
-	}
-	defer rows.Close()
-	var timestamp *time.Time
-	page, err := db.ScanTermsMatches(rows, f, terms, &timestamp, func() string {
-		if timestamp == nil {
-			return ""
-		}
-		return FormatISO8601(*timestamp)
-	})
-	if err != nil {
-		return db.ContentSearchPage{}, wrapPGSearchError("pg terms search", err)
-	}
-	return page, nil
-}
-
 // appendExcludeSessionIDsPG adds `NOT (col = ANY($n))` using a Postgres text
 // array bind. Empty IDs are a no-op so callers can thread ContentSearchFilter
 // through without a nil check.
@@ -427,7 +397,15 @@ func (s *Store) searchContentSubstringPG(
 
 	var branches []string
 	if pgHasSource(f, "messages") {
-		branch, err := pgMessagesBranch(f, escapedPat, pb)
+		var op string
+		if f.Mode == "fts" {
+			var err error
+			op, err = s.cjkOperator(ctx, f.Pattern)
+			if err != nil {
+				return db.ContentSearchPage{}, err
+			}
+		}
+		branch, err := pgMessagesBranch(ctx, f, escapedPat, pb, op)
 		if err != nil {
 			return db.ContentSearchPage{}, err
 		}
@@ -542,15 +520,16 @@ func pgMessageVisibilityPred(f db.ContentSearchFilter, dialogueRole bool) string
 // pgMessagesBranch builds the messages source branch SQL.
 // Placeholders continue from pb's current position.
 func pgMessagesBranch(
-	f db.ContentSearchFilter, escapedPat string, pb *paramBuilder,
+	ctx context.Context, f db.ContentSearchFilter, escapedPat string, pb *paramBuilder, op string,
 ) (string, error) {
 	contentPred, err := pgContentSearchPredicate(
-		"COALESCE(m.dialogue_text, m.content)", f, escapedPat, pb,
+		dialogueColumn, f, escapedPat, pb, op,
 	)
 	if err != nil {
 		return "", err
 	}
 
+	source, contentPred := keywordSource(ctx, f, op, contentPred)
 	sysPred := pgMessageVisibilityPred(f, true)
 	sysPred += " AND " + db.LexicalAnchorScopeSQL(f, "s", "m", db.PostgresQueryDialect())
 
@@ -563,22 +542,22 @@ func pgMessagesBranch(
 			m.timestamp AS ts,
 			COALESCE(m.dialogue_text, m.content) AS snippet, 0 AS src, 0::bigint AS row_id,
 			COALESCE(s.ended_at, s.started_at, s.created_at) AS sort_ts
-		FROM messages m
+		FROM %s m
 		JOIN sessions s ON s.id = m.session_id
 		JOIN scoped sc ON sc.id = m.session_id
 		WHERE %s
 		  AND %s`,
-		contentPred, sysPred), nil
+		source, contentPred, sysPred), nil
 }
 
 func pgContentSearchPredicate(
-	column string, f db.ContentSearchFilter, _ string,
-	pb *paramBuilder,
+	column string, f db.ContentSearchFilter, escapedPat string,
+	pb *paramBuilder, op string,
 ) (string, error) {
 	if f.Mode != "fts" {
 		return db.PostgresContainsPredicate(column, f.Pattern, pb.add), nil
 	}
-	return pgFTSExpression(f.Pattern, column, pb)
+	return pgFTSExpression(f.Pattern, column, pb, op)
 }
 
 func pgToolInputScoped(f db.ContentSearchFilter) bool {
@@ -1086,12 +1065,12 @@ func pgSubstringSnippet(f db.ContentSearchFilter, body string) string {
 // pgThinkingBranch suppresses a legacy thinking hit when its rendered message
 // already matched. Classified messages keep both independent source hits.
 func pgThinkingBranch(f db.ContentSearchFilter, escapedPat string, pb *paramBuilder) (string, error) {
-	predicate, err := pgContentSearchPredicate("m.thinking_text", f, escapedPat, pb)
+	predicate, err := pgContentSearchPredicate("m.thinking_text", f, escapedPat, pb, "")
 	if err != nil {
 		return "", err
 	}
 	if pgHasSource(f, "messages") {
-		messagePredicate, err := pgContentSearchPredicate("m.content", f, escapedPat, pb)
+		messagePredicate, err := pgContentSearchPredicate("m.content", f, escapedPat, pb, "")
 		if err != nil {
 			return "", err
 		}
@@ -1146,11 +1125,14 @@ func (s *Store) searchContentWordsPG(
 	sysPred := pgMessageVisibilityPred(f, true)
 	from := "FROM messages m JOIN scoped s ON s.id = m.session_id WHERE " +
 		sysPred + " AND " + db.LexicalAnchorScopeSQL(f, "s", "m", db.PostgresQueryDialect())
+	indexed, err := s.wordIndexReady(ctx, words)
+	if err != nil {
+		return db.ContentSearchPage{}, err
+	}
 	var page db.ContentSearchPage
-	var err error
 	for _, all := range []bool{true, false} {
 		pb := &paramBuilder{n: len(scopeArgs), args: append([]any{}, scopeArgs...)}
-		matches := pgWordMatches(f, words, all, from, pb)
+		matches := pgWordMatches(f, words, all, from, pb, indexed)
 		query := pgSelectedWordsSQL(scopeWhere, matches, pb, f.Limit+1, f.Cursor, all && !f.UniqueSessions, f.UniqueSessions) + `
 				SELECT m.session_id, s.project, s.agent, s.transcript_revision, 'message' AS location,
 					m.role, '' AS tool_name, m.ordinal, m.timestamp AS ts,
@@ -1214,11 +1196,16 @@ func pgSelectedWordsSQL(scopeWhere, matches string, pb *paramBuilder, limit, off
 // Outside fts mode it leaves the exact text to the caller. The partial pass
 // materializes candidates and computes n once.
 func pgWordMatches(
-	f db.ContentSearchFilter, words db.ContentWords, all bool, from string, pb *paramBuilder,
+	f db.ContentSearchFilter, words db.ContentWords, all bool, from string, pb *paramBuilder, indexed bool,
 ) string {
 	column := "COALESCE(m.dialogue_text, m.content)"
 	b := db.NewQueryBuilder(db.PostgresQueryDialect(), pb.n)
-	rawWhere := db.WordCandidateSQL(b, column, words, all)
+	var rawWhere string
+	if indexed {
+		rawWhere = keywordCandidates(b, column, words, all)
+	} else {
+		rawWhere = db.WordCandidateSQL(b, column, words, all)
+	}
 	if f.Mode != "fts" {
 		rawWhere += " AND NOT " + b.ContainsPredicate(column, f.Pattern)
 		if f.UniqueSessions {

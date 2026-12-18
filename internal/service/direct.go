@@ -684,15 +684,16 @@ func (b *directBackend) ChildSessions(
 	return children, nil
 }
 
-func (b *directBackend) RecentEdits(
-	ctx context.Context, f RecentEditsFilter,
-) (*db.RecentEditsResult, error) {
-	res, err := b.db.RecentEdits(ctx, db.RecentEditsParams{
+func (b *directBackend) RecentFileActivity(
+	ctx context.Context, f RecentFileActivityFilter,
+) (*db.RecentFileActivityResult, error) {
+	res, err := b.db.RecentFileActivity(ctx, db.RecentFileActivityParams{
 		Project:         f.Project,
 		Search:          f.Search,
+		Category:        f.Category,
 		Limit:           f.Limit,
 		Offset:          f.Offset,
-		MaxEditsPerFile: recentEditsPerFile,
+		MaxCallsPerFile: recentCallsPerFile,
 	})
 	if err != nil {
 		return nil, err
@@ -1098,6 +1099,10 @@ func (b *directBackend) Search(
 	if req.DateFrom != "" && req.DateTo != "" && req.DateFrom > req.DateTo {
 		return nil, &db.SearchInputError{Msg: "search: date_from must not be after date_to"}
 	}
+	timezone, err := db.NormalizeSessionTimezone(req.Timezone)
+	if err != nil {
+		return nil, &db.SearchInputError{Msg: "search: " + err.Error()}
+	}
 	project, err := projectKeyFilter(ctx, b.db, req.Project, req.ProjectKey)
 	if err != nil {
 		return nil, err
@@ -1121,6 +1126,7 @@ func (b *directBackend) Search(
 	page, err := b.db.Search(ctx, db.SearchFilter{
 		DateFrom: req.DateFrom,
 		DateTo:   req.DateTo,
+		Timezone: timezone,
 		// Pass the query through untouched. db.Search prepares it itself,
 		// and pre-quoting here made every Chinese query look like an
 		// explicit FTS5 expression, which skipped word segmentation.
@@ -1213,6 +1219,31 @@ func (b *directBackend) UsageSummary(
 		}
 	}
 	return summary, nil
+}
+
+// UsageHourly validates the request, runs the hourly-usage query through the
+// store, and folds per-hour agent breakdowns into range-wide agent totals.
+func (b *directBackend) UsageHourly(
+	ctx context.Context, req UsageRequest,
+) (*UsageHourlyResult, error) {
+	var err error
+	req.Machine, err = db.ResolveMachineFilter(ctx, b.db, req.Machine)
+	if err != nil {
+		return nil, err
+	}
+	req, err = ResolveUsageProjectKeys(ctx, b.db, req)
+	if err != nil {
+		return nil, err
+	}
+	f, err := BuildHourlyUsageFilter(req, b.modelGroups)
+	if err != nil {
+		return nil, err
+	}
+	result, err := b.db.GetHourlyUsage(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	return buildUsageHourly(f, result)
 }
 
 // SessionUsage reads one session's usage through LoadSessionUsage, the

@@ -38,6 +38,7 @@ const (
 	ToolGetSessionUsage      = "get_session_usage"
 	ToolGetToolCalls         = "get_tool_calls"
 	ToolGetRecentEdits       = "get_recent_edits"
+	ToolGetRecentReads       = "get_recent_reads"
 	ToolGetChildSessions     = "get_child_sessions"
 	ToolCompareUsage         = "compare_usage"
 	ToolGetActivityReport    = "get_activity_report"
@@ -48,6 +49,8 @@ const (
 	ToolResolveProject       = "resolve_project"
 	ToolGetFrictionDigest    = "get_friction_digest"
 	ToolListFrictionPatterns = "list_friction_patterns"
+
+	ToolListFrictionErrorGroups = "list_friction_error_groups"
 )
 
 const ToolGetSessionFileReferences = "get_session_file_references"
@@ -357,6 +360,13 @@ func newServer(opts ServeOptions) *mcp.Server {
 		}, t.recentEdits)
 
 		mcp.AddTool(s, &mcp.Tool{
+			Name: ToolGetRecentReads,
+			Description: "Find which sessions read a path, newest read first. Supply path to narrow the search: " +
+				"Read calls are common and include directory listings such as list_directory.",
+			Annotations: readOnly,
+		}, t.recentReads)
+
+		mcp.AddTool(s, &mcp.Tool{
 			Name:        ToolGetChildSessions,
 			Description: "List the sub-agent and fork sessions started from one session.",
 			Annotations: readOnly,
@@ -428,6 +438,12 @@ func newServer(opts ServeOptions) *mcp.Server {
 				"Filter by kind or since (YYYY-MM-DD).",
 			Annotations: readOnly,
 		}, t.listFrictionPatterns)
+		mcp.AddTool(s, &mcp.Tool{
+			Name: ToolListFrictionErrorGroups,
+			Description: "Rank current stored tool failures grouped by normalized error text. Includes call and session counts " +
+				"and the latest failed call's location. Optionally restrict the counts to one session.",
+			Annotations: readOnly,
+		}, t.listFrictionErrorGroups)
 	}
 
 	return s

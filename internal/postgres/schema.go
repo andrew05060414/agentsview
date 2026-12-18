@@ -1341,6 +1341,7 @@ func ensureSchemaPG(
 		}
 	}
 	if deferred == nil || !*deferred {
+		optional = ensureKeywordIndexes(ctx, db, schema) && optional
 		if err := createContentSearchIndexesPG(ctx, db); err != nil {
 			optional = false
 			log.Printf("pg schema: content search indexes unavailable, search will scan: %v", err)

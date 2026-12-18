@@ -103,6 +103,7 @@ func (s *Sync) restoreContentSearchIndexes(ctx context.Context) error {
 		missing = missing || !exists || !valid
 	}
 	if !missing {
+		ensureKeywordIndexes(ctx, s.pg, s.schema)
 		return nil
 	}
 	log.Printf("pg push: building content search indexes")
