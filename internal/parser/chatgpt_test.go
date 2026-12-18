@@ -913,6 +913,11 @@ func TestParseChatGPTConversation_DropsEmptyReplies(t *testing.T) {
 	require.Len(t, msgs, 3)
 	assert.Equal(t, RoleUser, msgs[0].Role)
 	assert.True(t, msgs[1].HasToolUse)
+	// Re-import can restore legacy rows only at their original positions.
+	require.Len(t, result.ChatGPTOmittedReplies, 3)
+	for i, want := range []int{1, 2, 4} {
+		assert.Equal(t, want, result.ChatGPTOmittedReplies[i].Ordinal)
+	}
 	assert.Equal(t, "web_search", msgs[1].ToolCalls[0].ToolName)
 	assert.Equal(t, "Answer", msgs[2].Content)
 	for i, m := range msgs {

@@ -369,8 +369,10 @@ func buildChatGPTMessages(
 func dropEmptyChatGPTReplies(msgs []ParsedMessage) ([]ParsedMessage, []ParsedMessage) {
 	kept := msgs[:0]
 	var omitted []ParsedMessage
-	for _, m := range msgs {
+	for i, m := range msgs {
 		if m.Role == RoleAssistant && m.Content == "" && !m.HasToolUse {
+			// Legacy re-import needs the position before the in-place filter.
+			m.Ordinal = i
 			omitted = append(omitted, m)
 			continue
 		}
