@@ -4330,14 +4330,17 @@ func useGitHubCLIAuthTokenStub(t *testing.T) {
 	binDir := t.TempDir()
 	if runtime.GOOS == "windows" {
 		ghPath := filepath.Join(binDir, "gh.cmd")
-		require.NoError(t, os.WriteFile(ghPath, []byte(`@echo off
-if "%1"=="auth" if "%2"=="token" (
-  echo gh-token-from-cli
-  exit /b 0
-)
-exit /b 1
-`), 0o644))
-		t.Setenv("PATH", binDir)
+		require.NoError(t, os.WriteFile(ghPath, []byte("@echo off\r\n"+
+			"if \"%1\"==\"auth\" if \"%2\"==\"token\" (\r\n"+
+			"  echo gh-token-from-cli\r\n"+
+			"  exit /b 0\r\n"+
+			")\r\n"+
+			"exit /b 1\r\n"), 0o644))
+		stubPath := binDir
+		if sysRoot := os.Getenv("SystemRoot"); sysRoot != "" {
+			stubPath = binDir + string(os.PathListSeparator) + filepath.Join(sysRoot, "System32")
+		}
+		t.Setenv("PATH", stubPath)
 		return
 	}
 	ghPath := filepath.Join(binDir, "gh")

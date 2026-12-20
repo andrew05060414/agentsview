@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json/v2"
-	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -50,7 +49,10 @@ func (s *SSEStream) send(event, data string, id *string) bool {
 		frame.WriteByte('\n')
 	}
 	frame.WriteByte('\n')
-	if _, err := io.WriteString(s.w, frame.String()); err != nil {
+	// Call Write directly rather than io.WriteString so ResponseWriter wrappers
+	// that embed *httptest.ResponseRecorder and only override Write are not
+	// bypassed via the promoted WriteString method.
+	if _, err := s.w.Write([]byte(frame.String())); err != nil {
 		log.Printf("SSE write error for %q: %v", event, err)
 		return false
 	}

@@ -166,11 +166,13 @@ func syncClaudeAI(ctx context.Context, store BrowserSyncStore, fetch BrowserFetc
 			}
 		}
 	}
-	after, err := claudeAIChatOrganizations(ctx, platform, fetch)
-	if err == nil && slices.Equal(organizations, after) {
-		for _, org := range organizations {
-			if err := runner.labelAccount(ctx, "claude-ai:"+org, accountIDs[org]); err != nil {
-				return stats, err
+	if len(accountIDs) > 0 {
+		after, err := claudeAIChatOrganizations(ctx, platform, fetch)
+		if err == nil && slices.Equal(organizations, after) {
+			for _, org := range organizations {
+				if err := runner.labelAccount(ctx, "claude-ai:"+org, accountIDs[org]); err != nil {
+					return stats, err
+				}
 			}
 		}
 	}

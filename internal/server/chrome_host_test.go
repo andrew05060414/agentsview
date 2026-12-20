@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"maps"
@@ -94,6 +95,9 @@ func TestChromeHostSyncPrivateReplies(t *testing.T) {
 		{"/api/organizations/11111111-1111-4111-8111-111111111111/chat_conversations_v2?limit=50&offset=0", "list_all.json"},
 		{"/api/organizations/11111111-1111-4111-8111-111111111111/chat_conversations/22222222-2222-4222-8222-222222222222?tree=True&rendering_mode=messages&consistency=strong&render_all_tools=true&include_inline_comparison=true", "detail.json"},
 		{"/api/organizations/11111111-1111-4111-8111-111111111111/chat_conversations/22222222-2222-4222-8222-222222222223?tree=True&rendering_mode=messages&consistency=strong&render_all_tools=true&include_inline_comparison=true", "detail.json"},
+		// The importer verifies that the signed-in organizations did not
+		// change before it attaches the account to the imported chats.
+		{"/api/organizations", "organizations.json"},
 	} {
 		id, path := readChromeRequest(t, conn)
 		require.Equal(t, fixture.path, path)
@@ -272,7 +276,7 @@ func TestChromeHostLocalOnly(t *testing.T) {
 func TestChromeHostIncompatibleReply(t *testing.T) {
 	for _, reply := range []struct{ name, body string }{
 		{"missing revision", `{"status":0,"error":"Unsupported Claude fetch path"}`},
-		{"wrong revision", `{"version":3,"status":600,"body":"private"}`},
+		{"wrong revision", fmt.Sprintf(`{"version":%d,"status":600,"body":"private"}`, chromehost.Version+1)},
 	} {
 		t.Run(reply.name, func(t *testing.T) {
 			srv := testServer(t, 5*time.Second)
