@@ -76,3 +76,25 @@ func TestSSEStreamSendMultilineDataSplitsIntoDataLines(t *testing.T) {
 	require.True(t, stream.Send("change", "line one\nline two"))
 	assert.Equal(t, "event: change\ndata: line one\ndata: line two\n\n", rec.Body.String())
 }
+
+type writeHookRecorder struct {
+	*httptest.ResponseRecorder
+	writes int
+}
+
+func (w *writeHookRecorder) Write(p []byte) (int, error) {
+	w.writes++
+	return w.ResponseRecorder.Write(p)
+}
+
+// TestSSEStreamSendCallsResponseWriterWrite ensures Send routes through
+// http.ResponseWriter.Write rather than an embedded ResponseRecorder's
+// promoted WriteString method.
+func TestSSEStreamSendCallsResponseWriterWrite(t *testing.T) {
+	rec := &writeHookRecorder{ResponseRecorder: httptest.NewRecorder()}
+	stream := &SSEStream{w: rec, f: rec}
+
+	require.True(t, stream.Send("progress", `{"scanned":1}`))
+	assert.Equal(t, 1, rec.writes)
+	assert.Equal(t, "event: progress\ndata: {\"scanned\":1}\n\n", rec.Body.String())
+}
