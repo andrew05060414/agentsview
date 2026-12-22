@@ -813,11 +813,22 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // Re-parse Pi-family sources whose transcripts hold a usage entry in place;
 // source and session identities are unchanged.)
 // (232: separate Copilot CLI subagent transcripts and usage.)
-// (233: store images from user prompts.)
-// (234: fork-only Alma and Antigravity CLI output on top of 233.)
+	// (233: store images from user prompts and capture T3 Code prompt screenshots.)
+	// (234: fork-only Alma and Antigravity CLI output on top of version 233;
+	// upstream's older-build prompt-image compatibility scope is empty.)
+	// (235: adopt versioned Antigravity response_model slugs when model_display_name
+	// omits the generation number, such as "Gemini Neon (High)" with "gemini-4-neon".)
+	// (236: reparse Copilot receipts and their following replies in place.)
+	// (237: record direct skill uses and Copilot tool skill names in place.)
+	// (238: scope Pi message IDs by entry timestamp and reparse Pi in place.
+	// V1 and pre-52 rows without stored IDs cannot be scoped from the archive.)
+	// (239: recover late WorkBuddy tool results.)
+	// (240: recover plain-text Codex agent launch and wait results.)
+	// Fork-only Alma parsing and Antigravity CLI turn handling are included in
+	// the 227-232 scopes above.
 const (
 	codexUsageClassificationDataVersion = 204
-	dataVersion                         = 234
+	dataVersion                         = 240
 )
 
 const archiveOnlyVersionBase = 1 << 20
@@ -1899,6 +1910,9 @@ func openFreshIsolated(ctx context.Context, path, writerDSN, readerDSN string) (
 		// requires them. schema.sql cannot create them, because it runs
 		// before older archives gain the columns they cover.
 		err = ensureUsageIndexesLocked(ctx, d.getWriter())
+	}
+	if err == nil {
+		_, err = d.getWriter().ExecContext(ctx, sourceFreshnessIndexSQL)
 	}
 	if err == nil {
 		err = d.ensureUsageEventsSchemaLocked(ctx, d.getWriter())
@@ -3097,6 +3111,7 @@ func legacySchemaColumnMigrations() []schemaColumnMigration {
 
 func schemaColumnMigrations() []schemaColumnMigration {
 	return []schemaColumnMigration{
+		{"image_text_occurrences", "message_id", "ALTER TABLE image_text_occurrences ADD COLUMN message_id INTEGER"},
 		{"commit_trailers", "origin", "ALTER TABLE commit_trailers ADD COLUMN origin TEXT NOT NULL DEFAULT ''"},
 		{"cursor_usage_events", "account_user_id", "ALTER TABLE cursor_usage_events ADD COLUMN account_user_id TEXT NOT NULL DEFAULT ''"},
 		{"cursor_usage_events", "account_polled_at", "ALTER TABLE cursor_usage_events ADD COLUMN account_polled_at TEXT NOT NULL DEFAULT ''"},
@@ -3264,6 +3279,10 @@ func schemaColumnMigrations() []schemaColumnMigration {
 		{
 			"messages", "prompt_source",
 			"ALTER TABLE messages ADD COLUMN prompt_source TEXT NOT NULL DEFAULT ''",
+		},
+		{
+			"messages", "direct_skills",
+			"ALTER TABLE messages ADD COLUMN direct_skills TEXT NOT NULL DEFAULT ''",
 		},
 		{
 			"messages", "source_uuid",
@@ -4261,6 +4280,9 @@ func (db *DB) migrateColumns(ctx context.Context, progress OpenProgressFunc, def
 		return err
 	}
 	if err := ensureConversationSchemaOptionsLocked(ctx, w, deferWork, db.usageOnlyStorage()); err != nil {
+		return err
+	}
+	if err := scopeLegacyPiSourceUUIDsLocked(ctx, w); err != nil {
 		return err
 	}
 
@@ -5550,6 +5572,7 @@ func (db *DB) deferredMaintenanceNeededLocked(ctx context.Context, w *writerHand
 		OR NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_cursor_usage_events_account_time')
 		OR NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_cursor_usage_events_cache_source')
 		OR NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_activity')
+		OR NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_source_freshness')
 		OR NOT `+reportingHourIndexesPresent,
 		deferredMaintenanceStatsKey, sessionGitBranchBackfillStatsKey, toolCallReadFilePathBackfillStatsKey,
 		dialogueDedupeCursorKey, conversationVisibleBackfillPendingKey, conversationUsageKeyBackfillPendingKey).Scan(&needed); err != nil {

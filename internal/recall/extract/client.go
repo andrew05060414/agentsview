@@ -19,6 +19,7 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/httputil"
 	"go.kenn.io/agentsview/internal/stringutil"
+	"go.kenn.io/kit/httpretry"
 )
 
 // ErrContextOverflow reports a prompt the server rejected as too large for
@@ -139,11 +140,10 @@ func RefuseRedirects(req *http.Request, _ []*http.Request) error {
 }
 
 // transientError marks a failure worth retrying: network errors, timeouts,
-// rate limits, and server errors. RetryAfter carries the server's requested
-// delay, zero when it gave none.
+// rate limits, and server errors.
 type transientError struct {
 	err        error
-	retryAfter time.Duration
+	retryAfter string
 }
 
 func (e *transientError) Error() string { return e.err.Error() }
@@ -369,12 +369,9 @@ func (c *Client) distillWithRecovery(
 		if attempt+1 >= maxAttempts {
 			break
 		}
-		delay := transient.retryAfter
-		if delay <= 0 {
-			delay = c.retryBackoff() << attempt
-		}
-		if delay > maxRetryDelay {
-			delay = maxRetryDelay
+		delay, ok := httpretry.ParseRetryAfter(transient.retryAfter, time.Now(), maxRetryDelay)
+		if !ok {
+			delay = min(c.retryBackoff()<<attempt, maxRetryDelay)
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -547,10 +544,8 @@ func (c *Client) distill(
 		)
 		if httputil.IsTransientStatus(response.StatusCode) {
 			return nil, Usage{}, &transientError{
-				err: statusErr,
-				retryAfter: httputil.ParseRetryAfter(
-					response.Header.Get("Retry-After"),
-				),
+				err:        statusErr,
+				retryAfter: response.Header.Get("Retry-After"),
 			}
 		}
 		return nil, Usage{}, &requestStatusError{

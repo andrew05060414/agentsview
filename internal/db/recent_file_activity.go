@@ -5,6 +5,10 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"go.kenn.io/agentsview/internal/signals"
 )
 
 // RecentFileActivityParams controls the cross-session file activity query.
@@ -19,13 +23,14 @@ type RecentFileActivityParams struct {
 
 // FileToolCall is one matching tool call inlined under its file.
 type FileToolCall struct {
-	SessionID string `json:"session_id"`
-	Ordinal   int    `json:"ordinal"`
-	ToolUseID string `json:"tool_use_id,omitempty"`
-	CallIndex int    `json:"call_index"`
-	ToolName  string `json:"tool_name"`
-	Category  string `json:"category"`
-	Timestamp string `json:"timestamp,omitempty"`
+	SessionID       string `json:"session_id"`
+	Ordinal         int    `json:"ordinal"`
+	ToolUseID       string `json:"tool_use_id,omitempty"`
+	CallIndex       int    `json:"call_index"`
+	ToolName        string `json:"tool_name"`
+	Category        string `json:"category"`
+	Timestamp       string `json:"timestamp,omitempty"`
+	CallFingerprint string `json:"call_fingerprint" doc:"Tool name and input fingerprint a jump checks, since some agents derive tool IDs from position"`
 }
 
 // FileActivity is one (project, file_path) group, newest call first.
@@ -73,7 +78,7 @@ func (db *DB) RecentFileActivity(
 	}
 	defer release()
 	b := NewQueryBuilder(SQLiteQueryDialect(), 0)
-	query := BuildRecentFileActivityQuery(p, b, "m.id = tc.message_id")
+	query := BuildRecentFileActivityQuery(p, b, "m.id = tc.message_id", "tc.id", "input_tc.id = r.call_key")
 	rows, err := db.getReader().QueryContext(ctx, query, b.Args()...)
 	if err != nil {
 		return RecentFileActivityResult{}, fmt.Errorf("querying recent file activity: %w", err)
@@ -86,7 +91,7 @@ func (db *DB) RecentFileActivity(
 // preserving row order, and applies has_more and per-file truncation. Shared
 // by all three backends. Rows must be selected in this exact order: project,
 // file_path, call_count, session_count, last_activity_at, last_session_id, session_id, ordinal,
-// tool_use_id, call_index, tool_name, category, timestamp.
+// tool_use_id, call_index, tool_name, category, timestamp, input_json.
 func ScanRecentFileActivity(
 	rows *sql.Rows, p RecentFileActivityParams,
 ) (RecentFileActivityResult, error) {
@@ -98,16 +103,16 @@ func ScanRecentFileActivity(
 	idx := map[fileKey]int{}
 	for rows.Next() {
 		var (
-			project, filePath, lastSessionID string
-			callCount, sessionCount          int
-			ordinal, callIndex               int
-			sessionID, toolName, cat         string
-			toolUseID                        sql.NullString
-			lastActivityAt, timestamp        sql.NullString
+			project, filePath, lastSessionID     string
+			callCount, sessionCount              int
+			ordinal, callIndex                   int
+			sessionID, toolName, cat             string
+			toolUseID                            sql.NullString
+			lastActivityAt, timestamp, inputJSON sql.NullString
 		)
 		if err := rows.Scan(&project, &filePath, &callCount, &sessionCount, &lastActivityAt,
 			&lastSessionID, &sessionID, &ordinal, &toolUseID, &callIndex,
-			&toolName, &cat, &timestamp); err != nil {
+			&toolName, &cat, &timestamp, &inputJSON); err != nil {
 			return RecentFileActivityResult{}, fmt.Errorf("scanning recent file activity: %w", err)
 		}
 		key := fileKey{project, filePath}
@@ -127,13 +132,14 @@ func ScanRecentFileActivity(
 			idx[key] = i
 		}
 		files[i].Calls = append(files[i].Calls, FileToolCall{
-			SessionID: sessionID,
-			Ordinal:   ordinal,
-			ToolUseID: toolUseID.String,
-			CallIndex: callIndex,
-			ToolName:  toolName,
-			Category:  cat,
-			Timestamp: timestamp.String,
+			SessionID:       sessionID,
+			Ordinal:         ordinal,
+			ToolUseID:       toolUseID.String,
+			CallIndex:       callIndex,
+			ToolName:        toolName,
+			Category:        cat,
+			Timestamp:       timestamp.String,
+			CallFingerprint: (signals.ToolCallRow{ToolName: toolName, InputJSON: inputJSON.String}).Fingerprint(),
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -148,19 +154,51 @@ func ScanRecentFileActivity(
 	return RecentFileActivityResult{Files: files, HasMore: hasMore}, nil
 }
 
+// SQLite LIKE folds only ASCII. Even an ASCII search can match a non-ASCII
+// variant when the fold cycle extends past the lowercase letter (K or ſ).
+func needsUnicodePathFold(r rune) bool {
+	return r >= utf8.RuneSelf || unicode.SimpleFold(unicode.ToLower(r)) >= utf8.RuneSelf
+}
+
+// foldFilePath maps each simple fold cycle to its smallest rune, which
+// agrees with SQLite's upper() on ASCII paths.
+func foldFilePath(path string) string {
+	return strings.Map(func(r rune) rune {
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				return next
+			}
+			r = next
+		}
+	}, path)
+}
+
+func filePathSearchClause(search string, b *QueryBuilder) string {
+	if b.dialect.name == "sqlite" && strings.ContainsFunc(search, needsUnicodePathFold) {
+		// Keep ASCII paths in SQLite to avoid a Go callback per tool call.
+		return `AND instr(CASE
+      WHEN length(tc.file_path) = octet_length(tc.file_path) THEN upper(tc.file_path)
+      ELSE agentsview_fold_path(tc.file_path)
+    END, ` + b.Add(foldFilePath(search)) + ") > 0"
+	}
+	if search != "" {
+		return "AND " + strings.TrimSpace(b.ContainsPredicate("tc.file_path", search))
+	}
+	return ""
+}
+
 // BuildRecentFileActivityQuery renders normalized parameters with the backend-owned message join.
-func BuildRecentFileActivityQuery(p RecentFileActivityParams, b *QueryBuilder, messageJoin string) string {
+func BuildRecentFileActivityQuery(p RecentFileActivityParams, b *QueryBuilder, messageJoin, callKey, callJoin string) string {
 	categoryClause := "tc.category IN ('Edit','Write')"
 	if p.Category != "" {
 		categoryClause = "tc.category = " + b.Add(p.Category)
 	}
-	projectClause, searchClause := "", ""
+	projectClause := ""
 	if p.Project != "" {
 		projectClause = "AND s.project = " + b.Add(p.Project)
 	}
-	if p.Search != "" {
-		searchClause = "AND " + strings.TrimSpace(b.ContainsPredicate("tc.file_path", p.Search))
-	}
+	searchClause := filePathSearchClause(p.Search, b)
 	limitPH, offsetPH, capPH := b.Add(p.Limit+1), b.Add(p.Offset), b.Add(p.MaxCallsPerFile)
 	rowNumber, rowSuffix := "ROW_NUMBER()", ""
 	countExpr := "COUNT(*) OVER (PARTITION BY s.project, tc.file_path)"
@@ -180,7 +218,7 @@ WITH ranked AS (
          tc.session_id AS session_id, tc.tool_name AS tool_name,
          tc.category AS category, tc.tool_use_id AS tool_use_id,
          tc.call_index AS call_index, m.ordinal AS ordinal,
-         m.timestamp AS timestamp,
+         m.timestamp AS timestamp, ` + callKey + ` AS call_key,
          ` + rowNumber + ` OVER (
            PARTITION BY s.project, tc.file_path
            ORDER BY m.timestamp DESC NULLS LAST, tc.session_id DESC,
@@ -215,9 +253,10 @@ file_page AS (
 )
 SELECT fp.project, fp.file_path, fp.call_count, fp.session_count, ` + lastActivity + `,
        fp.last_session_id, r.session_id, r.ordinal, r.tool_use_id,
-       r.call_index, r.tool_name, r.category, ` + timestamp + `
+       r.call_index, r.tool_name, r.category, ` + timestamp + `, input_tc.input_json
 FROM file_page fp
 JOIN ranked r ON r.project = fp.project AND r.file_path = fp.file_path
+JOIN tool_calls input_tc ON ` + callJoin + `
 WHERE r.rn <= ` + capPH + `
 ORDER BY fp.last_activity_at DESC NULLS LAST, fp.last_session_id DESC,
          fp.last_ordinal DESC, fp.last_call_index DESC, fp.file_path DESC,

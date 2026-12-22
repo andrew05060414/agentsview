@@ -31,6 +31,9 @@ type ReplicaTarget struct {
 	// StatementTimeout bounds individual read queries on the replica store
 	// when > 0. Zero leaves the backend default (unset for push/serve).
 	StatementTimeout time.Duration
+	// ClickHouseTuning holds optional ClickHouse connection and serve tuning
+	// settings. Only ClickHouse reads it; PostgreSQL rejects a non-zero value.
+	ClickHouseTuning config.ClickHouseTuning
 }
 
 // ReplicaTargetRef names one configured replica target before its settings

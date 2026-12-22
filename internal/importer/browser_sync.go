@@ -15,8 +15,8 @@ import (
 	"github.com/cenkalti/backoff/v7"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
-	"go.kenn.io/agentsview/internal/httputil"
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/kit/httpretry"
 )
 
 // BrowserResponseLimit caps one browser response, from Chrome or the desktop relay.
@@ -273,7 +273,7 @@ func fetchBrowser(ctx context.Context, platform BrowserPlatform, fetch BrowserFe
 		}
 		delay := time.Duration(1<<attempt) * time.Second
 		attempt++
-		if retryAfter := httputil.ParseRetryAfter(response.RetryAfter); retryAfter > 0 {
+		if retryAfter, ok := httpretry.ParseRetryAfter(response.RetryAfter, time.Now(), 0); ok {
 			if platform.StopOnRateLimit && retryAfter > 60*time.Second {
 				httpErr.rateLimited = true
 				return nil, backoff.Permanent(httpErr)

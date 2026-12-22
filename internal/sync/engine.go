@@ -214,6 +214,20 @@ type Emitter interface {
 	Emit(scope string)
 }
 
+// NotifyTeeEmitter forwards an event before notifying another consumer.
+// Primary may be nil; Notify must be non-blocking and safe for concurrent calls.
+type NotifyTeeEmitter struct {
+	Primary Emitter
+	Notify  func()
+}
+
+func (t NotifyTeeEmitter) Emit(scope string) {
+	if t.Primary != nil {
+		t.Primary.Emit(scope)
+	}
+	t.Notify()
+}
+
 // EngineConfig holds the configuration needed by the sync
 // engine, replacing per-agent positional parameters.
 type EngineConfig struct {
@@ -255,6 +269,7 @@ type EngineConfig struct {
 	// ToolResultImages carries the configured retention policy into workers
 	// that open the source archive read-only before building a replacement.
 	ToolResultImages config.ToolResultImages
+	NoTrailerScan    bool
 	AssetsDir        string
 	// IncludeCwdPrefixes, when non-empty, restricts ingestion to
 	// sessions whose working directory equals one of the prefixes
@@ -397,6 +412,8 @@ type Engine struct {
 	// stagedCodexDir is the scratch directory for staged Codex parses.
 	stagedCodexDir   string
 	toolResultImages config.ToolResultImages
+	noTrailerScan    bool
+	t3StatePath      string
 	cwdFilter        cwdPrefixFilter
 	// scanProtectedPaths, homeDir, and goos gate passive probing of macOS
 	// TCC-protected locations. homeDir is empty when the home directory
@@ -609,9 +626,9 @@ type Engine struct {
 	// storageTrustMu guards the per-session freshness gate for
 	// OpenCode-family file-backed storage sessions (see
 	// opencode_storage_gate.go). trustedStorageSessions maps a session
-	// JSON path to the stat signature captured before the last parse
-	// whose outcome the archive absorbed (results dropped as already
-	// stored, or confirmed written). storageTrustGens counts each
+	// JSON path to the stat signature captured before archive verification
+	// or a parse whose outcome the archive absorbed (results dropped as
+	// already stored, or confirmed written). storageTrustGens counts each
 	// session's invalidations and storageTrustEpoch counts full clears,
 	// so a promotion whose pre-parse snapshot predates an invalidation
 	// is discarded instead of resurrecting the invalidated trust. All
@@ -858,6 +875,8 @@ func NewEngine(ctx context.Context,
 		stagedCodexMin:          stagedCodexMinBytes(cfg.StagedCodexParseMinBytes),
 		stagedCodexDir:          stagedCodexDir,
 		toolResultImages:        toolResultImages,
+		noTrailerScan:           cfg.NoTrailerScan,
+		t3StatePath:             config.T3StateDBPath(),
 		cwdFilter:               newCwdPrefixFilter(cfg.IncludeCwdPrefixes),
 		scanProtectedPaths:      cfg.ScanProtectedPaths,
 		homeDir:                 userHomeDirOrEmpty(),
@@ -7268,6 +7287,7 @@ func (e *Engine) syncAllLocked(
 	if e.soleArchiveWriter.Load() {
 		ctx = e.withSourceFreshnessSnapshot(ctx, all)
 	}
+	ctx = e.withStorageGateSnapshot(ctx, all)
 	// Promote pending scoped upgrades (CLI or startup) and sole-writer startup
 	// passes (soleArchiveWriter is only set for startup worker runs) to batched
 	// writes. WriteSessionBatchContext isolates per-session SQL errors via
@@ -10997,7 +11017,8 @@ func (e *Engine) providerSourceUnchangedInDB(
 		return false
 	}
 	statsMatch := storedSize == fingerprint.Size && storedMtime == fingerprint.MTimeNS
-	if !statsMatch && (fingerprint.Hash == "" || !providerFingerprintHashEstablishesFreshness(agent)) {
+	if !statsMatch && (fingerprint.Hash == "" ||
+		(!providerFingerprintHashEstablishesFreshness(agent) && !parser.HasOpenCodeStorageFingerprint(fingerprint.Hash))) {
 		return false
 	}
 	var storedHash string
@@ -11090,7 +11111,9 @@ func providerSourceMetadataFresh(stored db.VirtualContainerMemberFreshness) bool
 
 func providerFingerprintMatchesStored(agent parser.AgentType, fingerprint parser.SourceFingerprint, size, mtime int64, hash string, required bool) bool {
 	if size != fingerprint.Size || mtime != fingerprint.MTimeNS {
-		return fingerprint.Hash != "" && providerFingerprintHashEstablishesFreshness(agent) && hash == fingerprint.Hash
+		return fingerprint.Hash != "" &&
+			(providerFingerprintHashEstablishesFreshness(agent) || parser.HasOpenCodeStorageFingerprint(fingerprint.Hash)) &&
+			hash == fingerprint.Hash
 	}
 	return fingerprint.Hash == "" || !required || hash == fingerprint.Hash
 }
@@ -11539,9 +11562,13 @@ func (e *Engine) providerFreshDigestSourceCurrentInDB(ctx context.Context,
 ) bool {
 	rowFound := false
 	snap := sourceFreshnessSnapshotFrom(ctx)
+	storageSnap, _ := ctx.Value(storageGateSnapshotKey{}).(*db.SourceFreshnessSnapshot)
 	for _, owned := range parser.ProviderStoredAgents(agent) {
 		project, dataVersion, active, ok := snap.State(string(owned), lookupPath)
 		if !ok {
+			project, dataVersion, active, ok = storageSnap.State(string(owned), lookupPath)
+		}
+		if !ok || !active {
 			if _, _, ok := e.db.GetFileInfoByAgentPath(ctx,
 				lookupPath, string(owned),
 			); !ok {
@@ -13173,6 +13200,7 @@ func (e *Engine) prepareSessionNormalizedWithObserverContext(
 	touchObserver *batchTouchObserver,
 	recordAnomalies bool,
 ) (preparedSessionWrite, sessionWriteVerdict, error) {
+	e.captureT3Images(ctx, pw.sess, pw.msgs)
 	candidate, err := ingest.PrepareCandidate(ctx, parser.ParseResult{
 		Session: pw.sess, Messages: pw.msgs, UsageEvents: pw.usageEvents,
 	}, ingest.ContentOptions{
@@ -14296,6 +14324,11 @@ func shouldReplaceFullParseMessages(
 		// only add the new ordinals and leave the existing tool call's
 		// result_content empty, so force a full replace.
 		pw.sess.Agent == parser.AgentVibe ||
+		// WorkBuddy pairs a later function_call_result record back to an
+		// earlier function_call. An append would only add new ordinals and
+		// leave the existing call's result_content empty, so force a full
+		// replace.
+		pw.sess.Agent == parser.AgentWorkBuddy ||
 		// RooCode pairs later command_output, MCP response, subtask
 		// result, and error records back to earlier tool-call
 		// messages, and strips embedded read results into them. An

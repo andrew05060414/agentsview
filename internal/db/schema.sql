@@ -174,6 +174,7 @@ CREATE TABLE IF NOT EXISTS messages (
     source_type TEXT NOT NULL DEFAULT '',
     source_subtype TEXT NOT NULL DEFAULT '',
     prompt_source TEXT NOT NULL DEFAULT '',
+    direct_skills TEXT NOT NULL DEFAULT '',
     source_uuid TEXT NOT NULL DEFAULT '',
     source_parent_uuid TEXT NOT NULL DEFAULT '',
     is_sidechain INTEGER NOT NULL DEFAULT 0,
@@ -1956,6 +1957,7 @@ CREATE TABLE IF NOT EXISTS image_text_occurrences (
     -- Source rows can be replaced before the session refreshes this projection.
     call_id INTEGER,
     event_id INTEGER,
+    message_id INTEGER,
     image_index INTEGER NOT NULL,
     image_hash TEXT NOT NULL
 );

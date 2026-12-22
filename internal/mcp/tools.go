@@ -594,7 +594,7 @@ func (t *toolset) sessionOverview(
 	}
 	out.Status, out.StatusGuess = sessionStatus(
 		strval(detail.TerminationStatus),
-		cmp.Or(strval(detail.EndedAt), strval(detail.StartedAt)),
+		sessionActivity(detail.Session),
 		exited, replyState(detail.Session), t.clock(),
 	)
 	return nil, out, nil
@@ -607,21 +607,18 @@ const (
 	replyUnclear
 )
 
-// replyState reports whether a session has a user to answer it. A subagent
-// with a parent or spawn record, even one since deleted, a roborev or non-interactive run, and a
-// session its tool marks as automated have none. A parentless Claude sdk-cli
-// session may be a worker or a person relaying a conversation, and the
-// parser calls both subagents, so it stays unclear.
+// replyState reports whether a session has a user to answer it. Claude's
+// parser distinguishes sdk-cli workers from relayed human prompts, so a
+// subagent can be trusted even without a parent. An automation pattern
+// alone can also match a human prompt.
 func replyState(s db.Session) int {
 	switch {
-	case s.RelationshipType == string(parser.RelSubagent) &&
-		!db.SessionRelationshipInferred(s),
+	case s.RelationshipType == string(parser.RelSubagent),
 		s.SpawnLinked(),
 		db.IsAutomatedSessionMetadata(s.SessionKind, s.Entrypoint),
 		s.SessionKind == parser.SessionKindNonInteractive:
 		return nobodyCanReply
-	case s.Entrypoint == "sdk-cli" &&
-		(s.IsAutomated || db.SessionRelationshipInferred(s)):
+	case s.Entrypoint == "sdk-cli" && s.IsAutomated:
 		return replyUnclear
 	}
 	return userCanReply
@@ -708,7 +705,7 @@ type messageBodyCursor struct {
 	NextFrom       *int     `json:"n,omitempty"`
 	Roles          []string `json:"l,omitempty"`
 	TextMode       string   `json:"m,omitempty"` // Absent in stored-mode and legacy v2 cursors.
-	BodyHash       string   `json:"h,omitempty"` // Binds visible text independently of the transcript revision.
+	BodyHash       string   `json:"h,omitempty"` // Binds the cited text; legacy cursors without it bind the revision.
 }
 
 func messageBodyHash(text string) string {
@@ -790,9 +787,7 @@ func filterAndMapMessage(m db.Message, roles []string, mode string, maxChars int
 		Gap:        gap,
 		Truncated:  cut,
 	}
-	if mode == "visible" {
-		mo.bodyHash = messageBodyHash(text)
-	}
+	mo.bodyHash = messageBodyHash(text)
 	if cut {
 		mo.FullLength = utf8.RuneCountInString(text)
 	}
@@ -1129,10 +1124,18 @@ func (t *toolset) getMessageBodyContinuation(
 	}
 	in.SessionID = cursor.SessionID
 	zero := 0
+	// A cursor that carries the cited text's hash checks that text below, so
+	// messages appended to a running session leave it valid. A legacy cursor
+	// without the hash, or a request that names expected_revision, still
+	// requires the transcript revision the cursor was issued at.
+	expected := cursor.Revision
+	if cursor.BodyHash != "" && in.ExpectedRevision == "" {
+		expected = ""
+	}
 	res, err := t.svc.Messages(ctx, in.SessionID, service.MessageFilter{
 		IncludeDialogue: cursor.TextMode == "visible",
 		Around:          &cursor.Ordinal, Before: &zero, After: &zero,
-		ExpectedRevision: cursor.Revision, EvidenceSource: cursor.EvidenceSource,
+		ExpectedRevision: expected, EvidenceSource: cursor.EvidenceSource,
 	})
 	if err != nil {
 		return nil, getMessagesOut{}, err
@@ -1148,13 +1151,13 @@ func (t *toolset) getMessageBodyContinuation(
 	if !ok {
 		return nil, getMessagesOut{}, fmt.Errorf("%w: cited message is not available", service.ErrSourceChanged)
 	}
-	if cursor.TextMode == "visible" {
-		hash := messageBodyHash(text)
-		if cursor.BodyHash != "" && cursor.BodyHash != hash {
-			return nil, getMessagesOut{}, fmt.Errorf("%w: cited visible body changed", service.ErrSourceChanged)
-		}
-		cursor.BodyHash = hash
+	hash := messageBodyHash(text)
+	if cursor.BodyHash != "" && cursor.BodyHash != hash {
+		return nil, getMessagesOut{}, fmt.Errorf("%w: cited body changed", service.ErrSourceChanged)
 	}
+	cursor.BodyHash = hash
+	// The next cursor matches the revision this response reports.
+	cursor.Revision = cmp.Or(res.TranscriptRevision, cursor.Revision)
 	runes := []rune(text)
 	if cursor.Offset >= len(runes) {
 		return nil, getMessagesOut{}, errors.New("invalid body_cursor offset")
@@ -1189,10 +1192,11 @@ func (t *toolset) getMessageBodyContinuation(
 // --- search_content ---
 
 type searchContentIn struct {
-	Pattern          *string  `json:"pattern,omitempty" jsonschema:"Semantic/hybrid query, whitespace-separated literals for terms, substring, or regex over messages, thinking, and tools. Required without query/concepts/session_id. Fully quoted substring matches exact text."`
+	Pattern          *string  `json:"pattern,omitempty" jsonschema:"Search text. Required without query, concepts, or session_id. Quote substring text for an exact match."`
 	Query            *string  `json:"query,omitempty" jsonschema:"Same as pattern."`
 	Concepts         []string `json:"concepts,omitempty" jsonschema:"Two to five concepts with evidence in the same session, possibly across messages. Always uses semantic mode, does not page, and is mutually exclusive with pattern and query."`
 	Mode             string   `json:"mode,omitempty" jsonschema:"substring (default), regex, terms, semantic, or hybrid. Prefer hybrid for contextual questions. Hybrid returns keyword matches with a note when search by meaning is unavailable; semantic requires a ready index."`
+	Sources          []string `json:"sources,omitempty" jsonschema:"Search sources: messages, thinking, tool_input, or tool_result; requires a pattern or concepts."`
 	Scope            string   `json:"scope,omitempty" jsonschema:"Substring/regex/terms/semantic/hybrid result scope: top, all (default), or subordinate."`
 	Locations        []string `json:"locations,omitempty" jsonschema:"Restrict matches to one or more sources: message (default), thinking, tool_input, or tool_result."`
 	UniqueSessions   *bool    `json:"unique_sessions,omitempty" jsonschema:"Return at most one match per session before paging and limit. Default true in memory profile, false otherwise."`
@@ -1384,6 +1388,9 @@ func (t *toolset) searchContent(
 	}
 	listing := strings.TrimSpace(pattern) == "" && len(in.Concepts) == 0 && in.SessionID != ""
 	if listing {
+		if len(in.Sources) > 0 {
+			return nil, searchContentOut{}, errors.New("sources requires a pattern or concepts")
+		}
 		pattern, in.Mode = "^", "regex"
 		in.IncludeActive, in.IncludeOneShot, in.IncludeAutomated = true, true, true
 	} else if strings.TrimSpace(pattern) == "" && len(in.Concepts) == 0 {
@@ -1446,6 +1453,7 @@ func (t *toolset) searchContent(
 		Pattern:            pattern,
 		Concepts:           in.Concepts,
 		Mode:               mode,
+		Sources:            in.Sources,
 		KeywordFallback:    mode == "hybrid",
 		Scope:              scope,
 		Project:            in.Project,

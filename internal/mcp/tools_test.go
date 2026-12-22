@@ -537,6 +537,10 @@ func TestGetSessionOverview_Status(t *testing.T) {
 			state("awaiting_user", old)(s)
 			s.Entrypoint, s.IsAutomated = "sdk-cli", true
 		}, "", "unknown", "person waiting to reply"},
+		{"finished turn parentless sdk-cli subagent", func(s *db.Session) {
+			state("awaiting_user", old)(s)
+			s.Entrypoint, s.RelationshipType = "sdk-cli", "subagent"
+		}, "", "ended", "nobody to reply"},
 		{"finished turn headless sdk-cli worker", func(s *db.Session) {
 			state("awaiting_user", old)(s)
 			s.Entrypoint, s.SessionKind = "sdk-cli", parser.SessionKindNonInteractive
@@ -574,6 +578,28 @@ func TestGetSessionOverview_Status(t *testing.T) {
 	}
 }
 
+// A session stored without start or end times is judged by when it was first
+// stored, as search_sessions does when it excludes active sessions.
+func TestGetSessionOverview_StatusWithoutSessionTimes(t *testing.T) {
+	ts, d := newTestToolset(t)
+	dbtest.SeedSession(t, d, "fresh", "proj")
+	for _, tc := range []struct {
+		name   string
+		age    time.Duration
+		status string
+	}{
+		{"just stored", 0, "possibly_working"},
+		{"stored two hours ago", 2 * time.Hour, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts.now = func() time.Time { return time.Now().Add(tc.age) }
+			_, out, err := ts.sessionOverview(t.Context(), nil, sessionOverviewIn{SessionID: "fresh"})
+			require.NoError(t, err)
+			assert.Equal(t, tc.status, out.Status)
+		})
+	}
+}
+
 // A worker a launcher once linked to a parent still has nobody to reply after
 // the parent is deleted and a later sync rewrites it parentless.
 func TestGetSessionOverview_StatusWorkerOfDeletedParent(t *testing.T) {
@@ -593,10 +619,22 @@ func TestGetSessionOverview_StatusWorkerOfDeletedParent(t *testing.T) {
 	require.NoError(t, d.DeleteSession(ctx, "parent"))
 	dbtest.SeedSession(t, d, "worker", "proj", worker)
 
-	_, out, err := ts.sessionOverview(ctx, nil, sessionOverviewIn{SessionID: "worker"})
-	require.NoError(t, err)
-	assert.Equal(t, "ended", out.Status)
-	assert.Contains(t, out.StatusGuess, "nobody to reply")
+	daemon := httptest.NewUnstartedServer(nil)
+	srv := server.New(config.Config{
+		Host: "127.0.0.1", Port: daemon.Listener.Addr().(*net.TCPAddr).Port, DataDir: t.TempDir(),
+	}, d, nil)
+	daemon.Config.Handler = srv.Handler()
+	daemon.Start()
+	t.Cleanup(daemon.Close)
+	remote := &toolset{svc: servicehttp.NewHTTPBackend(daemon.URL, "", false, ""), now: ts.now}
+	for name, backend := range map[string]*toolset{"direct": ts, "http": remote} {
+		t.Run(name, func(t *testing.T) {
+			_, out, err := backend.sessionOverview(t.Context(), nil, sessionOverviewIn{SessionID: "worker"})
+			require.NoError(t, err)
+			assert.Equal(t, "ended", out.Status)
+			assert.Contains(t, out.StatusGuess, "nobody to reply")
+		})
+	}
 }
 
 func TestGetSessionOverview(t *testing.T) {
@@ -772,75 +810,36 @@ func TestGetMessages_TextMode(t *testing.T) {
 
 func TestGetMessages_BodyCursorContinuesUnicodeMessage(t *testing.T) {
 	ts, d := newTestToolset(t)
-	dbtest.SeedSession(t, d, "body", "proj", func(s *db.Session) {
-		s.MessageCount = 2
-		s.UserMessageCount = 2
-	})
-	require.NoError(t, d.InsertMessages(t.Context(), []db.Message{
+	dbtest.SeedSessionWithMessages(t, d, "body", "proj", []db.Message{
 		dbtest.UserMsg("body", 0, "αβγδεζηθικ"),
 		dbtest.UserMsg("body", 1, "next message"),
-	}))
-
-	_, first, err := ts.getMessages(t.Context(), nil, getMessagesIn{
+	}, dbtest.WithMessageCounts(2, 2))
+	_, page, err := ts.getMessages(t.Context(), nil, getMessagesIn{
 		SessionID: "body", Limit: 2, MaxCharsPerMessage: 4,
 	})
 	require.NoError(t, err)
-	require.Len(t, first.Messages, 2)
-	assert.Equal(t, "αβγδ", first.Messages[0].Content)
-	assert.Equal(t, 10, first.Messages[0].FullLength)
-	require.NotEmpty(t, first.Messages[0].BodyCursor)
-	require.NotEmpty(t, first.TranscriptRevision)
-	assert.Nil(t, first.NextFrom, "body continuation must finish before message pagination advances")
-
-	_, second, err := ts.getMessages(t.Context(), nil, getMessagesIn{
-		SessionID: "body", BodyCursor: first.Messages[0].BodyCursor,
-		MaxCharsPerMessage: 4,
-	})
-	require.NoError(t, err)
-	require.Len(t, second.Messages, 1)
-	assert.Equal(t, "εζηθ", second.Messages[0].Content)
-	require.NotEmpty(t, second.Messages[0].BodyCursor)
-	assert.Equal(t, first.TranscriptRevision, second.TranscriptRevision)
-
-	_, third, err := ts.getMessages(t.Context(), nil, getMessagesIn{
-		SessionID: "body", BodyCursor: second.Messages[0].BodyCursor,
-		MaxCharsPerMessage: 4,
-	})
-	require.NoError(t, err)
-	require.Len(t, third.Messages, 1)
-	assert.Equal(t, "ικ", third.Messages[0].Content)
-	assert.False(t, third.Messages[0].Truncated)
-	assert.Empty(t, third.Messages[0].BodyCursor)
-	require.NotNil(t, third.NextFrom)
-	assert.Equal(t, 2, *third.NextFrom)
-}
-
-func TestGetMessages_BodyCursorSplitsMessageOverBudget(t *testing.T) {
-	ts, d := newTestToolset(t)
-	body := strings.Repeat("界", maxMaxCharsPerMessage+5)
-	dbtest.SeedSessionWithMessages(t, d, "oversized", "proj", []db.Message{
-		dbtest.UserMsg("oversized", 0, body),
-	}, dbtest.WithMessageCounts(1, 1))
-
-	in := getMessagesIn{SessionID: "oversized", MaxCharsPerMessage: maxMaxCharsPerMessage}
-	var got strings.Builder
-	for i := 0; ; i++ {
-		require.Less(t, i, len(body), "body continuation did not end")
-		_, out, err := ts.getMessages(t.Context(), nil, in)
+	require.Len(t, page.Messages, 2)
+	assert.Equal(t, "αβγδ", page.Messages[0].Content)
+	assert.Equal(t, 10, page.Messages[0].FullLength)
+	revision := page.TranscriptRevision
+	require.NotEmpty(t, revision)
+	for _, chunk := range []string{"εζηθ", "ικ"} {
+		assert.Nil(t, page.NextFrom)
+		cursor := page.Messages[0].BodyCursor
+		require.NotEmpty(t, cursor)
+		_, page, err = ts.getMessages(t.Context(), nil, getMessagesIn{
+			SessionID: "body", BodyCursor: cursor, MaxCharsPerMessage: 4,
+		})
 		require.NoError(t, err)
-		require.Len(t, out.Messages, 1)
-		assert.True(t, fitsResponse(t.Context(), out))
-		if in.BodyCursor == "" {
-			assert.Equal(t, maxMaxCharsPerMessage+5, out.Messages[0].FullLength)
-			assert.True(t, out.Messages[0].Truncated)
-		}
-		got.WriteString(out.Messages[0].Content)
-		in.BodyCursor = out.Messages[0].BodyCursor
-		if in.BodyCursor == "" {
-			break
-		}
+		require.Len(t, page.Messages, 1)
+		assert.Equal(t, revision, page.TranscriptRevision)
+		assert.Equal(t, chunk, page.Messages[0].Content)
 	}
 	assert.Equal(t, body, got.String())
+	assert.False(t, page.Messages[0].Truncated)
+	assert.Empty(t, page.Messages[0].BodyCursor)
+	// Resume after both scanned messages, even though we followed the first.
+	assert.Equal(t, new(2), page.NextFrom)
 }
 
 func TestGetMessages_AroundBodyCursorSplitsMessageOverBudget(t *testing.T) {
@@ -891,6 +890,84 @@ func TestGetMessages_BodyCursorRejectsChangedTranscript(t *testing.T) {
 	require.ErrorIs(t, err, service.ErrSourceChanged)
 }
 
+// A running session gains messages between reads. They change the transcript
+// revision but not the cited message, so its body cursor must keep working.
+func TestGetMessages_BodyCursorSurvivesAppendedMessages(t *testing.T) {
+	for _, mode := range []string{"", "visible"} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			ts, d := newTestToolset(t)
+			const id = "growing"
+			dbtest.SeedSessionWithMessages(t, d, id, "proj", []db.Message{
+				dbtest.UserMsg(id, 0, "abcdefghij"),
+			}, dbtest.WithMessageCounts(1, 1))
+
+			_, first, err := ts.getMessages(t.Context(), nil, getMessagesIn{
+				SessionID: id, TextMode: mode, MaxCharsPerMessage: 4,
+			})
+			require.NoError(t, err)
+			require.Len(t, first.Messages, 1)
+			assert.Equal(t, "abcd", first.Messages[0].Content)
+			require.NotEmpty(t, first.Messages[0].BodyCursor)
+
+			require.NoError(t, d.InsertMessages(t.Context(), []db.Message{dbtest.UserMsg(id, 1, "next turn")}))
+
+			_, rest, err := ts.getMessages(t.Context(), nil, getMessagesIn{
+				SessionID: id, BodyCursor: first.Messages[0].BodyCursor, MaxCharsPerMessage: 20,
+			})
+			require.NoError(t, err)
+			require.Len(t, rest.Messages, 1)
+			assert.Equal(t, "efghij", rest.Messages[0].Content)
+			assert.Empty(t, rest.Messages[0].BodyCursor)
+		})
+	}
+}
+
+func TestGetMessages_BodyCursorHonorsExpectedRevision(t *testing.T) {
+	for _, mode := range []string{"", "visible"} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			ts, d := newTestToolset(t)
+			const id = "pinned"
+			dbtest.SeedSessionWithMessages(t, d, id, "proj", []db.Message{
+				dbtest.UserMsg(id, 0, "abcdefghij"),
+			}, dbtest.WithMessageCounts(1, 1))
+			read := func(cursor, revision string) (getMessagesOut, error) {
+				_, out, err := ts.getMessages(t.Context(), nil, getMessagesIn{
+					SessionID: id, TextMode: mode, MaxCharsPerMessage: 4,
+					BodyCursor: cursor, ExpectedRevision: revision,
+				})
+				return out, err
+			}
+
+			first, err := read("", "")
+			require.NoError(t, err)
+			require.Len(t, first.Messages, 1)
+			cursor := first.Messages[0].BodyCursor
+			require.NotEmpty(t, cursor)
+			same, err := read(cursor, first.TranscriptRevision)
+			require.NoError(t, err)
+			require.Len(t, same.Messages, 1)
+			assert.Equal(t, "efgh", same.Messages[0].Content)
+
+			require.NoError(t, d.InsertMessages(t.Context(), []db.Message{dbtest.UserMsg(id, 1, "next turn")}))
+
+			_, err = read(cursor, first.TranscriptRevision)
+			require.ErrorIs(t, err, service.ErrSourceChanged)
+
+			// Without the revision the read continues, and its next cursor
+			// works with the revision it reports.
+			second, err := read(cursor, "")
+			require.NoError(t, err)
+			require.Len(t, second.Messages, 1)
+			assert.Equal(t, "efgh", second.Messages[0].Content)
+			require.NotEqual(t, first.TranscriptRevision, second.TranscriptRevision)
+			last, err := read(second.Messages[0].BodyCursor, second.TranscriptRevision)
+			require.NoError(t, err)
+			require.Len(t, last.Messages, 1)
+			assert.Equal(t, "ij", last.Messages[0].Content)
+		})
+	}
+}
+
 func TestGetMessages_VisibleBodyCursorRejectsDialogueOnlyChanges(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -938,23 +1015,49 @@ func TestGetMessages_VisibleBodyCursorRejectsDialogueOnlyChanges(t *testing.T) {
 	}
 }
 
-func TestGetMessages_StoredBodyCursorRetainsV2Encoding(t *testing.T) {
+// Stored cursors stay version 2 without a text mode, so older servers still
+// read them, and a cursor issued before the body hash still continues.
+func TestGetMessages_StoredBodyCursorKeepsV2Compatibility(t *testing.T) {
 	ts, d := newTestToolset(t)
 	const id = "stored-v2"
-	dbtest.SeedSessionWithMessages(t, d, id, "proj", []db.Message{
-		dbtest.UserMsg(id, 0, "abcdefghij"),
-	}, dbtest.WithMessageCounts(1, 1))
-	_, first, err := ts.getMessages(t.Context(), nil, getMessagesIn{SessionID: id, TextMode: "stored", MaxCharsPerMessage: 4})
-	require.NoError(t, err)
-	require.Len(t, first.Messages, 1)
-	cursor, err := decodeMessageBodyCursor(first.Messages[0].BodyCursor)
-	require.NoError(t, err)
-	legacy := fmt.Sprintf(`{"v":2,"s":%q,"i":"stored-v2","r":%q,"o":0,"p":4}`, cursor.EvidenceSource, cursor.Revision)
-	assert.Equal(t, base64.RawURLEncoding.EncodeToString([]byte(legacy)), first.Messages[0].BodyCursor)
-	_, continued, err := ts.getMessages(t.Context(), nil, getMessagesIn{SessionID: id, BodyCursor: first.Messages[0].BodyCursor})
-	require.NoError(t, err)
-	require.Len(t, continued.Messages, 1)
-	assert.Equal(t, "efghij", continued.Messages[0].Content)
+	dbtest.SeedSessionWithMessages(t, d, id, "proj", []db.Message{{
+		SessionID: id, Role: "assistant", Content: "[Thinking] stored text",
+		ThinkingText: "stored", DialogueText: new("visible text"), HasToolUse: true,
+	}}, dbtest.WithMessageCounts(1, 0))
+	for _, tc := range []struct {
+		limit int
+		field string
+		next  *int
+	}{
+		{limit: 2},
+		{limit: 1, field: `,"n":1`, next: new(1)},
+	} {
+		_, first, err := ts.getMessages(t.Context(), nil, getMessagesIn{
+			SessionID: id, TextMode: "stored", Limit: tc.limit, MaxCharsPerMessage: 4,
+		})
+		require.NoError(t, err)
+		require.Len(t, first.Messages, 1)
+		assert.Equal(t, "[Thi", first.Messages[0].Content)
+		assert.Nil(t, first.NextFrom)
+		cursor, err := decodeMessageBodyCursor(first.Messages[0].BodyCursor)
+		require.NoError(t, err)
+		assert.Equal(t, 2, cursor.Version)
+		assert.Empty(t, cursor.TextMode)
+		// Rebuild the pre-text_mode v2 payload with the live bindings.
+		legacy := fmt.Sprintf(`{"v":2,"s":%q,"i":"stored-v2","r":%q,"o":0,"p":4%s}`, cursor.EvidenceSource, cursor.Revision, tc.field)
+		for name, bodyCursor := range map[string]string{
+			"current": first.Messages[0].BodyCursor,
+			"legacy":  base64.RawURLEncoding.EncodeToString([]byte(legacy)),
+		} {
+			_, continued, err := ts.getMessages(t.Context(), nil, getMessagesIn{SessionID: id, BodyCursor: bodyCursor})
+			require.NoError(t, err, name)
+			require.Len(t, continued.Messages, 1, name)
+			assert.Equal(t, "nking] stored text", continued.Messages[0].Content, name)
+			assert.True(t, continued.Messages[0].HasToolUse, name)
+			assert.Empty(t, continued.Messages[0].BodyCursor, name)
+			assert.Equal(t, tc.next, continued.NextFrom, name)
+		}
+	}
 }
 
 func TestGetMessages_RevisionDoesNotSwitchHostCopy(t *testing.T) {

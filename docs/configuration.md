@@ -327,6 +327,7 @@ syncing while idle, set `sync_idle_after` to `"0"` and restart the server.
 | `cursor_admin_api_key_file`         | File holding the Cursor Admin API key, as an alternative to `cursor_admin_api_key`; see [Read secrets from files](#read-secrets-from-files) |
 | `cursor_admin_email`                | Optional default Cursor Admin usage filter by member email                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `cursor_admin_user_id`              | Optional default Cursor Admin usage filter by member user ID                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `assets_max_mb` | Maximum size in MiB of the image files in `assets/` (default `0`, disabled). When exceeded, AgentsView deletes images whose newest referencing message is oldest until usage reaches 90% of the limit. Tool-result images stored in the database under the default `tool_result_images = "keep"` aren't counted or deleted. Restart after changing. See [image storage](/docs/data/#ingest-time-image-offload). |
 | `cursor_max_transcript_mb` | Largest Cursor agent transcript, in MiB, that sync imports (default `10`, at most `4096`). Sync skips a larger transcript with a warning instead of failing the pass, and keeps any session it already archived from that file. Sync reads a whole transcript into memory, so a higher cap also raises memory use. After raising it, restart the daemon; the next full sync imports transcripts that now fit. |
 | `resolve_push_links` | Look up GitHub pull requests for pushed branches in full-content archives (default `false`); sends repository and branch names to GitHub using GitHub CLI 2.48 or later. See [pull request links](/docs/session-api/#pull-request-links). |
 | `github_token`                      | Optional saved GitHub token for Gist publishing                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -354,7 +355,7 @@ syncing while idle, set `sync_idle_after` to `"0"` and restart the server.
 | `[vector]`                          | Opt-in semantic-search index; model settings live in `[vector.embeddings]`, named endpoints in `[vector.embeddings.servers.<name>]`, embedding schedule in `[vector.embed]` — see [Semantic Search](/docs/semantic-search/#enabling-vector) for every key                                                                                                                                                                                                                        |
 | `[recall.extract]`                  | Opt-in model-backed recall extraction, set up from **Settings → Recall** or by hand; named endpoints in `[recall.extract.servers.<name>]`, prompt selection in `[recall.extract.prompts]`, request overrides in `[recall.extract.request]` — see [Recall](/docs/recall/#automatic-extraction)                                                                                                                                                                                                                                  |
 | `[integrations.docbank]` | Optional lookup of transcript image digests in Docbank; see [Find transcript images in Docbank](/docs/configuration/#find-transcript-images-in-docbank) |
-| `[image_text]` | Opt-in search of text inside tool-result images; see [Image text](/docs/configuration/#image-text) |
+| `[image_text]` | Opt-in search of text inside prompt screenshots and tool-result images; see [Image text](/docs/configuration/#image-text) |
 | `[insights]`                        | Optional generated-insights endpoint and model, plus `default_agent`, the agent CLI new reports start with; local loopback HTTP is allowed, remote plaintext requires `allow_http = true`, and endpoint failures do not retry through a CLI — see [Recall](/docs/recall/#current-surface)                                                                                                                                                                                        |
 | `[friction]`                        | Opt-in Friction Log review; set `enabled = true` to review changed sessions in the background after each sync — see [Friction Log](#friction-log)                                                                                                                                                                                                                                                                                                                                |
 | `[kata]`                            | Optional Kata issue-tracker connection; off by default; HTTPS needs `token_env` or `token_file` — see [Kata](/docs/kata/)                                         |
@@ -825,7 +826,7 @@ keeps the default directories.
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Aider                 | No default; opt in with `AIDER_DIR` or `agents.aider.dirs`                                                                                                       | `.aider.chat.history.md` Markdown history files                                                                                                               |
 | Amp (deprecated)      | `~/.local/share/amp/threads/`                                                                                                                                    | Historical local JSON thread files                                                                                                                            |
-| Antigravity (IDE)     | `~/.gemini/antigravity/`, `~/.gemini/antigravity-ide/`                                                                                                           | SQLite database per session, or the plaintext `brain/<uuid>/.system_generated/logs/transcript.jsonl` for a conversation with no database                      |
+| Antigravity (IDE)     | `~/.gemini/antigravity/`, `~/.gemini/antigravity-ide/`, and Orca's Antigravity homes (see below)                                                                  | SQLite database per session, or the plaintext `brain/<uuid>/.system_generated/logs/transcript.jsonl` for a conversation with no database                      |
 | Antigravity CLI       | `~/.gemini/antigravity-cli/`, `~/.t3/userdata/providers/antigravity/` (or `$T3CODE_HOME/userdata/providers/antigravity/`)                                        | SQLite `conversations/<uuid>.db`, `<uuid>.trajectory.json` sidecars, or encrypted `.pb` files plus `brain/` and `history.jsonl`                               |
 | Alma                  | `~/AppData/Roaming/alma/` (Windows), `~/Library/Application Support/alma/` (macOS), `~/.local/share/alma/` (Linux)                                               | SQLite `chat_threads.db`, one session per non-incognito thread                                                                                                |
 | Augure Code           | `~/.augure/sessions/`                                                                                                                                            | Codex-format JSONL per session                                                                                                                                |
@@ -1377,6 +1378,40 @@ receiving new sessions after Kilo rebuilt the extension on OpenCode (public beta
 format and only archives older sessions, while newer Kilo VS Code activity shows
 up under `kilo`.
 
+**Orca and Antigravity IDE homes.** AgentsView automatically finds Orca's
+Antigravity chats alongside your regular Antigravity sessions. It watches
+`agy-sessions/` for new chats, including the first one, and reads older chats
+from `antigravity-chat/antigravity-acp/` under the same Orca data folder.
+
+| Orca installation | Default data folder |
+| --- | --- |
+| macOS | `~/Library/Application Support/orca/` |
+| Linux | `$XDG_CONFIG_HOME/orca/` or `~/.config/orca/` |
+| Windows | `%APPDATA%\orca\` |
+| Headless server | `$XDG_DATA_HOME/Orca/` or `~/.orca/` |
+
+An absolute `ORCA_USER_DATA_PATH` overrides the desktop folder. An absolute
+`ORCA_USER_DATA` overrides the server folder. On Windows, when the Orca data
+folder is on another drive, AgentsView also checks `~/.gemini/sessions/`.
+
+Orca can copy login files into these homes. AgentsView excludes automatically
+discovered Orca folders from raw remote sync. Explicitly listing a folder
+makes its entire contents eligible for remote sync.
+
+To choose which homes to scan, set `agents.antigravity.dirs` (formerly
+`antigravity_dirs`) or `ANTIGRAVITY_DIR`. Either replaces all defaults,
+including Orca. For example, to scan only a custom set of per-chat homes:
+
+```toml
+agents.antigravity.dirs = ["~/custom/agy-sessions"]
+```
+
+AgentsView reads each child folder that holds `conversations/` or `brain/`,
+one level deep. If the configured folder holds either one itself, AgentsView
+treats it as a single home and skips its children. For other parent folders
+that were empty at startup, restart AgentsView after the first home appears
+to watch new chats.
+
 **Antigravity CLI meta-harness containers.** Meta-harnesses such as T3 Code run
 `agy acp` with isolated per-instance directories beneath a shared container
 root (by default `~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp`,
@@ -1390,7 +1425,7 @@ single `--gemini-dir` profile containing `antigravity-acp` or
 `antigravity-cli`) can be added directly to `agents.antigravity-cli.dirs` or
 `ANTIGRAVITY_CLI_DIR`.
 
-AgentsView also reads T3 Code's state database (`~/.t3/userdata/statev2.sqlite`, or under `$T3CODE_HOME`) for delegation links, so runs T3's delegate tool started appear under their parent session. Under `--no-sync`, T3 links are written only by a manual sync.
+AgentsView also reads T3 Code's state database (`~/.t3/userdata/statev2.sqlite`, or under `$T3CODE_HOME`) for delegation links, so runs T3's delegate tool started appear under their parent session. Under `--no-sync`, T3 links are written only by a manual sync. For local Claude, Codex, and Antigravity CLI sessions, sync also stores prompt screenshots referenced by T3 attachment lines when the file is in T3's attachments directory and belongs to the session's thread. Missing or refused files remain as text; already embedded images are not duplicated.
 
 **Antigravity CLI transcript sources.** Antigravity CLI has used both SQLite
 databases and AES-encrypted `.pb` files. AgentsView reads whichever source is
@@ -2837,10 +2872,10 @@ build digests either way. When enabled:
   stored text are marked skipped instead of reviewed. A new or rebuilt digest
   lists these sessions separately. They do not count toward sessions scanned
   or keep the date pending. Older digests have no skip list until rebuilt.
-- A daemon without automatic sync does not review in the background, including a
-  daemon started with `--no-sync` and one serving a seeded or restored
-  archive-only database. Its sessions are reviewed before a PostgreSQL push, and
-  a `--no-sync` daemon also catches up once it restarts with automatic sync.
+- A daemon started with `--no-sync` reviews sessions in the background at
+  startup and after a manual sync or folder exchange. A daemon serving a seeded
+  or restored archive-only database does not review in the background. Its
+  sessions are reviewed before a PostgreSQL push.
 
 An hourly job builds one stored digest per completed local day, catching up
 across `backfill_days` (1 to 3650, default 7) without ever building today. Set
@@ -3243,8 +3278,8 @@ Restart the daemon after changing this setting. Images removed by the `drop`
 storage policy cannot be indexed. Disabling image text clears extracted text,
 and enabling it again extracts images from scratch. The endpoint must be an
 `http://` URL on a loopback host with an explicit port and the path
-`/glmocr/parse`. Image text needs an `archive_content` setting that keeps tool
-results; otherwise it stays off and logs a warning. See
+`/glmocr/parse`. Image text is disabled when `archive_content` is `usage`.
+With `transcripts`, it indexes retained prompt images. See
 [search text in images](commands.md#search-text-in-images) for supported images
 and search modes.
 

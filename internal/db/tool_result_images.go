@@ -165,6 +165,10 @@ func parseOffloadedImagePlaceholder(raw jsontext.Value) (offloadedImagePlacehold
 }
 
 func stripOffloadedImagePlaceholder(raw jsontext.Value) (jsontext.Value, bool) {
+	return rewriteOffloadedImagePlaceholder(raw, "")
+}
+
+func rewriteOffloadedImagePlaceholder(raw jsontext.Value, replacement string) (jsontext.Value, bool) {
 	placeholder, ok := parseOffloadedImagePlaceholder(raw)
 	if !ok {
 		return nil, false
@@ -180,9 +184,10 @@ func stripOffloadedImagePlaceholder(raw jsontext.Value) (jsontext.Value, bool) {
 			delete(fields, key)
 		}
 	}
-	textValue, err := json.Marshal(fmt.Sprintf(
-		"[Image: %s, %d bytes]", placeholder.MediaType, placeholder.ByteSize,
-	))
+	if replacement == "" {
+		replacement = fmt.Sprintf("[Image: %s, %d bytes]", placeholder.MediaType, placeholder.ByteSize)
+	}
+	textValue, err := json.Marshal(replacement)
 	if err != nil {
 		return nil, false
 	}
@@ -935,7 +940,12 @@ func ProjectSessionPushImages(ctx context.Context, messages []Message, dir strin
 		return "data:" + media + ";base64," + base64.StdEncoding.EncodeToString(body), nil
 	}
 	markdown := func(content string) (string, error) {
-		return projectMarkdownAssetImages(content, func(ref string) (string, error) { return resolve(ref, nil) })
+		return projectMarkdownAssetImages(content, func(ref string) (string, error) {
+			if assets.Evicted(dir, ref) {
+				return "", nil
+			}
+			return resolve(ref, nil)
+		})
 	}
 	tool := func(content string) (string, error) {
 		var out strings.Builder
@@ -964,6 +974,16 @@ func ProjectSessionPushImages(ctx context.Context, messages []Message, dir strin
 				if media != p.MediaType || (p.Version != nil && *p.Version != 1) {
 					resultErr = errors.New("invalid image asset media type")
 					return
+				}
+				if assets.Evicted(dir, p.ImageRef) {
+					var ok bool
+					blocks[i], ok = rewriteOffloadedImagePlaceholder(block, parser.ImageUnavailable)
+					if !ok {
+						resultErr = errors.New("invalid image placeholder")
+						return
+					}
+					changed = true
+					continue
 				}
 				uri, err := resolve(p.ImageRef, &p.ByteSize)
 				if err != nil {
@@ -1100,4 +1120,51 @@ func HasSessionPushImageReferences(messages []Message) bool {
 func containsToolImageReference(raw jsontext.Value) bool {
 	var image offloadedImagePlaceholder
 	return json.Unmarshal(raw, &image, json.MatchCaseInsensitiveNames(true)) == nil && image.Type == "agentsview_image" && strings.HasPrefix(image.ImageRef, "asset://")
+}
+
+// ReadPromptImage reads one retained prompt attachment.
+func ReadPromptImage(ctx context.Context, content string, index int, assetsDir string, limit int64) ([]byte, error) {
+	count := 0
+	var body []byte
+	found := false
+	err := walkMarkdownImages(nil, content, func(ref string) error {
+		if found {
+			return nil
+		}
+		if _, ok := retainedMarkdownImage(ref, count); !ok {
+			return nil
+		}
+		if count == index {
+			found = true
+			var err error
+			body, err = readPromptImageRef(ctx, ref, assetsDir, limit)
+			return err
+		}
+		count++
+		return nil
+	})
+	if err != nil || found {
+		return body, err
+	}
+	return nil, fmt.Errorf("prompt image %d missing", index)
+}
+
+func readPromptImageRef(ctx context.Context, ref, assetsDir string, limit int64) ([]byte, error) {
+	if strings.HasPrefix(ref, "asset://") {
+		body, _, err := readImageAsset(ctx, ref, assetsDir, limit, nil, nil)
+		return body, err
+	}
+	raw, err := json.Marshal(ref)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	_, _, _, ok := streamInlineData(raw, &limitedImageWriter{buf: &buf, limit: limit + 1}, true)
+	if !ok {
+		return nil, errors.New("invalid inline image")
+	}
+	if int64(buf.Len()) > limit {
+		return nil, ErrImageTooLarge
+	}
+	return buf.Bytes(), nil
 }

@@ -36,7 +36,14 @@ for that file. Older edits appear as a "showing latest N of M" summary. Each
 edit shows the tool, the session it ran in, and when it happened. Select an edit
 to open that session and scroll to the message that made the change.
 
+If the edit changed after the list loaded, a notice appears instead. Select
+**Reload list** and choose the edit again.
+
 ## Filter and page
+
+Enter any part of a directory or filename in **Filter by file path**. The
+filter ignores case, so `CAFÉ` finds `café.md` in a local archive. It treats
+`%` and `_` as literal characters.
 
 The feed honors the header's **project filter**. Pick a project to limit the
 feed to files in that project, or clear the filter to see files across all

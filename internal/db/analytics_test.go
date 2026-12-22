@@ -2311,6 +2311,54 @@ func TestGetAnalyticsVelocity_ToolUsage(t *testing.T) {
 	})
 }
 
+func TestVelocityTakeoutAndMeasuredZero(t *testing.T) {
+	takeout := "gemini-apps:" + strings.Repeat("a", 64)
+	web := "gemini-apps:c_example"
+	synced := "origin~" + takeout
+	oneMinute, zero := 60.0, 0.0
+	sessions := map[string]VelocitySession{
+		takeout: {Agent: "gemini-apps", MessageCount: 2},
+		web:     {Agent: "gemini-apps", MessageCount: 2},
+		synced:  {Agent: "gemini-apps", MessageCount: 2},
+		"other": {Agent: "claude", MessageCount: 2},
+	}
+	velocities := map[string]SessionVelocity{
+		takeout: {Messages: 2, FirstResponse: &zero},
+		web:     {Messages: 2, FirstResponse: &zero},
+		synced:  {Messages: 2, FirstResponse: &zero, TurnCycles: []float64{30}},
+		"other": {Messages: 2, FirstResponse: &oneMinute},
+	}
+	for _, id := range []string{takeout, web, synced} {
+		t.Run(id, func(t *testing.T) {
+			second := id + "-second"
+			sessions[second] = sessions[id]
+			velocities[second] = velocities[id]
+			result := BuildVelocityResponseFromSessions([]string{id, second, "other"}, sessions, velocities, nil)
+			assert.InDelta(t, 60.0, result.Overall.FirstResponseSec.P50, 0)
+		})
+	}
+	result := BuildVelocityResponseFromSessions([]string{synced, "other"}, sessions, velocities, nil)
+	assert.InDelta(t, 30.0, result.Overall.TurnCycleSec.P50, 0)
+	sessions["zero"] = VelocitySession{Agent: "claude", MessageCount: 2}
+	velocities["zero"] = SessionVelocity{Messages: 2, FirstResponse: &zero}
+	sessions["zero2"] = VelocitySession{Agent: "codex", MessageCount: 2}
+	velocities["zero2"] = SessionVelocity{Messages: 2, FirstResponse: &zero}
+	result = BuildVelocityResponseFromSessions([]string{web, "zero", "zero2", "other"}, sessions, velocities, nil)
+	assert.Zero(t, result.Overall.FirstResponseSec.P50)
+}
+
+func TestSessionStatsGeminiAppsResponseLatency(t *testing.T) {
+	d := testDB(t)
+	insertConversation(t, d, "normal", "proj", "claude", "2024-06-01T09:00:00Z", []time.Duration{0, time.Minute})
+	insertConversation(t, d, "origin~gemini-apps:hash", "proj", "gemini-apps", "2024-06-01T09:00:00Z", []time.Duration{0, 0})
+	insertConversation(t, d, "gemini-apps:c_example", "proj", "gemini-apps", "2024-06-01T09:00:00Z", []time.Duration{0, 0})
+	insertConversation(t, d, "gemini-apps:c_example2", "proj", "gemini-apps", "2024-06-01T09:00:00Z", []time.Duration{0, 0})
+	insertConversation(t, d, "origin~gemini-apps:hash2", "proj", "gemini-apps", "2024-06-01T09:00:00Z", []time.Duration{0, 0})
+	stats, err := d.GetSessionStats(t.Context(), StatsFilter{Since: "2024-06-01", Until: "2024-06-02", IncludeOneShot: true})
+	require.NoError(t, err)
+	assert.InDelta(t, 60.0, stats.Velocity.FirstResponseSeconds.P50, 0)
+}
+
 func TestGetAnalyticsVelocity_ModelFilterUsesMatchingRowsOnly(t *testing.T) {
 	d := testDB(t)
 	ctx := t.Context()
@@ -5348,6 +5396,21 @@ func TestAnalyticsMessageWindowBoundsDoNotOverflowMaxDate(t *testing.T) {
 	t.Logf("max-date bounds: from=%s; to=%q", from, to)
 }
 
+func TestGetAnalyticsSkillsDirectEventBeforePrompt(t *testing.T) {
+	d := testDB(t)
+	insertSession(t, d, "direct", "window", func(s *Session) { s.StartedAt = new("2026-03-01T23:59:00Z") })
+	insertMessages(t, d, Message{
+		SessionID: "direct", Role: "user", Content: "Review", Timestamp: "2026-03-02T00:00:01Z",
+		DirectSkills: SkillInvocations{{SkillName: "before", Timestamp: "2026-03-01T23:59:59Z"}, {SkillName: "at-prompt"}},
+	})
+	for date, name := range map[string]string{"2026-03-01": "before", "2026-03-02": "at-prompt"} {
+		got, err := d.GetAnalyticsSkills(t.Context(), AnalyticsFilter{From: date, To: date, Timezone: "UTC"}, "day")
+		require.NoError(t, err)
+		assert.Equal(t, 1, got.TotalSkillCalls)
+		assert.Equal(t, []SkillTrendEntry{{Date: date, BySkill: map[string]int{name: 1}}}, got.Trend)
+	}
+}
+
 func TestGetAnalyticsSkillsKeepsUTCPlus14BoundaryCall(t *testing.T) {
 	d := testDB(t)
 	insertSession(t, d, "boundary", "window", func(s *Session) { s.StartedAt = new("2023-01-01T00:00:00Z") })
@@ -5556,9 +5619,9 @@ func TestAnalyticsSkillQueryPlan(t *testing.T) {
 	require.NoError(t, err)
 	_, err = d.getWriter().ExecContext(ctx, `ANALYZE`)
 	require.NoError(t, err)
-	var query string
+	var query, direct string
 	previousObserver := analyticsQueryObserver
-	analyticsQueryObserver = func(q string) { query = q }
+	analyticsQueryObserver = func(q string) { direct, query = query, q }
 	t.Cleanup(func() { analyticsQueryObserver = previousObserver })
 	for _, project := range []string{"", "rare"} {
 		f := baseFilter()
@@ -5566,6 +5629,7 @@ func TestAnalyticsSkillQueryPlan(t *testing.T) {
 		_, err := d.GetAnalyticsSkills(ctx, f, "week")
 		require.NoError(t, err)
 		_, args := f.buildWhereWithoutDate()
+		assert.Contains(t, queryPlanOf(t, d, direct, args...), "idx_messages_direct_skills")
 		_, windowArgs := f.toolSessionWindowSQL("COALESCE(NULLIF(started_at, ''), created_at)", "sessions.id")
 		args = append(args, windowArgs...)
 		from, to := f.messageWindowBoundsUTC()

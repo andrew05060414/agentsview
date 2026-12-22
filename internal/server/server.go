@@ -79,7 +79,7 @@ type VersionInfo struct {
 // Bump it when a client-visible contract cannot be decoded safely by an older
 // CLI or daemon.
 const (
-	APIVersion = 79
+	APIVersion = 81
 	// SyncPendingAPIVersion reports catch-up in sync status.
 	SyncPendingAPIVersion = 15
 	// UsageWaitAPIVersion supports bounded usage waits and safe refresh retries.
@@ -126,6 +126,7 @@ type Server struct {
 	cfg                     config.Config
 	activeDisabledAgents    []parser.AgentType
 	activeArchiveContent    config.ArchiveContent
+	activeNoTrailerScan     bool
 	activeRecallExtract     config.RecallExtractConfig
 	activeCwdPrefixes       []string
 	activeBlockedCategories []string
@@ -145,6 +146,8 @@ type Server struct {
 	activityReportFlights *kept.Flights[activity.CandidateArtifacts]
 	engine                *sync.Engine
 	onDemandEngine        *sync.Engine
+	onDemandSyncDone      func()
+	onDemandClosed        bool
 	sessions              service.SessionService
 	broadcaster           *Broadcaster
 	syncInterval          *sync.IntervalOverride
@@ -335,6 +338,7 @@ func New(
 		modelGroups:               modelGroups,
 		activeDisabledAgents:      append([]parser.AgentType(nil), cfg.DisabledAgents...),
 		activeArchiveContent:      cfg.ArchiveContent,
+		activeNoTrailerScan:       cfg.NoTrailerScan,
 		activeRecallExtract:       cloneRecallExtract(cfg.Recall.Extract),
 		activeCwdPrefixes:         append([]string{}, cfg.SyncIncludeCwdPrefixes...),
 		activeBlockedCategories:   append([]string{}, cfg.ResultContentBlockedCategories...),
@@ -434,6 +438,7 @@ func (s *Server) ingestionConfig() config.Config {
 func (s *Server) ingestionConfigLocked() config.Config {
 	cfg := s.cfg
 	cfg.ArchiveContent = s.activeArchiveContent
+	cfg.NoTrailerScan = s.activeNoTrailerScan
 	cfg.SyncIncludeCwdPrefixes = append([]string(nil), s.activeCwdPrefixes...)
 	cfg.ResultContentBlockedCategories = append([]string(nil), s.activeBlockedCategories...)
 	cfg.DisabledAgents = append(
@@ -705,6 +710,7 @@ func WithInsightLogDrainTimeouts(drain, stopWait time.Duration) Option {
 type IngestionFreshness interface {
 	EnsureFresh(context.Context) bool
 	RefreshSessionDuringStartupCatchup(context.Context, string)
+	QueueRestoredSession(context.Context, string)
 	Pending() bool
 	// FlushChanges syncs what the file watchers collected. It reports false
 	// when only a full discovery pass can bring the archive up to date.
@@ -723,6 +729,18 @@ func WithProjectIdentityBackfillFailure(f func() string) Option {
 
 func WithIdleTracker(t *IdleTracker) Option {
 	return func(s *Server) { s.idle = t }
+}
+
+// WithOnDemandSyncDone signals manual sync completion.
+// fn must be thread-safe and non-blocking.
+func WithOnDemandSyncDone(fn func()) Option {
+	return func(s *Server) { s.onDemandSyncDone = fn }
+}
+
+// OnDemandSyncEngine returns the engine for background reviews, creating it
+// on first use, or nil where this server never syncs sources.
+func (s *Server) OnDemandSyncEngine() *sync.Engine {
+	return s.frictionSyncEngine()
 }
 
 // WithSessionMutationNotifier registers fn to run after a route changes a
@@ -1677,6 +1695,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	engine := s.onDemandEngine
 	s.onDemandEngine = nil
+	s.onDemandClosed = true
 	attachments := s.onDemandArchiveSources
 	s.onDemandArchiveSources = nil
 	s.mu.Unlock()

@@ -1,5 +1,5 @@
 // ABOUTME: Read-only MCP tools for one session's details: its tool calls,
-// ABOUTME: the files sessions edited, and its child sessions.
+// ABOUTME: edited files, commit links, and child sessions.
 package mcp
 
 import (
@@ -157,8 +157,10 @@ func (t *toolset) toolCalls(
 		n := fitPrefix(len(items), func(k int) bool {
 			out.ToolCalls = items[:k]
 			out.Omitted = len(items) - k
-			next := start + max(k, 1)
-			out.NextCursor = &next
+			out.NextCursor = nil
+			if next := start + max(k, 1); next < len(matching) {
+				out.NextCursor = &next
+			}
 			return fitsResponse(ctx, out)
 		})
 		if n == 0 {
@@ -231,6 +233,9 @@ func (t *toolset) toolResultContinuation(ctx context.Context, in toolCallsIn) (*
 	if cursor.SessionID != detail.ID {
 		return nil, toolCallsOut{}, errors.New("invalid result_cursor")
 	}
+	if cursor.Event != nil && cursor.Version == 1 {
+		return nil, toolCallsOut{}, fmt.Errorf("%w: result changed; restart from get_tool_calls with include_results", service.ErrSourceChanged)
+	}
 	zero := 0
 	page, err := t.svc.Messages(ctx, detail.ID, service.MessageFilter{Around: &cursor.Ordinal, Before: &zero, After: &zero})
 	if err != nil {
@@ -300,20 +305,23 @@ func fillToolResult(call *toolCallOut, m db.Message, tc service.ToolCall, positi
 
 // firstResultPage returns the first maxChars of masked text and the cursor
 // that continues it, or none when the text fits.
-func firstResultPage(base toolResultCursor, event *int, text string, maxChars int) (string, bool, string) {
+func firstResultPage(base toolResultCursor, event *db.ToolResultEvent, text string, maxChars int) (string, bool, string) {
 	page, cut := truncate(text, maxChars)
 	if !cut {
 		return page, false, ""
 	}
-	base.Event = event
-	base.Digest = textDigest(text)
+	if event != nil {
+		base.Version = 2
+		base.Event = &event.EventIndex
+	}
+	base.Digest = resultDigest(text, event)
 	base.Offset = utf8.RuneCountInString(page)
 	return page, true, encodeToolResultCursor(base)
 }
 
 func resultEventPage(base toolResultCursor, ev db.ToolResultEvent, maxChars int) toolResultEventOut {
 	out := toolResultEventOut{EventIndex: ev.EventIndex, AgentID: ev.AgentID, SubagentSessionID: ev.SubagentSessionID, Status: ev.Status, ContentLength: ev.ContentLength}
-	out.Content, out.Truncated, out.ResultCursor = firstResultPage(base, &ev.EventIndex, secrets.RedactJSON(ev.Content), maxChars)
+	out.Content, out.Truncated, out.ResultCursor = firstResultPage(base, &ev, secrets.RedactJSON(ev.Content), maxChars)
 	return out
 }
 
@@ -322,16 +330,18 @@ func resultEventPage(base toolResultCursor, ev db.ToolResultEvent, maxChars int)
 func continueToolResult(ctx context.Context, cursor toolResultCursor, tc db.ToolCall, maxChars int) (toolCallOut, error) {
 	call := toolCallOut{Ordinal: cursor.Ordinal, ToolName: tc.ToolName, ResultLength: tc.ResultContentLength}
 	text, event := secrets.RedactJSON(tc.ResultContent), toolResultEventOut{}
+	var selected *db.ToolResultEvent
 	if cursor.Event != nil {
 		i := slices.IndexFunc(tc.ResultEvents, func(ev db.ToolResultEvent) bool { return ev.EventIndex == *cursor.Event })
 		if i < 0 {
 			return call, fmt.Errorf("%w: cited result event no longer exists", service.ErrSourceChanged)
 		}
 		ev := tc.ResultEvents[i]
+		selected = &ev
 		text = secrets.RedactJSON(ev.Content)
 		event = toolResultEventOut{EventIndex: ev.EventIndex, AgentID: ev.AgentID, SubagentSessionID: ev.SubagentSessionID, Status: ev.Status, ContentLength: ev.ContentLength}
 	}
-	if !bytes.Equal(cursor.Digest, textDigest(text)) {
+	if !bytes.Equal(cursor.Digest, resultDigest(text, selected)) {
 		return call, fmt.Errorf("%w: result changed; restart from get_tool_calls with include_results", service.ErrSourceChanged)
 	}
 	runes := []rune(text)
@@ -374,9 +384,13 @@ type toolResultCursor struct {
 	Offset    int    `json:"p"`
 }
 
-func textDigest(text string) []byte {
-	sum := sha256.Sum256([]byte(text))
-	return sum[:]
+func resultDigest(text string, ev *db.ToolResultEvent) []byte {
+	h := sha256.New()
+	if ev != nil {
+		fmt.Fprintf(h, "%q", []string{ev.AgentID, ev.SubagentSessionID})
+	}
+	h.Write([]byte(text))
+	return h.Sum(nil)
 }
 
 func encodeToolResultCursor(cursor toolResultCursor) string {
@@ -390,7 +404,7 @@ func decodeToolResultCursor(raw string) (toolResultCursor, error) {
 		return toolResultCursor{}, errors.New("invalid result_cursor")
 	}
 	var cursor toolResultCursor
-	if err := json.Unmarshal(payload, &cursor); err != nil || cursor.Version != toolResultCursorVersion || cursor.SessionID == "" || len(cursor.Digest) != sha256.Size || cursor.Ordinal < 0 || cursor.Position < 0 || (cursor.Event != nil && *cursor.Event < 0) || cursor.Offset <= 0 {
+	if err := json.Unmarshal(payload, &cursor); err != nil || (cursor.Version != 1 && (cursor.Version != 2 || cursor.Event == nil)) || cursor.SessionID == "" || len(cursor.Digest) != sha256.Size || cursor.Ordinal < 0 || cursor.Position < 0 || (cursor.Event != nil && *cursor.Event < 0) || cursor.Offset <= 0 {
 		return toolResultCursor{}, errors.New("invalid result_cursor")
 	}
 	return cursor, nil
@@ -451,7 +465,7 @@ type recentFilesIn struct {
 }
 
 type recentFilesOut struct {
-	Files      []db.FileActivity `json:"files" jsonschema:"Paths ordered by latest activity. Each lists up to 20 matching calls, newest first, with the session that made each call."`
+	Files      []db.FileActivity `json:"files" jsonschema:"Paths ordered by latest activity, up to 20 calls each, newest first."`
 	NextCursor *int              `json:"next_cursor,omitempty"`
 }
 
@@ -494,6 +508,37 @@ func (t *toolset) recentFilePage(
 		out.NextCursor = new(in.Cursor + len(out.Files))
 	}
 	return nil, out, nil
+}
+
+// --- get_session_commits ---
+
+type sessionCommitsIn struct {
+	SessionID string `json:"session_id" jsonschema:"A full stored session ID or a raw UUID that matches one session."`
+}
+
+func (t *toolset) sessionCommits(
+	ctx context.Context, _ *mcp.CallToolRequest, in sessionCommitsIn,
+) (*mcp.CallToolResult, *db.SessionCommitList, error) {
+	detail, err := t.resolveSession(ctx, in.SessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	res, err := t.svc.SessionCommits(ctx, detail.ID)
+	return nil, res, err
+}
+
+// --- get_commit_sessions ---
+
+type commitSessionsIn struct {
+	SHAs   []string `json:"shas" jsonschema:"1 to 200 commit SHAs or prefixes, each 7 to 64 hexadecimal characters."`
+	Origin string   `json:"origin,omitempty" jsonschema:"Git remote URL or host/path to match."`
+}
+
+func (t *toolset) commitSessions(
+	ctx context.Context, _ *mcp.CallToolRequest, in commitSessionsIn,
+) (*mcp.CallToolResult, *db.CommitSessionList, error) {
+	res, err := t.svc.CommitSessions(ctx, in.SHAs, in.Origin)
+	return nil, res, err
 }
 
 // --- get_child_sessions ---

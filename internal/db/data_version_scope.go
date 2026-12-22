@@ -132,10 +132,15 @@ var dataVersionScopes = map[int][]parser.AgentType{
 	231: {parser.AgentPi, parser.AgentOMP, parser.AgentOMO, parser.AgentStepCode, parser.AgentDirectAPI, parser.AgentPrimeAgent}, // Count usage entries.
 	232: {parser.AgentCopilot},                                                                                                   // Separate Copilot CLI subagent transcripts and usage.
 
-	233: {parser.AgentClaude, parser.AgentCowork, parser.AgentQoder, parser.AgentIcodemate, parser.AgentCodex, parser.AgentTraeX, parser.AgentAugureCode, parser.AgentInterpreter}, // Store images from user prompts.
-	// Fork-only: Alma parsing and the fork's Antigravity CLI turn handling
-	// sit on top of upstream's 233 output.
-	234: {parser.AgentAlma, parser.AgentAntigravityCLI},
+	233: {parser.AgentClaude, parser.AgentCowork, parser.AgentQoder, parser.AgentIcodemate, parser.AgentCodex, parser.AgentTraeX, parser.AgentAugureCode, parser.AgentInterpreter, parser.AgentAntigravityCLI}, // Store images and T3 Code prompt screenshots.
+	234: {parser.AgentAlma, parser.AgentAntigravityCLI},                                                                                                                           // Fork-only Alma and Antigravity CLI output on top of version 233.
+	235: {parser.AgentAntigravity, parser.AgentAntigravityCLI},                                                                                                                     // Adopt versioned response_model for versionless display names.
+	236: {parser.AgentCopilot},                                                                                                                                                     // Cover replies that follow their usage receipts.
+
+	237: {parser.AgentCopilot, parser.AgentPi, parser.AgentOMP, parser.AgentOMO, parser.AgentStepCode, parser.AgentDirectAPI, parser.AgentPrimeAgent, parser.AgentHermes, parser.AgentAugureDesktop, parser.AgentZencoder},
+	238: {parser.AgentPi},
+	239: {parser.AgentWorkBuddy},
+	240: {parser.AgentCodex, parser.AgentTraeX, parser.AgentAugureCode, parser.AgentInterpreter},
 }
 
 // dataVersionSessionScopes optionally narrows a scoped version to sessions

@@ -931,6 +931,11 @@ func runLocalSyncResult(
 		}
 	}
 	if !failed {
+		if appCfg.AssetsMaxMB > 0 {
+			if capErr := enforceAssetsCap(ctx, appCfg.DataDir, appCfg.AssetsMaxMB, database); capErr != nil {
+				log.Printf("asset storage: %v", capErr)
+			}
+		}
 		printDirectSyncResult(ctx, database, stats, started)
 	}
 	return didResync, stats, err
@@ -951,6 +956,11 @@ func runLocalSyncWithRebuild(
 	)
 	if err != nil {
 		return didResync, err
+	}
+	if appCfg.AssetsMaxMB > 0 {
+		if capErr := enforceAssetsCap(ctx, appCfg.DataDir, appCfg.AssetsMaxMB, database); capErr != nil {
+			log.Printf("asset storage: %v", capErr)
+		}
 	}
 	printDirectSyncResult(ctx, database, stats, started)
 	return didResync, nil
@@ -1031,6 +1041,7 @@ func localSyncEngineConfig(appCfg config.Config) sync.EngineConfig {
 		BlockedResultCategories: appCfg.ResultContentBlockedCategories,
 		ArchiveContent:          appCfg.ArchiveContent,
 		FrictionEnabled:         appCfg.Friction.Enabled,
+		NoTrailerScan:           appCfg.NoTrailerScan,
 	}
 }
 
