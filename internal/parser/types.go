@@ -967,6 +967,7 @@ var Registry = []AgentDef{
 		DefaultDirs: []string{
 			"Library/Application Support/devin",
 			".local/share/devin",
+			"AppData/Roaming/Devin",
 		},
 		IDPrefix:  "devin:",
 		FileBased: false,

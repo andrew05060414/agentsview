@@ -509,9 +509,10 @@ func TestDefault_IncludesDevinLocalShareRoots(t *testing.T) {
 	require.NoError(t, err)
 
 	dirs := cfg.ResolveDirs(parser.AgentDevin)
-	require.Len(t, dirs, 2)
+	require.Len(t, dirs, 3)
 	assert.True(t, strings.HasSuffix(dirs[0], filepath.Join("Library", "Application Support", "devin")), "dirs[0] = %q", dirs[0])
 	assert.True(t, strings.HasSuffix(dirs[1], filepath.Join(".local", "share", "devin")), "dirs[1] = %q", dirs[1])
+	assert.True(t, strings.HasSuffix(dirs[2], filepath.Join("AppData", "Roaming", "Devin")), "dirs[2] = %q", dirs[2])
 	assert.False(t, cfg.IsUserConfigured(parser.AgentDevin))
 }
 
