@@ -840,7 +840,7 @@ keeps the default directories.
 | Command Code          | `~/.commandcode/projects/`                                                                                                                                       | JSONL per session, optional `.meta.json` sidecar                                                                                                              |
 | Copilot CLI           | `~/.copilot/`                                                                                                                                                    | JSONL per session under `session-state/`                                                                                                                      |
 | Crush                 | (platform-specific, see below)                                                                                                                                   | Per-project SQLite `crush.db` with transcripts, tool activity, relationships, and recorded session costs                                                      |
-| Devin CLI             | `~/.local/share/devin/` (Linux), `~/Library/Application Support/devin/` (macOS)                                                                                  | Local CLI data rooted at the directory that contains `cli/`; session data is discovered under `<root>/cli/...`                                                |
+| Devin CLI             | `~/.local/share/devin/` (Linux), `~/Library/Application Support/devin/` (macOS), `~/AppData/Roaming/Devin/` (Windows)                                            | Local CLI data rooted at the directory that contains `cli/`; session data is discovered under `<root>/cli/...`                                                |
 | Evener                | `~/.local/state/evener/` (or `$XDG_STATE_HOME/evener/`)                                                                                                          | Semantic v2 `*.transcript.jsonl` and optional `*.meta.json`                                                                                                   |
 | Cortex Code           | `~/.snowflake/cortex/conversations/`                                                                                                                             | JSON / JSONL per session                                                                                                                                      |
 | Cursor                | `~/.cursor/projects/`                                                                                                                                            | JSONL or plain-text transcripts                                                                                                                               |
@@ -1269,9 +1269,9 @@ Watching 74 directories for changes (2 shallow) (76ms)
 
 **Devin CLI root.** Point `DEVIN_DIR` or `agents.devin.dirs` at the local root
 that contains Devin's `cli/` directory, not at copied config or OAuth files. The
-defaults are `~/Library/Application Support/devin` on macOS and
-`~/.local/share/devin` on Linux, and AgentsView discovers session data under
-`<root>/cli/...`. When you share a path publicly, redact parent directories and
+defaults are `~/Library/Application Support/devin` on macOS,
+`~/.local/share/devin` on Linux, and `~/AppData/Roaming/Devin` on Windows, and
+AgentsView discovers session data under `<root>/cli/...`. When you share a path publicly, redact parent directories and
 keep only the relevant tail, for example `.../Application Support/devin` or
 `.../.local/share/devin`.
 
