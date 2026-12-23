@@ -6358,18 +6358,19 @@ func reconciliationWatchRootForPhysical(statPath string, watchRoots []parser.Wat
 	return best
 }
 
-// cursorIDEContainerCandidateSource reports whether a reconciliation
-// candidate's resolved source addresses a whole Cursor IDE state.vscdb
-// container. Lost-events recovery normally force-parses every candidate so a
-// dropped watcher event can never leave a stale source resting on an
-// inherited cache hit; a Cursor IDE container is the one exception, because
-// clearWatcherOverflowCaches already retains (and the forced discovery pass
-// would otherwise discard) a cache entry whose key proves freshness on its
-// own, independent of which events were lost. Forcing the candidate anyway
-// would still have defeated that retained entry: forceParseBypassesCache
-// skips the cache lookup entirely whenever file.ForceParse is set, so the
-// container would be fully reparsed despite the entry surviving in memory
-// and in skipped_files.
+// lostEventsCandidateNeedsForceParse reports whether a lost-events
+// reconciliation must bypass the normal freshness gates for a candidate.
+// Cursor IDE containers retain a hash-backed skip entry, and Codex sources
+// already compare their stored size and mtime plus session-index title state
+// before deciding whether to replace a session. Keeping those gates active
+// makes repeated overflow recovery bounded by changed sources.
+func lostEventsCandidateNeedsForceParse(
+	agent parser.AgentType, source parser.SourceRef,
+) bool {
+	return !cursorIDEContainerCandidateSource(agent, source) &&
+		!isCodexFormatAgent(agent)
+}
+
 func cursorIDEContainerCandidateSource(
 	agent parser.AgentType, source parser.SourceRef,
 ) bool {
@@ -6464,7 +6465,7 @@ func (e *Engine) rehydrateReconciliationPage(
 					file := parser.DiscoveredFile{
 						Path: candidate.Path, Project: source.ProjectHint,
 						Agent: candidate.Provider,
-						ForceParse: force && !cursorIDEContainerCandidateSource(
+						ForceParse: force && lostEventsCandidateNeedsForceParse(
 							candidate.Provider, source,
 						),
 						Machine:        candidate.Machine,
@@ -6512,7 +6513,7 @@ func (e *Engine) rehydrateReconciliationPage(
 		file := parser.DiscoveredFile{
 			Path: candidate.Path, Project: source.ProjectHint,
 			Agent: candidate.Provider,
-			ForceParse: force && !cursorIDEContainerCandidateSource(
+			ForceParse: force && lostEventsCandidateNeedsForceParse(
 				candidate.Provider, source,
 			),
 			// Carry the candidate's stored attribution: recomputing it from the

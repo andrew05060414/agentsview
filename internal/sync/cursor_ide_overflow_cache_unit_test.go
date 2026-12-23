@@ -141,10 +141,12 @@ func TestReconcileWatchRootsAfterLostEventsStillForcesNonCursorIDESource(t *test
 	root := t.TempDir()
 	path := filepath.Join(root, "session.jsonl")
 	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
+	mtime := time.Unix(1704067200, 0)
+	require.NoError(t, os.Chtimes(path, mtime, mtime))
 	source := parser.SourceRef{
 		Provider: agent, Key: path, DisplayPath: path, FingerprintKey: path,
 	}
-	started := time.Unix(1704067200, 0)
+	started := mtime
 	provider := &directStreamingProvider{
 		Def: parser.AgentDef{Type: agent, FileBased: true},
 		Caps: parser.Capabilities{Source: parser.SourceCapabilities{
@@ -190,4 +192,69 @@ func TestReconcileWatchRootsAfterLostEventsStillForcesNonCursorIDESource(t *test
 	active, err := database.GetSession(t.Context(), "probe-session")
 	require.NoError(t, err)
 	assert.NotNil(t, active)
+}
+
+// TestReconcileWatchRootsAfterLostEventsSkipsUnchangedCodexSource covers the
+// watcher-overflow path for Codex transcripts. Once the source has been
+// synchronized, a lost-events recovery must use its stored size and mtime
+// freshness instead of forcing the unchanged transcript through a full parse.
+func TestReconcileWatchRootsAfterLostEventsSkipsUnchangedCodexSource(t *testing.T) {
+	t.Parallel()
+	database := openTestDB(t)
+	root := t.TempDir()
+	path := filepath.Join(root, "rollout.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
+	mtime := time.Unix(1704067200, 0)
+	require.NoError(t, os.Chtimes(path, mtime, mtime))
+	source := parser.SourceRef{
+		Provider: parser.AgentCodex, Key: path, DisplayPath: path, FingerprintKey: path,
+	}
+	started := mtime
+	provider := &directStreamingProvider{
+		Def: parser.AgentDef{Type: parser.AgentCodex, FileBased: true},
+		Caps: parser.Capabilities{Source: parser.SourceCapabilities{
+			DiscoverSources:    parser.CapabilitySupported,
+			StreamingDiscovery: parser.CapabilitySupported,
+			WatchSources:       parser.CapabilitySupported,
+			FindSource:         parser.CapabilitySupported,
+		}},
+		source:      &source,
+		fingerprint: parser.SourceFingerprint{Key: path, Size: 3, MTimeNS: mtime.UnixNano()},
+		parseOutcome: parser.ParseOutcome{
+			Results: []parser.ParseResultOutcome{{
+				Result: parser.ParseResult{Session: parser.ParsedSession{
+					ID: "probe-session", Agent: parser.AgentCodex,
+					Project: "project", Machine: "local",
+					StartedAt: started, EndedAt: started,
+					File: parser.FileInfo{Path: path, Size: 3, Mtime: mtime.UnixNano()},
+				}},
+				DataVersion: parser.DataVersionCurrent,
+			}},
+			ResultSetComplete: true,
+		},
+	}
+	engine := NewEngine(t.Context(), database, EngineConfig{
+		AgentDirs: map[parser.AgentType][]string{parser.AgentCodex: {root}},
+		Machine:   "local",
+		ProviderFactories: []parser.ProviderFactory{
+			directStreamingFactory{provider: provider},
+		},
+		ProviderMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
+			parser.AgentCodex: parser.ProviderMigrationProviderAuthoritative,
+		},
+	})
+	t.Cleanup(engine.Close)
+
+	require.NoError(t, engine.ReconcileWatchRoots(t.Context(), []string{root}, false))
+	require.Equal(t, int32(1), provider.parseCalls.Load())
+	provider.parseForce.Store(false)
+
+	require.NoError(t, engine.ReconcileWatchRootsAfterLostEvents(
+		t.Context(), []string{root}, false,
+	))
+
+	assert.Equal(t, int32(1), provider.parseCalls.Load(),
+		"unchanged Codex source must be skipped after lost-events recovery")
+	assert.False(t, provider.parseForce.Load(),
+		"the unchanged Codex source must not receive refresh-requested parsing")
 }

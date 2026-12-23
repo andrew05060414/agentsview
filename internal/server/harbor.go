@@ -6,13 +6,16 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/danielgtaylor/huma/v2"
 	"go.kenn.io/agentsview/internal/db"
+	syncpkg "go.kenn.io/agentsview/internal/sync"
 )
 
 type harborMessage struct {
@@ -44,6 +47,7 @@ type harborOutput struct {
 
 var harborName = regexp.MustCompile("^[a-z0-9][a-z0-9_-]{0,63}$")
 var harborID = regexp.MustCompile("^[A-Za-z0-9._:-]{1,180}$")
+var harborIngestKeyPath = "D:/Data/secrets/harbor-seven/ingest.key"
 var errHarborConflict = errors.New("transcript conflict")
 
 func (t harborTranscript) parse() (db.Session, []db.Message, error) {
@@ -117,8 +121,18 @@ func storeHarbor(ctx context.Context, local *db.DB, s db.Session, rows []db.Mess
 	return status, local.UpsertSessionWithMessages(ctx, s, rows)
 }
 
+func harborBusyError() error {
+	headers := http.Header{}
+	headers.Add("Retry-After", writerClosedRetryAfterSeconds)
+	return huma.ErrorWithHeaders(&apiResponseError{
+		Status:  http.StatusServiceUnavailable,
+		Code:    "archive_busy",
+		Message: "archive is busy; retry shortly",
+	}, headers)
+}
+
 func (s *Server) importHarbor(ctx context.Context, in *harborInput) (*harborOutput, error) {
-	key, e := os.ReadFile("D:/Data/secrets/harbor-seven/ingest.key")
+	key, e := os.ReadFile(harborIngestKeyPath)
 	if e != nil || len(key) != 64 || subtle.ConstantTimeCompare(key, []byte(in.Token)) != 1 {
 		return nil, apiError(403, "local importer required")
 	}
@@ -140,13 +154,22 @@ func (s *Server) importHarbor(ctx context.Context, in *harborInput) (*harborOutp
 	sess.Machine = s.cfg.InstallationID
 	s.mu.RUnlock()
 	out := new(harborOutput)
-	e = s.SerializeArchiveWrite(ctx, func() error {
+	// Harbor is a foreground ingest request. Fail fast when the live archive
+	// writer is busy so the caller can retry instead of waiting behind a full
+	// reconciliation pass.
+	e = s.tryArchiveWrite(ctx, func() error {
 		var err error
 		out.Body.Status, err = storeHarbor(ctx, local, sess, rows)
 		return err
 	})
 	if errors.Is(e, errHarborConflict) {
 		return nil, apiError(409, "transcript conflict")
+	}
+	if errors.Is(e, syncpkg.ErrSyncInProgress) {
+		return nil, harborBusyError()
+	}
+	if errors.Is(e, db.ErrWriterClosed) {
+		return nil, writerClosedError(s.archiveStale())
 	}
 	if e != nil {
 		return nil, apiError(503, "archive unavailable")
