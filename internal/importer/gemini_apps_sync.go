@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -177,8 +178,59 @@ func syncGeminiApps(ctx context.Context, store BrowserSyncStore, fetch BrowserFe
 	return stats, errors.Join(runner.confirmAccount(ctx, accountFetch, path, account, ids), ctx.Err())
 }
 
+func (c geminiChat) sessionID() string { return "gemini-apps:" + c.id }
+
+func (c geminiChat) freshness(session *db.Session) uint64 {
+	marker := ""
+	if !c.updatedAt.IsZero() {
+		marker = strconv.FormatInt(c.updatedAt.UnixNano(), 10)
+	}
+	return browserFreshness(marker, session)
+}
+
 // syncGeminiAccount syncs one Google account slot's chat list into stats.
 func syncGeminiAccount(ctx context.Context, platform BrowserPlatform, runner *browserSync, fetch BrowserFetch, opts BrowserSyncOptions, ids *[]string) error {
+	chats, err := listGeminiChats(ctx, platform, runner, fetch)
+	if err != nil {
+		return err
+	}
+	// Oldest first: when a run ends early, the chats it did not reach are the
+	// newest ones, so they are still above the first unchanged list page.
+	for _, chat := range slices.Backward(chats) {
+		*ids = append(*ids, chat.sessionID())
+		err := runner.conversation(ctx, chat.sessionID(), browserConversation{
+			freshness: chat.freshness,
+			fetch: func(ctx context.Context) ([]byte, error) {
+				return fetchGeminiConversation(ctx, platform, fetch, chat)
+			},
+			parse: func(detail []byte) (parser.ParseResult, error) {
+				result, err := parser.ParseGeminiAppsWebConversation(detail)
+				if errors.Is(err, parser.ErrGeminiAppsWebFormat) {
+					err = platform.wrap(ErrBrowserFormat)
+				}
+				return result, err
+			},
+			write: func(ctx context.Context, store db.Store, result parser.ParseResult) (importStatus, error) {
+				return syncKeepingHistory(ctx, store, result, nil)
+			},
+			// A reply that never completes stops being refetched once the
+			// chat has been quiet for a day.
+			pending: func(detail []byte) bool {
+				return parser.GeminiAppsWebPending(detail) && recentlyUpdated(chat.updatedAt, opts.now())
+			},
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return runner.formatErr
+}
+
+// listGeminiChats reads the chat list, newest first, up to and including the
+// first page on which every chat is already stored and unchanged. Reading the
+// whole list on every Sync makes Google answer with a verification page.
+func listGeminiChats(ctx context.Context, platform BrowserPlatform, runner *browserSync, fetch BrowserFetch) ([]geminiChat, error) {
+	var chats []geminiChat
 	seen := make(map[string]struct{})
 	// A page with no chats or a cursor seen before would loop forever. Paging
 	// has no count limit, so a long list still finishes.
@@ -186,23 +238,24 @@ func syncGeminiAccount(ctx context.Context, platform BrowserPlatform, runner *br
 	for {
 		raw, err := fetchBrowser(ctx, platform, fetch, geminiRequest(geminiListRequest, "", cursor))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		payload, err := geminiRPCPayload(platform, raw, geminiListRPC)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		items, next, err := geminiPage(platform, payload, 2)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		var entries []jsontext.Value
 		if err := json.Unmarshal(items, &entries); err != nil {
-			return platform.wrap(ErrBrowserFormat)
+			return nil, platform.wrap(ErrBrowserFormat)
 		}
+		unchanged := 0
 		for _, item := range entries {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, err
 			}
 			chat, ok := geminiListEntry(item)
 			if !ok {
@@ -214,48 +267,24 @@ func syncGeminiAccount(ctx context.Context, platform BrowserPlatform, runner *br
 				continue
 			}
 			seen[chat.id] = struct{}{}
-			id := "gemini-apps:" + chat.id
-			*ids = append(*ids, id)
-			err := runner.conversation(ctx, id, browserConversation{
-				freshness: func(session *db.Session) uint64 {
-					marker := ""
-					if !chat.updatedAt.IsZero() {
-						marker = strconv.FormatInt(chat.updatedAt.UnixNano(), 10)
-					}
-					return browserFreshness(marker, session)
-				},
-				fetch: func(ctx context.Context) ([]byte, error) {
-					return fetchGeminiConversation(ctx, platform, fetch, chat)
-				},
-				parse: func(detail []byte) (parser.ParseResult, error) {
-					result, err := parser.ParseGeminiAppsWebConversation(detail)
-					if errors.Is(err, parser.ErrGeminiAppsWebFormat) {
-						err = platform.wrap(ErrBrowserFormat)
-					}
-					return result, err
-				},
-				write: func(ctx context.Context, store db.Store, result parser.ParseResult) (importStatus, error) {
-					return syncKeepingHistory(ctx, store, result, nil)
-				},
-				// A reply that never completes stops being refetched once the
-				// chat has been quiet for a day.
-				pending: func(detail []byte) bool {
-					return parser.GeminiAppsWebPending(detail) && recentlyUpdated(chat.updatedAt, opts.now())
-				},
-			})
+			chats = append(chats, chat)
+			current, err := runner.current(ctx, chat.sessionID(), browserConversation{freshness: chat.freshness})
 			if err != nil {
-				return err
+				return nil, err
+			}
+			if current {
+				unchanged++
 			}
 		}
-		if next == "" || len(entries) == 0 {
+		if next == "" || unchanged == len(entries) {
 			break
 		}
 		if _, ok := cursors[next]; ok {
-			return errors.New("the Gemini chat list repeated a page")
+			return nil, errors.New("the Gemini chat list repeated a page")
 		}
 		cursor, cursors[next] = next, struct{}{}
 	}
-	return runner.formatErr
+	return chats, nil
 }
 
 // fetchGeminiConversation follows the turn cursor and assembles the pages

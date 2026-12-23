@@ -404,6 +404,12 @@ What Sync fetches:
 
 - Only chats whose list update time differs from the last Sync, or whose stored
   copy changed since then. The first Sync fetches every listed chat.
+- The chat list from the newest chat down to the first page on which every chat
+  is already stored and unchanged. Later Syncs usually read one or two list
+  pages, not the whole list. A chat below that page, such as one that failed
+  during a long first Sync, is fetched once it gets a new turn.
+- New and changed chats from oldest to newest, so the next Sync continues where
+  one that ended early stopped.
 - One turn page about every 3 seconds. Each page holds up to 20 turns, so a
   long chat takes several requests. Chat list pages are not paced; Sync
   requests the next one as soon as it finishes the previous one.

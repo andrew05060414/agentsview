@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -693,6 +694,92 @@ func TestSyncGeminiLongChatList(t *testing.T) {
 	messages, err := d.GetAllMessages(t.Context(), "gemini-apps:"+lastChat)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"Last question", "Last answer"}, messageContents(messages))
+}
+
+// TestSyncGeminiListStopsAtUnchangedPage checks that Sync reads the list only
+// down to the first page it already has, and that a run cut short leaves
+// nothing behind that page.
+func TestSyncGeminiListStopsAtUnchangedPage(t *testing.T) {
+	const pageSize = 2
+	d := testDB(t)
+	var chats []string // newest first
+	var lists, details int
+	refused := "" // Gemini rate limits this chat
+	fetch := func(_ context.Context, path string) (BrowserResponse, error) {
+		query, err := url.ParseQuery(path[strings.IndexByte(path, '?')+1:])
+		require.NoError(t, err)
+		if id := query.Get("chat"); id != "" {
+			details++
+			if id == refused {
+				return BrowserResponse{Status: 429, RetryAfter: "120"}, nil
+			}
+			turn := geminiSyncTurn("1", "Question", "Answer", 1_790_000_000)
+			turn[0] = []any{id, "r_1"}
+			return BrowserResponse{Status: 200, Body: geminiRPCBody(t, geminiDetailRPC, []any{[]any{turn}, nil, nil, []any{}})}, nil
+		}
+		lists++
+		start := 0
+		if cursor := query.Get("cursor"); cursor != "" {
+			start, err = strconv.Atoi(cursor)
+			require.NoError(t, err)
+		}
+		end := min(start+pageSize, len(chats))
+		var entries []any
+		for _, id := range chats[start:end] {
+			entries = append(entries, []any{id, "Chat", nil, nil, nil, []any{1_790_000_000, 0}})
+		}
+		var next any
+		if end < len(chats) {
+			next = strconv.Itoa(end)
+		}
+		return BrowserResponse{Status: 200, Body: geminiRPCBody(t, geminiListRPC, []any{nil, next, entries})}, nil
+	}
+	add := func(n int) {
+		for range n {
+			chats = slices.Insert(chats, 0, fmt.Sprintf("c_%016x", len(chats)+1))
+		}
+	}
+	sync := func() (ImportStats, error) {
+		t.Helper()
+		lists, details = 0, 0
+		return syncGeminiTest(t.Context(), d, fetch, geminiTestOptions, nil)
+	}
+
+	add(8)
+	stats, err := sync()
+	require.NoError(t, err)
+	assert.Equal(t, 8, stats.Imported)
+	assert.Equal(t, 4, lists, "the first Sync reads the whole list")
+
+	stats, err = sync()
+	require.NoError(t, err)
+	assert.Equal(t, 1, lists, "one unchanged page ends the list")
+	assert.Zero(t, details)
+	assert.Equal(t, pageSize, stats.Skipped)
+
+	// Three new chats: two on page one, one sharing page two with a stored chat.
+	add(3)
+	refused = chats[1]
+	stats, err = sync()
+	require.ErrorContains(t, err, "Gemini rate limited")
+	assert.Equal(t, 3, lists)
+	assert.Equal(t, 1, stats.Imported, "the oldest new chat comes first")
+
+	refused = ""
+	stats, err = sync()
+	require.NoError(t, err)
+	assert.Equal(t, 2, stats.Imported, "the next Sync picks up what the last one did not reach")
+	assert.Equal(t, 2, lists)
+
+	_, err = sync()
+	require.NoError(t, err)
+	assert.Equal(t, 1, lists)
+	assert.Zero(t, details)
+	for _, id := range chats {
+		session, err := d.GetSessionFull(t.Context(), "gemini-apps:"+id)
+		require.NoError(t, err)
+		assert.NotNil(t, session, id)
+	}
 }
 
 // TestSyncGeminiListStopsOnEmptyPage checks that a list page with no chats

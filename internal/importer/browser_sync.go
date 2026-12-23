@@ -352,6 +352,22 @@ func (s *browserSync) stops(err error) bool {
 	return s.agent == parser.AgentGeminiApps && httpErr != nil && httpErr.status == 403
 }
 
+// current reports whether Sync would skip the chat without fetching it.
+func (s *browserSync) current(ctx context.Context, id string, chat browserConversation) (bool, error) {
+	if s.store.IsSessionTrashed(ctx, id) || s.store.IsSessionExcluded(ctx, id) {
+		return true, nil
+	}
+	if chat.force {
+		return false, nil
+	}
+	stored, err := s.store.GetSessionFull(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	hash, ok, err := s.store.GetProviderStatHash(ctx, s.agent, id)
+	return ok && hash == chat.freshness(stored), err
+}
+
 func (s *browserSync) conversation(ctx context.Context, id string, chat browserConversation) (retErr error) {
 	defer func() {
 		s.cb.progress(*s.stats)
@@ -359,20 +375,11 @@ func (s *browserSync) conversation(ctx context.Context, id string, chat browserC
 			retErr = ctx.Err()
 		}
 	}()
-	if s.store.IsSessionTrashed(ctx, id) || s.store.IsSessionExcluded(ctx, id) {
-		s.failures = 0
-		s.stats.record(id, importSkipped, nil)
-		return nil
-	}
-	before, err := s.store.GetSessionFull(ctx, id)
+	current, err := s.current(ctx, id, chat)
 	if err != nil {
 		return err
 	}
-	storedHash, fresh, err := s.store.GetProviderStatHash(ctx, s.agent, id)
-	if err != nil {
-		return err
-	}
-	if !chat.force && fresh && storedHash == chat.freshness(before) {
+	if current {
 		s.failures = 0
 		s.stats.record(id, importSkipped, nil)
 		return nil
