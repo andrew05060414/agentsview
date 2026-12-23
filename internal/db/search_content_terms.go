@@ -339,7 +339,7 @@ func scanTermsMatches(rows *sql.Rows, f ContentSearchFilter, terms []string, tim
 func countMatchedTerms(body string, terms []string) int {
 	matched := 0
 	for _, term := range terms {
-		if _, _, ok := CaseInsensitiveSpan(body, term); ok {
+		if _, _, ok := stringutil.CaseInsensitiveSpan(body, term); ok {
 			matched++
 		}
 	}

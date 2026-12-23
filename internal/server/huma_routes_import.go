@@ -43,6 +43,8 @@ func (s *Server) registerImportRoutes() {
 		}
 		next(ctx)
 	}
+	registerRoute(group, http.MethodPost, "/harbor", "Import normalized Harbor transcript", s.importHarbor, maxBodyBytes(4<<20),
+		func(op *huma.Operation) { op.Middlewares = append(op.Middlewares, localChrome) })
 	registerRoute(group, http.MethodGet, "/claude-ai/chrome", "Get Chrome Sync status", s.humaChromeStatus,
 		func(op *huma.Operation) { op.Middlewares = append(op.Middlewares, localChrome) })
 	registerRoute(group, http.MethodPost, "/claude-ai/chrome", "Set up Chrome Sync", s.humaChromeSetup,

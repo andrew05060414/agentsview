@@ -150,7 +150,7 @@ func countMatchedQueryWords(body, pattern string) int {
 	matched := 0
 	for _, forms := range q.forms {
 		for _, form := range forms {
-			if _, _, found := CaseInsensitiveSpan(body, form); found {
+			if _, _, found := stringutil.CaseInsensitiveSpan(body, form); found {
 				matched++
 				break
 			}
